@@ -1,0 +1,13 @@
+# Python virtual environment
+.venv/
+
+# JetBrains
+.idea/
+
+# CMake
+cmake-build-*/
+build/
+CMakeUserPresets.json
+
+# Conan
+CMakePresets.json
