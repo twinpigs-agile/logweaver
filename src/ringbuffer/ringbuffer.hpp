@@ -1,0 +1,8 @@
+//
+// Created by ellio on 23.12.2026.
+//
+
+#ifndef LOGWEAVER_RINGBUFFER_HPP
+#define LOGWEAVER_RINGBUFFER_HPP
+
+#endif //LOGWEAVER_RINGBUFFER_HPP
