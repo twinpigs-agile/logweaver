@@ -1,98 +1,62 @@
 #pragma once
 
+#include "binary.hpp"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
-#include <span>
 #include <string_view>
-#include <type_traits>
-#include <utility>
+
 
 namespace logweaver::impl {
 
     using offset_t = std::uint64_t;
     using counter_t = std::uint64_t;
     using timestamp_t = std::uint64_t;
+
     using message_size_t = std::uint32_t;
     using blob_size_t = std::uint32_t;
     using string_size_t = std::uint16_t;
 
-    using Blob = std::span<const std::byte>;
-    using MutableBlob = std::span<std::byte>;
+
+    inline constexpr offset_t invalid_offset =
+        std::numeric_limits<offset_t>::max();
 
 
     struct LogEntry {
+
         std::string_view tag{};
         std::string_view message{};
         std::string_view format{};
+
         Blob blob{};
-    };
 
 
-    template<class Header, auto... Members>
-    struct HeaderLayout {
-
-    private:
-
-        template<auto Left, auto Right>
-        static constexpr bool same_member =
-            std::is_same_v<
-                std::integral_constant<decltype(Left), Left>,
-                std::integral_constant<decltype(Right), Right>
-            >;
-
-    public:
-
-        static constexpr std::size_t size =
-            (sizeof(std::declval<Header&>().*Members) + ...);
-
-
-        template<auto Member>
         [[nodiscard]]
-        static consteval std::size_t offset()
+        auto fields() const noexcept
         {
-            static_assert(
-                (same_member<Member, Members> || ...),
-                "Member is missing from the serialized layout"
-            );
-
-            constexpr std::array sizes{
-                sizeof(std::declval<Header&>().*Members)...
+            return std::array<Blob, 4>{
+                as_blob(tag),
+                as_blob(message),
+                as_blob(format),
+                blob
             };
-
-            constexpr std::array matches{
-                same_member<Member, Members>...
-            };
-
-            std::size_t result{};
-
-            for (std::size_t i = 0; i < sizes.size(); ++i) {
-                if (matches[i])
-                    return result;
-
-                result += sizes[i];
-            }
-
-            return result;
-        }
-
-
-        template<class H, class Visitor>
-        static constexpr void visit(H& header, Visitor visitor) noexcept
-        {
-            (visitor(header.*Members), ...);
         }
     };
 
 
     struct RecordHeader {
 
-        // "LGWVREC" + version 1
-        static constexpr std::uint64_t signature_v1 =
-            0x014345525657474CULL;
+        // "LGWVREC" + version 2
+        static constexpr std::uint64_t signature_v2 =
+            0x024345525657474CULL;
 
         std::uint64_t signature{};
+
+        offset_t prev{};
+        offset_t prev_inv{};
 
         offset_t next{};
         offset_t next_inv{};
@@ -110,13 +74,11 @@ namespace logweaver::impl {
         string_size_t format_size{};
 
 
-        // Little Endian.
-        // CRC covers counter through the last payload byte.
-        // Payload order: tag, message, format, blob.
-
         using Layout = HeaderLayout<
             RecordHeader,
             &RecordHeader::signature,
+            &RecordHeader::prev,
+            &RecordHeader::prev_inv,
             &RecordHeader::next,
             &RecordHeader::next_inv,
             &RecordHeader::crc,
@@ -129,31 +91,73 @@ namespace logweaver::impl {
             &RecordHeader::format_size
         >;
 
-        static constexpr std::size_t serialized_size = Layout::size;
+        static constexpr std::size_t serialized_size =
+            Layout::size;
+
+
+        [[nodiscard]]
+        bool valid_prev() const noexcept
+        {
+            return prev_inv == static_cast<offset_t>(~prev);
+        }
+
+
+        [[nodiscard]]
+        bool valid_next() const noexcept
+        {
+            return next_inv == static_cast<offset_t>(~next);
+        }
+
+
+        [[nodiscard]]
+        bool valid_links() const noexcept
+        {
+            return valid_prev() && valid_next();
+        }
     };
 
 
     struct RecordView {
+
         RecordHeader header{};
         LogEntry entry{};
+
+
+        [[nodiscard]]
+        std::size_t size() const noexcept
+        {
+            return RecordHeader::serialized_size +
+                   entry.tag.size() +
+                   entry.message.size() +
+                   entry.format.size() +
+                   entry.blob.size();
+        }
     };
 
 
-    // Structural decoding only.
-    // The entry borrows source memory.
-    // The header is an independent snapshot.
+    [[nodiscard]]
+    std::optional<std::size_t> encoded_size(
+        const LogEntry& entry
+    ) noexcept;
+
+
+    [[nodiscard]]
+    bool has_signature(Blob source) noexcept;
+
+
+    [[nodiscard]]
+    bool invalidate_record(MutableBlob destination) noexcept;
+
 
     [[nodiscard]]
     std::optional<RecordView> read_record(Blob source) noexcept;
 
 
-    // Input data must not overlap the written range.
-    // Failure leaves destination unchanged.
-
     [[nodiscard]]
     bool write_record(
         MutableBlob destination,
         counter_t counter,
+        offset_t prev,
         offset_t next,
         const LogEntry& entry,
         timestamp_t utc_time = 0,
@@ -161,8 +165,12 @@ namespace logweaver::impl {
     ) noexcept;
 
 
-    // Updates both next and next_inv.
-    // Does not validate or recalculate CRC.
+    [[nodiscard]]
+    bool update_prev(
+        MutableBlob destination,
+        offset_t prev
+    ) noexcept;
+
 
     [[nodiscard]]
     bool update_next(
@@ -171,7 +179,9 @@ namespace logweaver::impl {
     ) noexcept;
 
 
-    // The ring must additionally validate the target of next.
+    [[nodiscard]]
+    bool check_payload(const RecordView& record) noexcept;
+
 
     [[nodiscard]]
     bool check_integrity(const RecordView& record) noexcept;

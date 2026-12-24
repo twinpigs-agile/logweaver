@@ -1,0 +1,964 @@
+#include "ringbuffer.hpp"
+
+#include <algorithm>
+#include <array>
+#include <limits>
+
+
+namespace logweaver::impl {
+
+    namespace {
+
+        using State = RingState;
+
+        constexpr auto state_size =
+            State::serialized_size;
+
+        constexpr auto header_size =
+            RingHeader::serialized_size;
+
+        constexpr auto record_header_size =
+            RecordHeader::serialized_size;
+
+        constexpr auto state_crc_offset =
+            State::Layout::offset<&State::crc>();
+
+        static_assert(
+            state_crc_offset + sizeof(State::crc) == state_size
+        );
+
+
+        [[nodiscard]]
+        offset_t distance(
+            offset_t from,
+            offset_t to,
+            offset_t capacity
+        ) noexcept
+        {
+            return to >= from
+                ? to - from
+                : capacity - from + to;
+        }
+
+
+        [[nodiscard]]
+        bool overlaps_buffer(
+            Blob buffer,
+            const LogEntry& entry
+        ) noexcept
+        {
+            for (auto field : entry.fields())
+                if (overlaps(buffer, field))
+                    return true;
+
+            return false;
+        }
+
+
+        struct ScanBudget {
+
+            std::size_t remaining{};
+            unsigned passes{3};
+
+
+            [[nodiscard]]
+            bool consume(
+                std::size_t size,
+                std::size_t capacity
+            ) noexcept
+            {
+                if (size <= remaining) {
+                    remaining -= size;
+                    return true;
+                }
+
+                if (passes == 0)
+                    return false;
+
+                --passes;
+
+                remaining = capacity - (size - remaining);
+
+                return true;
+            }
+        };
+
+    } // namespace
+
+
+    // ------------------------------------------------------------
+    // Memory
+    // ------------------------------------------------------------
+
+    MutableBlob RingBuffer::data() noexcept
+    {
+        if (buffer_.size() < header_size)
+            return {};
+
+        return buffer_.subspan(header_size);
+    }
+
+
+    Blob RingBuffer::data() const noexcept
+    {
+        if (buffer_.size() < header_size)
+            return {};
+
+        return buffer_.subspan(header_size);
+    }
+
+
+    std::size_t RingBuffer::capacity() const noexcept
+    {
+        return data().size();
+    }
+
+
+    bool RingBuffer::valid_offset(offset_t offset) const noexcept
+    {
+        const auto size = capacity();
+
+        return size >= record_header_size &&
+               offset <= size - record_header_size;
+    }
+
+
+    // ------------------------------------------------------------
+    // State
+    // ------------------------------------------------------------
+
+    std::optional<RingState> RingBuffer::read_state(
+        std::size_t index
+    ) const noexcept
+    {
+        if (buffer_.size() < minimum_size ||
+            index >= RingHeader::state_count)
+            return std::nullopt;
+
+        const auto bytes = Blob{buffer_}.subspan(
+            index * state_size,
+            state_size
+        );
+
+        State result{};
+
+        read_header(bytes, result);
+
+        if (result.signature != State::signature_v2 ||
+            result.capacity != capacity())
+            return std::nullopt;
+
+        if (result.crc != crc32(bytes.first(state_crc_offset)))
+            return std::nullopt;
+
+        if (result.generation % RingHeader::state_count != index)
+            return std::nullopt;
+
+        if (result.count > capacity() / record_header_size)
+            return std::nullopt;
+
+        if (result.empty()) {
+            if (result.first != invalid_offset ||
+                result.last != invalid_offset)
+                return std::nullopt;
+        } else {
+            if (!valid_offset(result.first) ||
+                !valid_offset(result.last))
+                return std::nullopt;
+
+            if ((result.count == 1) !=
+                (result.first == result.last))
+                return std::nullopt;
+
+            if (result.counter < result.count)
+                return std::nullopt;
+        }
+
+        return result;
+    }
+
+
+    void RingBuffer::write_state(
+        const RingState& state
+    ) noexcept
+    {
+        const auto index =
+            state.generation % RingHeader::state_count;
+
+        std::array<std::byte, state_size> bytes{};
+
+        write_header(bytes, state);
+
+        write_at(
+            MutableBlob{bytes},
+            state_crc_offset,
+            crc32(Blob{bytes}.first(state_crc_offset))
+        );
+
+        store_bytes(
+            buffer_.data() + index * state_size,
+            bytes.data(),
+            state_size
+        );
+    }
+
+
+    std::optional<RingState> RingBuffer::state() const noexcept
+    {
+        const auto a = read_state(0);
+        const auto b = read_state(1);
+
+        if (!a)
+            return b;
+
+        if (!b)
+            return a;
+
+        return a->generation > b->generation ? a : b;
+    }
+
+
+    RingError RingBuffer::initialize() noexcept
+    {
+        if (buffer_.size() < minimum_size)
+            return RingError::buffer_too_small;
+
+        auto memory = data();
+
+        for (std::size_t i = 0;
+             i <= memory.size() - record_header_size;
+             ++i) {
+
+            auto source = memory.subspan(i);
+
+            if (has_signature(source))
+                static_cast<void>(invalidate_record(source));
+        }
+
+        State initial{
+            .signature = State::signature_v2,
+            .capacity = capacity(),
+            .generation = 1
+        };
+
+        write_state(initial);
+
+        ++initial.generation;
+
+        write_state(initial);
+
+        return RingError::none;
+    }
+
+
+    // ------------------------------------------------------------
+    // Record access
+    // ------------------------------------------------------------
+
+    std::optional<RecordView> RingBuffer::decode(
+        offset_t offset
+    ) const noexcept
+    {
+        if (!valid_offset(offset))
+            return std::nullopt;
+
+        return read_record(
+            data().subspan(static_cast<std::size_t>(offset))
+        );
+    }
+
+
+    std::optional<RecordPosition> RingBuffer::read(
+        offset_t offset
+    ) const noexcept
+    {
+        const auto record = decode(offset);
+
+        if (!record || !check_integrity(*record))
+            return std::nullopt;
+
+        const auto& h = record->header;
+
+        if (!valid_offset(h.prev) ||
+            !valid_offset(h.next))
+            return std::nullopt;
+
+        return RecordPosition{
+            .offset = offset,
+            .record = *record
+        };
+    }
+
+
+    std::optional<RecordPosition> RingBuffer::first() const noexcept
+    {
+        const auto current = state();
+
+        if (!current || current->pending() || current->empty())
+            return std::nullopt;
+
+        return read(current->first);
+    }
+
+
+    std::optional<RecordPosition> RingBuffer::last() const noexcept
+    {
+        const auto current = state();
+
+        if (!current || current->pending() || current->empty())
+            return std::nullopt;
+
+        return read(current->last);
+    }
+
+
+    std::optional<RecordPosition> RingBuffer::next(
+        const RecordPosition& current
+    ) const noexcept
+    {
+        if (!current.record.header.valid_next())
+            return std::nullopt;
+
+        const auto result = read(current.record.header.next);
+
+        if (!result ||
+            result->record.header.prev != current.offset)
+            return std::nullopt;
+
+        return result;
+    }
+
+
+    std::optional<RecordPosition> RingBuffer::prev(
+        const RecordPosition& current
+    ) const noexcept
+    {
+        if (!current.record.header.valid_prev())
+            return std::nullopt;
+
+        const auto result = read(current.record.header.prev);
+
+        if (!result ||
+            result->record.header.next != current.offset)
+            return std::nullopt;
+
+        return result;
+    }
+
+
+    bool RingBuffer::set_prev(
+        offset_t offset,
+        offset_t prev
+    ) noexcept
+    {
+        if (!valid_offset(offset) || !valid_offset(prev))
+            return false;
+
+        return update_prev(
+            data().subspan(static_cast<std::size_t>(offset)),
+            prev
+        );
+    }
+
+
+    bool RingBuffer::set_next(
+        offset_t offset,
+        offset_t next
+    ) noexcept
+    {
+        if (!valid_offset(offset) || !valid_offset(next))
+            return false;
+
+        return update_next(
+            data().subspan(static_cast<std::size_t>(offset)),
+            next
+        );
+    }
+
+
+    void RingBuffer::invalidate(offset_t offset) noexcept
+    {
+        static_cast<void>(
+            invalidate_record(
+                data().subspan(static_cast<std::size_t>(offset))
+            )
+        );
+    }
+
+
+    // ------------------------------------------------------------
+    // Search
+    // ------------------------------------------------------------
+
+    std::optional<RecordPosition> RingBuffer::from_end(
+        std::uint64_t index
+    ) const noexcept
+    {
+        const auto current = state();
+
+        if (!current || current->pending() ||
+            index >= current->count)
+            return std::nullopt;
+
+        auto position = read(current->last);
+
+        while (position && index != 0) {
+            position = prev(*position);
+            --index;
+        }
+
+        return position;
+    }
+
+
+    std::optional<RecordPosition> RingBuffer::find_after(
+        counter_t counter
+    ) const noexcept
+    {
+        const auto current = state();
+
+        if (!current || current->pending() ||
+            current->empty() || counter >= current->counter)
+            return std::nullopt;
+
+        auto position = current->last;
+
+        std::optional<RecordPosition> result;
+
+        for (std::uint64_t i = 0; i < current->count; ++i) {
+            const auto record = read(position);
+
+            if (!record)
+                return std::nullopt;
+
+            if (record->record.header.counter <= counter)
+                break;
+
+            result = record;
+
+            position = record->record.header.prev;
+        }
+
+        return result;
+    }
+
+
+    std::optional<RecordPosition> RingBuffer::find_after_time(
+        timestamp_t sort_time
+    ) const noexcept
+    {
+        const auto current = state();
+
+        if (!current || current->pending() || current->empty())
+            return std::nullopt;
+
+        auto position = current->first;
+
+        for (std::uint64_t i = 0; i < current->count; ++i) {
+            const auto record = read(position);
+
+            if (!record)
+                return std::nullopt;
+
+            if (record->record.header.sort_time > sort_time)
+                return record;
+
+            position = record->record.header.next;
+        }
+
+        return std::nullopt;
+    }
+
+
+    // ------------------------------------------------------------
+    // Write
+    // ------------------------------------------------------------
+
+    WriteResult RingBuffer::write(
+        const LogEntry& entry,
+        timestamp_t utc_time,
+        timestamp_t sort_time
+    ) noexcept
+    {
+        if (buffer_.size() < minimum_size)
+            return {.error = RingError::buffer_too_small};
+
+        auto current = state();
+
+        if (!current)
+            return {.error = RingError::invalid_state};
+
+        if (current->pending())
+            return {.error = RingError::recovery_required};
+
+        const auto size = encoded_size(entry);
+
+        if (!size)
+            return {.error = RingError::invalid_entry};
+
+        if (*size > capacity())
+            return {.error = RingError::record_too_large};
+
+        if (overlaps_buffer(buffer_, entry))
+            return {.error = RingError::overlapping_source};
+
+        if (current->counter ==
+            std::numeric_limits<counter_t>::max())
+            return {.error = RingError::counter_overflow};
+
+        if (current->generation >
+            std::numeric_limits<std::uint64_t>::max() - 2)
+            return {.error = RingError::generation_overflow};
+
+        const auto cap = static_cast<offset_t>(capacity());
+
+        const auto original_first = current->first;
+        const auto original_count = current->count;
+
+        offset_t position{};
+
+        // Phase 1. Determine placement.
+
+        if (!current->empty()) {
+            const auto tail = decode(current->last);
+
+            if (!tail)
+                return {.error = RingError::corrupted_record};
+
+            if (!tail->header.valid_links() ||
+                tail->header.next != current->first)
+                return {.error = RingError::corrupted_link};
+
+            const auto end = current->last + tail->size();
+
+            const bool wrap = *size > cap - end;
+
+            position = wrap ? 0 : end;
+
+            while (!current->empty()) {
+                const auto first = current->first;
+
+                const bool conflict = wrap
+                    ? first > current->last || first < *size
+                    : first > current->last &&
+                      first < position + *size;
+
+                if (!conflict)
+                    break;
+
+                if (current->count == 1) {
+                    current->first = invalid_offset;
+                    current->last = invalid_offset;
+                    current->count = 0;
+
+                    position = 0;
+
+                    break;
+                }
+
+                const auto oldest = decode(first);
+
+                if (!oldest)
+                    return {.error = RingError::corrupted_record};
+
+                const auto& h = oldest->header;
+
+                if (!h.valid_links() ||
+                    !valid_offset(h.next) ||
+                    h.next == first)
+                    return {.error = RingError::corrupted_link};
+
+                const auto remaining =
+                    distance(first, current->last, cap);
+
+                const auto step =
+                    distance(first, h.next, cap);
+
+                if (step < oldest->size() ||
+                    step > remaining)
+                    return {.error = RingError::corrupted_link};
+
+                if ((current->count == 2) !=
+                    (h.next == current->last))
+                    return {.error = RingError::corrupted_link};
+
+                current->first = h.next;
+
+                --current->count;
+            }
+
+            if (!current->empty()) {
+                const auto head = decode(current->first);
+
+                if (!head || !head->header.valid_links())
+                    return {.error = RingError::corrupted_link};
+            }
+        }
+
+        const auto evicted = original_count - current->count;
+
+        // Phase 2. Reserve the counter.
+
+        ++current->generation;
+        ++current->counter;
+
+        write_state(*current);
+
+        // Phase 3. Invalidate evicted records.
+
+        auto victim = original_first;
+
+        for (std::uint64_t i = 0; i < evicted; ++i) {
+            const auto record = decode(victim);
+
+            if (!record || !record->header.valid_next())
+                return {.error = RingError::recovery_required};
+
+            const auto following = record->header.next;
+
+            invalidate(victim);
+
+            victim = following;
+        }
+
+        // Phase 4. Write the new record.
+
+        const auto previous =
+            current->empty() ? position : current->last;
+
+        const auto following =
+            current->empty() ? position : current->first;
+
+        auto destination = data().subspan(
+            static_cast<std::size_t>(position),
+            *size
+        );
+
+        if (!write_record(
+                destination,
+                current->counter,
+                previous,
+                following,
+                entry,
+                utc_time,
+                sort_time))
+            return {.error = RingError::recovery_required};
+
+        // Phase 5. Update adjacent records.
+
+        if (current->empty()) {
+            current->first = position;
+        } else {
+            if (!set_next(current->last, position) ||
+                !set_prev(current->first, position))
+                return {.error = RingError::recovery_required};
+        }
+
+        current->last = position;
+
+        ++current->count;
+
+        // Phase 6. Publish completed state.
+
+        ++current->generation;
+
+        write_state(*current);
+
+        return WriteResult{
+            .error = RingError::none,
+            .counter = current->counter,
+            .offset = position,
+            .evicted = evicted
+        };
+    }
+
+
+    // ------------------------------------------------------------
+    // Validation
+    // ------------------------------------------------------------
+
+    RingError RingBuffer::validate() const noexcept
+    {
+        if (buffer_.size() < minimum_size)
+            return RingError::buffer_too_small;
+
+        const auto current = state();
+
+        if (!current)
+            return RingError::invalid_state;
+
+        if (current->pending())
+            return RingError::recovery_required;
+
+        if (current->empty())
+            return RingError::none;
+
+        const auto cap = static_cast<offset_t>(capacity());
+
+        auto position = current->first;
+        auto previous = current->last;
+
+        counter_t previous_counter{};
+
+        offset_t traversed{};
+
+        for (std::uint64_t i = 0; i < current->count; ++i) {
+            const auto record = decode(position);
+
+            if (!record)
+                return RingError::corrupted_record;
+
+            const auto& h = record->header;
+
+            if (!h.valid_links() ||
+                !valid_offset(h.prev) ||
+                !valid_offset(h.next) ||
+                h.prev != previous)
+                return RingError::corrupted_link;
+
+            if (!check_payload(*record))
+                return RingError::corrupted_record;
+
+            if (h.counter <= previous_counter ||
+                h.counter > current->counter)
+                return RingError::corrupted_record;
+
+            previous_counter = h.counter;
+
+            if (record->size() > cap - traversed)
+                return RingError::corrupted_record;
+
+            if (i + 1 == current->count) {
+                if (position != current->last ||
+                    h.next != current->first)
+                    return RingError::corrupted_link;
+
+                return RingError::none;
+            }
+
+            if (position == current->last ||
+                h.next == current->first)
+                return RingError::corrupted_link;
+
+            const auto step = distance(position, h.next, cap);
+
+            if (step < record->size() ||
+                step >= cap - traversed)
+                return RingError::corrupted_link;
+
+            traversed += step;
+
+            previous = position;
+            position = h.next;
+        }
+
+        return RingError::corrupted_link;
+    }
+
+
+    // ------------------------------------------------------------
+    // Physical recovery
+    // ------------------------------------------------------------
+
+    RepairResult RingBuffer::repair() noexcept
+    {
+        if (buffer_.size() < minimum_size)
+            return {.error = RingError::buffer_too_small};
+
+        const auto original = state();
+
+        if (original && !original->pending() &&
+            validate() == RingError::none)
+            return {.recovered = original->count};
+
+        const auto cap = capacity();
+
+        const auto memory = data();
+
+        State recovered{
+            .signature = State::signature_v2,
+            .capacity = cap
+        };
+
+        if (original) {
+            recovered.generation = original->generation;
+            recovered.counter = original->counter;
+        }
+
+        if (recovered.generation >
+            std::numeric_limits<std::uint64_t>::max() - 2)
+            return {.error = RingError::generation_overflow};
+
+        offset_t newest = invalid_offset;
+        std::size_t newest_size{};
+
+        counter_t maximum{};
+
+        ScanBudget budget{cap};
+
+        std::size_t offset{};
+
+        // Locate the newest surviving record.
+
+        while (offset <= cap - record_header_size) {
+            const auto source = memory.subspan(offset);
+
+            if (!has_signature(source)) {
+                ++offset;
+                continue;
+            }
+
+            const auto candidate = read_record(source);
+
+            if (!candidate || candidate->header.counter == 0) {
+                ++offset;
+                continue;
+            }
+
+            const auto size = candidate->size();
+
+            if (!budget.consume(size, cap))
+                return {.error = RingError::recovery_failed};
+
+            if (!check_payload(*candidate)) {
+                ++offset;
+                continue;
+            }
+
+            if (candidate->header.counter > maximum) {
+                maximum = candidate->header.counter;
+                newest = offset;
+                newest_size = size;
+            }
+
+            offset += size;
+        }
+
+        recovered.counter = std::max(
+            recovered.counter,
+            maximum
+        );
+
+        if (!recovered.pending())
+            ++recovered.generation;
+
+        write_state(recovered);
+
+        if (newest != invalid_offset) {
+            counter_t previous_counter{};
+
+            ScanBudget second_budget{cap};
+
+            const auto scan = [&](
+                std::size_t begin,
+                std::size_t end
+            ) noexcept -> bool {
+
+                auto position = begin;
+
+                while (position < end &&
+                       end - position >= record_header_size) {
+
+                    const auto source = memory.subspan(
+                        position,
+                        end - position
+                    );
+
+                    if (!has_signature(source)) {
+                        ++position;
+                        continue;
+                    }
+
+                    const auto record = read_record(source);
+
+                    if (!record) {
+                        ++position;
+                        continue;
+                    }
+
+                    const auto size = record->size();
+
+                    if (!second_budget.consume(size, cap))
+                        return false;
+
+                    if (!check_payload(*record)) {
+                        ++position;
+                        continue;
+                    }
+
+                    const auto counter = record->header.counter;
+
+                    if (counter <= previous_counter ||
+                        counter >= maximum) {
+                        position += size;
+                        continue;
+                    }
+
+                    if (recovered.empty()) {
+                        recovered.first = position;
+                    } else {
+                        if (!set_next(recovered.last, position) ||
+                            !set_prev(position, recovered.last))
+                            return false;
+                    }
+
+                    recovered.last = position;
+
+                    ++recovered.count;
+
+                    previous_counter = counter;
+
+                    position += size;
+                }
+
+                return true;
+            };
+
+            const auto latest =
+                static_cast<std::size_t>(newest);
+
+            if (!scan(latest + newest_size, cap) ||
+                !scan(0, latest))
+                return {.error = RingError::recovery_failed};
+
+            if (recovered.empty()) {
+                recovered.first = newest;
+
+                if (!set_prev(newest, newest) ||
+                    !set_next(newest, newest))
+                    return {.error = RingError::recovery_failed};
+            } else {
+                if (!set_next(recovered.last, newest) ||
+                    !set_prev(newest, recovered.last) ||
+                    !set_next(newest, recovered.first) ||
+                    !set_prev(recovered.first, newest))
+                    return {.error = RingError::recovery_failed};
+            }
+
+            recovered.last = newest;
+
+            ++recovered.count;
+        }
+
+        ++recovered.generation;
+
+        write_state(recovered);
+
+        if (validate() != RingError::none)
+            return {.error = RingError::recovery_failed};
+
+        const auto discarded =
+            original && original->count > recovered.count
+                ? original->count - recovered.count
+                : 0;
+
+        return RepairResult{
+            .error = RingError::none,
+            .recovered = recovered.count,
+            .discarded = discarded,
+            .state_lost = !original.has_value()
+        };
+    }
+
+
+} // namespace logweaver::impl

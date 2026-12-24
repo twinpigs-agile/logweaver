@@ -7,9 +7,20 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 
-add_library(logweaver_core STATIC
+set(LOGWEAVER_CORE_SOURCES
+
+        src/ringbuffer/binary.hpp
+
         src/ringbuffer/record.hpp
         src/ringbuffer/record.cpp
+
+        src/ringbuffer/ringbuffer.hpp
+        src/ringbuffer/ringbuffer.cpp
+)
+
+
+add_library(logweaver_core STATIC
+        ${LOGWEAVER_CORE_SOURCES}
 )
 
 
@@ -19,8 +30,16 @@ if(BUILD_TESTING)
 
     find_package(GTest CONFIG REQUIRED)
 
+    include(GoogleTest)
+
+
+    # --------------------------------------------------------
+    # Regular unit tests
+    # --------------------------------------------------------
+
     add_executable(logweaver_tests
             tests/ringbuffer/test_record.cpp
+            tests/ringbuffer/test_ringbuffer.cpp
     )
 
     target_link_libraries(logweaver_tests PRIVATE
@@ -28,8 +47,28 @@ if(BUILD_TESTING)
             GTest::gtest_main
     )
 
-    include(GoogleTest)
-
     gtest_discover_tests(logweaver_tests)
+
+
+    # --------------------------------------------------------
+    # Fault injection tests
+    # --------------------------------------------------------
+
+    add_executable(logweaver_crash_tests
+
+            ${LOGWEAVER_CORE_SOURCES}
+
+            tests/ringbuffer/test_crash.cpp
+    )
+
+    target_compile_definitions(logweaver_crash_tests PRIVATE
+            LOGWEAVER_FAULT_INJECTION
+    )
+
+    target_link_libraries(logweaver_crash_tests PRIVATE
+            GTest::gtest_main
+    )
+
+    gtest_discover_tests(logweaver_crash_tests)
 
 endif()

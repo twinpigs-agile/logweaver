@@ -1,8 +1,271 @@
-//
-// Created by ellio on 23.12.2026.
-//
+#pragma once
 
-#ifndef LOGWEAVER_RINGBUFFER_HPP
-#define LOGWEAVER_RINGBUFFER_HPP
+#include "record.hpp"
 
-#endif //LOGWEAVER_RINGBUFFER_HPP
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+
+
+namespace logweaver::impl {
+
+    struct RingState {
+
+        // "LGWRING" + version 2
+        static constexpr std::uint64_t signature_v2 =
+            0x02474E495257474CULL;
+
+        std::uint64_t signature{};
+
+        std::uint64_t capacity{};
+        std::uint64_t generation{};
+
+        offset_t first{invalid_offset};
+        offset_t last{invalid_offset};
+
+        counter_t counter{};
+
+        std::uint64_t count{};
+
+        std::uint32_t crc{};
+
+
+        using Layout = HeaderLayout<
+            RingState,
+            &RingState::signature,
+            &RingState::capacity,
+            &RingState::generation,
+            &RingState::first,
+            &RingState::last,
+            &RingState::counter,
+            &RingState::count,
+            &RingState::crc
+        >;
+
+        static constexpr std::size_t serialized_size =
+            Layout::size;
+
+
+        [[nodiscard]]
+        bool pending() const noexcept
+        {
+            return (generation & 1u) != 0;
+        }
+
+
+        [[nodiscard]]
+        bool empty() const noexcept
+        {
+            return count == 0;
+        }
+    };
+
+
+    struct RingHeader {
+
+        static constexpr std::size_t state_count = 2;
+
+        static constexpr std::size_t serialized_size =
+            RingState::serialized_size * state_count;
+    };
+
+
+    struct RecordPosition {
+
+        offset_t offset{invalid_offset};
+
+        RecordView record{};
+    };
+
+
+    enum class RingError {
+        none,
+        buffer_too_small,
+        invalid_state,
+        invalid_entry,
+        record_too_large,
+        corrupted_record,
+        corrupted_link,
+        counter_overflow,
+        generation_overflow,
+        overlapping_source,
+        recovery_required,
+        recovery_failed
+    };
+
+
+    struct WriteResult {
+
+        RingError error{RingError::none};
+
+        counter_t counter{};
+
+        offset_t offset{invalid_offset};
+
+        std::uint64_t evicted{};
+
+
+        [[nodiscard]]
+        explicit operator bool() const noexcept
+        {
+            return error == RingError::none;
+        }
+    };
+
+
+    struct RepairResult {
+
+        RingError error{RingError::none};
+
+        std::uint64_t recovered{};
+        std::uint64_t discarded{};
+
+        bool state_lost{};
+
+
+        [[nodiscard]]
+        explicit operator bool() const noexcept
+        {
+            return error == RingError::none;
+        }
+    };
+
+
+    class RingBuffer {
+
+    public:
+
+        static constexpr std::size_t minimum_size =
+            RingHeader::serialized_size +
+            RecordHeader::serialized_size;
+
+
+        explicit RingBuffer(MutableBlob buffer) noexcept
+            : buffer_(buffer)
+        {
+        }
+
+
+        [[nodiscard]]
+        RingError initialize() noexcept;
+
+
+        [[nodiscard]]
+        RingError validate() const noexcept;
+
+
+        [[nodiscard]]
+        RepairResult repair() noexcept;
+
+
+        [[nodiscard]]
+        std::optional<RingState> state() const noexcept;
+
+
+        [[nodiscard]]
+        std::size_t capacity() const noexcept;
+
+
+        [[nodiscard]]
+        WriteResult write(
+            const LogEntry& entry,
+            timestamp_t utc_time = 0,
+            timestamp_t sort_time = 0
+        ) noexcept;
+
+
+        [[nodiscard]]
+        std::optional<RecordPosition> first() const noexcept;
+
+
+        [[nodiscard]]
+        std::optional<RecordPosition> last() const noexcept;
+
+
+        [[nodiscard]]
+        std::optional<RecordPosition> read(
+            offset_t offset
+        ) const noexcept;
+
+
+        [[nodiscard]]
+        std::optional<RecordPosition> next(
+            const RecordPosition& current
+        ) const noexcept;
+
+
+        [[nodiscard]]
+        std::optional<RecordPosition> prev(
+            const RecordPosition& current
+        ) const noexcept;
+
+
+        [[nodiscard]]
+        std::optional<RecordPosition> find_after(
+            counter_t counter
+        ) const noexcept;
+
+
+        [[nodiscard]]
+        std::optional<RecordPosition> find_after_time(
+            timestamp_t sort_time
+        ) const noexcept;
+
+
+        [[nodiscard]]
+        std::optional<RecordPosition> from_end(
+            std::uint64_t index
+        ) const noexcept;
+
+
+    private:
+
+        MutableBlob buffer_;
+
+
+        [[nodiscard]]
+        MutableBlob data() noexcept;
+
+
+        [[nodiscard]]
+        Blob data() const noexcept;
+
+
+        [[nodiscard]]
+        std::optional<RingState> read_state(
+            std::size_t index
+        ) const noexcept;
+
+
+        void write_state(const RingState& state) noexcept;
+
+
+        [[nodiscard]]
+        bool valid_offset(offset_t offset) const noexcept;
+
+
+        [[nodiscard]]
+        std::optional<RecordView> decode(
+            offset_t offset
+        ) const noexcept;
+
+
+        [[nodiscard]]
+        bool set_prev(
+            offset_t offset,
+            offset_t prev
+        ) noexcept;
+
+
+        [[nodiscard]]
+        bool set_next(
+            offset_t offset,
+            offset_t next
+        ) noexcept;
+
+
+        void invalidate(offset_t offset) noexcept;
+    };
+
+
+} // namespace logweaver::impl

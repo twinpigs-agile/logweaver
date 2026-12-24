@@ -1,160 +1,59 @@
 #include "record.hpp"
 
 #include <array>
-#include <bit>
 #include <climits>
-#include <concepts>
-#include <cstring>
-#include <functional>
 #include <limits>
+
 
 namespace logweaver::impl {
 
     namespace {
 
         using Header = RecordHeader;
+        using Layout = Header::Layout;
 
-        constexpr auto header_size = Header::serialized_size;
+        constexpr auto header_size = Layout::size;
 
-        constexpr auto link_offset = sizeof(Header::signature);
+        constexpr auto signature_offset =
+            Layout::offset<&Header::signature>();
+
+        constexpr auto prev_offset =
+            Layout::offset<&Header::prev>();
+
+        constexpr auto prev_inv_offset =
+            Layout::offset<&Header::prev_inv>();
+
+        constexpr auto next_offset =
+            Layout::offset<&Header::next>();
+
+        constexpr auto next_inv_offset =
+            Layout::offset<&Header::next_inv>();
 
         constexpr auto crc_offset =
-            link_offset + 2 * sizeof(offset_t);
+            Layout::offset<&Header::crc>();
 
         constexpr auto covered_offset =
-            crc_offset + sizeof(Header::crc);
+            Layout::offset<&Header::counter>();
 
-        static_assert(header_size * CHAR_BIT == 512);
-        static_assert(covered_offset * CHAR_BIT == 224);
+        static_assert(header_size * CHAR_BIT == 640);
 
+        static_assert(signature_offset == 0);
 
-        // The caller checks the entire fixed-size range
-        // before advancing the cursor.
-
-        template<std::unsigned_integral T>
-        void write_integer(MutableBlob& out, T value) noexcept
-        {
-            if constexpr (std::endian::native == std::endian::little) {
-                std::memcpy(out.data(), &value, sizeof(T));
-            } else {
-                for (std::size_t i = 0; i < sizeof(T); ++i)
-                    out[i] = static_cast<std::byte>(
-                        value >> (CHAR_BIT * i)
-                    );
-            }
-
-            out = out.subspan(sizeof(T));
-        }
-
-
-        template<std::unsigned_integral T>
-        void read_integer(Blob& in, T& value) noexcept
-        {
-            if constexpr (std::endian::native == std::endian::little) {
-                std::memcpy(&value, in.data(), sizeof(T));
-            } else {
-                std::uint64_t result{};
-
-                for (std::size_t i = 0; i < sizeof(T); ++i)
-                    result |= std::to_integer<std::uint64_t>(in[i])
-                              << (CHAR_BIT * i);
-
-                value = static_cast<T>(result);
-            }
-
-            in = in.subspan(sizeof(T));
-        }
-
-
-        void write_header(
-            MutableBlob out,
-            const Header& header
-        ) noexcept
-        {
-            Header::Layout::visit(header, [&](auto value) {
-                write_integer(out, value);
-            });
-        }
-
-
-        // CRC-32/ISO-HDLC
-
-        constexpr auto crc_table = [] {
-            std::array<std::uint32_t, 256> table{};
-
-            for (std::uint32_t i = 0; i < table.size(); ++i) {
-                auto value = i;
-
-                for (int bit = 0; bit < 8; ++bit)
-                    value = (value >> 1) ^
-                            ((value & 1u) ? 0xEDB88320u : 0u);
-
-                table[i] = value;
-            }
-
-            return table;
-        }();
-
-
-        class Crc32 {
-
-            std::uint32_t state_ = 0xFFFFFFFFu;
-
-        public:
-
-            void append(Blob data) noexcept
-            {
-                for (auto byte : data) {
-                    auto word = std::to_integer<std::uint32_t>(byte);
-
-                    for (int shift = 0; shift < CHAR_BIT; shift += 8)
-                        state_ = (state_ >> 8) ^
-                            crc_table[(state_ ^ (word >> shift)) & 0xFFu];
-                }
-            }
-
-
-            [[nodiscard]]
-            std::uint32_t value() const noexcept
-            {
-                return state_ ^ 0xFFFFFFFFu;
-            }
-        };
-
-
-        [[nodiscard]]
-        auto fields(const LogEntry& entry) noexcept
-        {
-            return std::array<Blob, 4>{
-                std::as_bytes(std::span{entry.tag}),
-                std::as_bytes(std::span{entry.message}),
-                std::as_bytes(std::span{entry.format}),
-                entry.blob
-            };
-        }
-
-
-        [[nodiscard]]
-        bool overlaps(Blob a, Blob b) noexcept
-        {
-            if (a.empty() || b.empty())
-                return false;
-
-            const std::less<const std::byte*> before;
-
-            return before(a.data(), b.data() + b.size()) &&
-                   before(b.data(), a.data() + a.size());
-        }
+        static_assert(prev_offset < covered_offset);
+        static_assert(prev_inv_offset < covered_offset);
+        static_assert(next_offset < covered_offset);
+        static_assert(next_inv_offset < covered_offset);
+        static_assert(crc_offset < covered_offset);
 
 
         [[nodiscard]]
         bool take_string(
-            Blob& in,
+            Blob& source,
             std::uint32_t length,
             std::string_view& result
         ) noexcept
         {
-            if (length > in.size())
+            if (length > source.size())
                 return false;
 
             const auto size = static_cast<std::size_t>(length);
@@ -162,11 +61,11 @@ namespace logweaver::impl {
             result = size == 0
                 ? std::string_view{}
                 : std::string_view{
-                    reinterpret_cast<const char*>(in.data()),
+                    reinterpret_cast<const char*>(source.data()),
                     size
                 };
 
-            in = in.subspan(size);
+            source = source.subspan(size);
 
             return true;
         }
@@ -174,9 +73,65 @@ namespace logweaver::impl {
     } // namespace
 
 
+    std::optional<std::size_t> encoded_size(
+        const LogEntry& entry
+    ) noexcept
+    {
+        if (entry.tag.size() >
+                std::numeric_limits<string_size_t>::max() ||
+            entry.message.size() >
+                std::numeric_limits<message_size_t>::max() ||
+            entry.format.size() >
+                std::numeric_limits<string_size_t>::max() ||
+            entry.blob.size() >
+                std::numeric_limits<blob_size_t>::max())
+            return std::nullopt;
+
+        std::size_t result = header_size;
+
+        for (auto field : entry.fields()) {
+            if (field.size() >
+                std::numeric_limits<std::size_t>::max() - result)
+                return std::nullopt;
+
+            result += field.size();
+        }
+
+        return result;
+    }
+
+
+    bool has_signature(Blob source) noexcept
+    {
+        if (source.size() < sizeof(Header::signature))
+            return false;
+
+        return read_at<std::uint64_t>(
+            source,
+            signature_offset
+        ) == Header::signature_v2;
+    }
+
+
+    bool invalidate_record(MutableBlob destination) noexcept
+    {
+        if (destination.size() < sizeof(Header::signature))
+            return false;
+
+        write_at(
+            destination,
+            signature_offset,
+            std::uint64_t{}
+        );
+
+        return true;
+    }
+
+
     std::optional<RecordView> read_record(Blob source) noexcept
     {
-        if (source.size() < header_size)
+        if (source.size() < header_size ||
+            !has_signature(source))
             return std::nullopt;
 
         RecordView record;
@@ -184,12 +139,11 @@ namespace logweaver::impl {
         auto& h = record.header;
         auto& entry = record.entry;
 
-        Header::Layout::visit(h, [&](auto& value) {
-            read_integer(source, value);
-        });
+        read_header(source, h);
 
-        if (h.signature != Header::signature_v1 ||
-            !take_string(source, h.tag_size, entry.tag) ||
+        source = source.subspan(header_size);
+
+        if (!take_string(source, h.tag_size, entry.tag) ||
             !take_string(source, h.message_size, entry.message) ||
             !take_string(source, h.format_size, entry.format) ||
             h.blob_size > source.size())
@@ -206,70 +160,92 @@ namespace logweaver::impl {
     bool write_record(
         MutableBlob destination,
         counter_t counter,
+        offset_t prev,
         offset_t next,
         const LogEntry& entry,
         timestamp_t utc_time,
         timestamp_t sort_time
     ) noexcept
     {
-        if (destination.size() < header_size ||
-            entry.tag.size() > std::numeric_limits<string_size_t>::max() ||
-            entry.message.size() > std::numeric_limits<message_size_t>::max() ||
-            entry.format.size() > std::numeric_limits<string_size_t>::max() ||
-            entry.blob.size() > std::numeric_limits<blob_size_t>::max())
+        const auto size = encoded_size(entry);
+
+        if (!size || *size > destination.size())
             return false;
 
-        const auto payload = fields(entry);
+        auto record = destination.first(*size);
 
-        auto remaining = destination.size() - header_size;
+        const auto fields = entry.fields();
 
-        for (auto field : payload) {
-            if (field.size() > remaining)
-                return false;
-
-            remaining -= field.size();
-        }
-
-        auto record = destination.first(
-            destination.size() - remaining
-        );
-
-        for (auto field : payload)
+        for (auto field : fields)
             if (overlaps(record, field))
                 return false;
 
         const Header header{
-            .signature = Header::signature_v1,
+            .signature = 0,
+            .prev = prev,
+            .prev_inv = static_cast<offset_t>(~prev),
             .next = next,
             .next_inv = static_cast<offset_t>(~next),
             .crc = 0,
             .counter = counter,
             .utc_time = utc_time,
             .sort_time = sort_time,
-            .message_size = static_cast<message_size_t>(entry.message.size()),
-            .blob_size = static_cast<blob_size_t>(entry.blob.size()),
-            .tag_size = static_cast<string_size_t>(entry.tag.size()),
-            .format_size = static_cast<string_size_t>(entry.format.size())
+            .message_size =
+                static_cast<message_size_t>(entry.message.size()),
+            .blob_size =
+                static_cast<blob_size_t>(entry.blob.size()),
+            .tag_size =
+                static_cast<string_size_t>(entry.tag.size()),
+            .format_size =
+                static_cast<string_size_t>(entry.format.size())
         };
 
         write_header(record, header);
 
         auto out = record.subspan(header_size);
 
-        for (auto field : payload) {
+        for (auto field : fields) {
             if (!field.empty())
-                std::memcpy(out.data(), field.data(), field.size());
+                store_bytes(
+                    out.data(),
+                    field.data(),
+                    field.size()
+                );
 
             out = out.subspan(field.size());
         }
 
-        Crc32 crc;
+        write_at(
+            record,
+            crc_offset,
+            crc32(record.subspan(covered_offset))
+        );
 
-        crc.append(record.subspan(covered_offset));
+        write_at(
+            record,
+            signature_offset,
+            Header::signature_v2
+        );
 
-        auto checksum = record.subspan(crc_offset);
+        return true;
+    }
 
-        write_integer(checksum, crc.value());
+
+    bool update_prev(
+        MutableBlob destination,
+        offset_t prev
+    ) noexcept
+    {
+        if (!read_record(destination))
+            return false;
+
+        write_at(destination, prev_offset, prev);
+
+        write_at(
+            destination,
+            prev_inv_offset,
+            static_cast<offset_t>(~prev)
+        );
 
         return true;
     }
@@ -283,29 +259,29 @@ namespace logweaver::impl {
         if (!read_record(destination))
             return false;
 
-        auto links = destination.subspan(link_offset);
+        write_at(destination, next_offset, next);
 
-        write_integer(links, next);
-        write_integer(links, static_cast<offset_t>(~next));
+        write_at(
+            destination,
+            next_inv_offset,
+            static_cast<offset_t>(~next)
+        );
 
         return true;
     }
 
 
-    bool check_integrity(const RecordView& record) noexcept
+    bool check_payload(const RecordView& record) noexcept
     {
         const auto& h = record.header;
         const auto& entry = record.entry;
 
-        if (h.signature != Header::signature_v1 ||
-            h.next_inv != static_cast<offset_t>(~h.next) ||
+        if (h.signature != Header::signature_v2 ||
             h.tag_size != entry.tag.size() ||
             h.message_size != entry.message.size() ||
             h.format_size != entry.format.size() ||
             h.blob_size != entry.blob.size())
             return false;
-
-        // Reconstruct the serialized header from the decoded snapshot.
 
         std::array<std::byte, header_size> bytes;
 
@@ -315,10 +291,17 @@ namespace logweaver::impl {
 
         crc.append(Blob{bytes}.subspan(covered_offset));
 
-        for (auto field : fields(entry))
+        for (auto field : entry.fields())
             crc.append(field);
 
         return h.crc == crc.value();
+    }
+
+
+    bool check_integrity(const RecordView& record) noexcept
+    {
+        return record.header.valid_links() &&
+               check_payload(record);
     }
 
 

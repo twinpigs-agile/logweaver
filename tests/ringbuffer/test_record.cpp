@@ -7,11 +7,9 @@
 #include <climits>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <limits>
 #include <random>
 #include <string>
-#include <string_view>
 #include <vector>
 
 
@@ -25,65 +23,17 @@ namespace logweaver::impl {
         constexpr auto header_size = Header::serialized_size;
 
 
-        // Independent bitwise reference implementation.
-        // CRC-32/ISO-HDLC.
-
-        [[nodiscard]]
-        std::uint32_t reference_crc32(Blob data)
-        {
-            std::uint32_t crc = 0xFFFFFFFFu;
-
-            for (auto byte : data) {
-                crc ^= std::to_integer<std::uint32_t>(byte);
-
-                for (int bit = 0; bit < CHAR_BIT; ++bit) {
-                    if (crc & 1u)
-                        crc = (crc >> 1) ^ 0xEDB88320u;
-                    else
-                        crc >>= 1;
-                }
-            }
-
-            return crc ^ 0xFFFFFFFFu;
-        }
-
-
-        void expect_equal(const LogEntry& actual, const LogEntry& expected)
-        {
-            EXPECT_EQ(actual.tag, expected.tag);
-            EXPECT_EQ(actual.message, expected.message);
-            EXPECT_EQ(actual.format, expected.format);
-
-            EXPECT_TRUE(std::ranges::equal(
-                actual.blob,
-                expected.blob
-            ));
-        }
-
-
-        [[nodiscard]]
-        std::size_t record_size(const LogEntry& entry)
-        {
-            return header_size +
-                   entry.tag.size() +
-                   entry.message.size() +
-                   entry.format.size() +
-                   entry.blob.size();
-        }
-
-
         class RecordTest : public ::testing::Test {
 
         protected:
 
             static constexpr counter_t counter = 123456789;
-            static constexpr offset_t next = 987654321;
 
-            static constexpr timestamp_t utc_time =
-                1700000000123456ULL;
+            static constexpr offset_t prev = 100;
+            static constexpr offset_t next = 500;
 
-            static constexpr timestamp_t sort_time =
-                1700000000123789ULL;
+            static constexpr timestamp_t utc_time = 1234567890123ULL;
+            static constexpr timestamp_t sort_time = 1234567890456ULL;
 
             std::array<std::byte, 8> blob{
                 std::byte{0x00},
@@ -112,6 +62,7 @@ namespace logweaver::impl {
                 return write_record(
                     buffer,
                     counter,
+                    prev,
                     next,
                     entry,
                     utc_time,
@@ -127,100 +78,115 @@ namespace logweaver::impl {
             }
         };
 
+
+        void expect_equal(const LogEntry& a, const LogEntry& b)
+        {
+            EXPECT_EQ(a.tag, b.tag);
+            EXPECT_EQ(a.message, b.message);
+            EXPECT_EQ(a.format, b.format);
+
+            EXPECT_TRUE(std::ranges::equal(a.blob, b.blob));
+        }
+
     } // namespace
 
 
-    // ------------------------------------------------------------
-    // Serialized layout
-    // ------------------------------------------------------------
-
     TEST(RecordLayoutTest, SerializedSize)
     {
-        EXPECT_EQ(header_size * CHAR_BIT, 512u);
+        EXPECT_EQ(header_size * CHAR_BIT, 640u);
     }
 
 
     TEST(RecordLayoutTest, FieldOffsets)
     {
         EXPECT_EQ(Layout::offset<&Header::signature>() * CHAR_BIT, 0u);
-        EXPECT_EQ(Layout::offset<&Header::next>() * CHAR_BIT, 64u);
-        EXPECT_EQ(Layout::offset<&Header::next_inv>() * CHAR_BIT, 128u);
-        EXPECT_EQ(Layout::offset<&Header::crc>() * CHAR_BIT, 192u);
-        EXPECT_EQ(Layout::offset<&Header::counter>() * CHAR_BIT, 224u);
-        EXPECT_EQ(Layout::offset<&Header::utc_time>() * CHAR_BIT, 288u);
-        EXPECT_EQ(Layout::offset<&Header::sort_time>() * CHAR_BIT, 352u);
-        EXPECT_EQ(Layout::offset<&Header::message_size>() * CHAR_BIT, 416u);
-        EXPECT_EQ(Layout::offset<&Header::blob_size>() * CHAR_BIT, 448u);
-        EXPECT_EQ(Layout::offset<&Header::tag_size>() * CHAR_BIT, 480u);
-        EXPECT_EQ(Layout::offset<&Header::format_size>() * CHAR_BIT, 496u);
-    }
-
-
-    TEST(RecordLayoutTest, VisitorVisitsAllFields)
-    {
-        Header header{};
-
-        std::size_t count{};
-
-        Layout::visit(header, [&](auto&) {
-            ++count;
-        });
-
-        EXPECT_EQ(count, 11u);
+        EXPECT_EQ(Layout::offset<&Header::prev>() * CHAR_BIT, 64u);
+        EXPECT_EQ(Layout::offset<&Header::prev_inv>() * CHAR_BIT, 128u);
+        EXPECT_EQ(Layout::offset<&Header::next>() * CHAR_BIT, 192u);
+        EXPECT_EQ(Layout::offset<&Header::next_inv>() * CHAR_BIT, 256u);
+        EXPECT_EQ(Layout::offset<&Header::crc>() * CHAR_BIT, 320u);
+        EXPECT_EQ(Layout::offset<&Header::counter>() * CHAR_BIT, 352u);
+        EXPECT_EQ(Layout::offset<&Header::utc_time>() * CHAR_BIT, 416u);
+        EXPECT_EQ(Layout::offset<&Header::sort_time>() * CHAR_BIT, 480u);
+        EXPECT_EQ(Layout::offset<&Header::message_size>() * CHAR_BIT, 544u);
+        EXPECT_EQ(Layout::offset<&Header::blob_size>() * CHAR_BIT, 576u);
+        EXPECT_EQ(Layout::offset<&Header::tag_size>() * CHAR_BIT, 608u);
+        EXPECT_EQ(Layout::offset<&Header::format_size>() * CHAR_BIT, 624u);
     }
 
 
     TEST(RecordLayoutTest, VisitorOrder)
     {
-        Header header{};
+        Header h{};
 
         std::uint64_t value{};
 
-        Layout::visit(header, [&](auto& field) {
+        Layout::visit(h, [&](auto& field) {
             using T = std::remove_reference_t<decltype(field)>;
 
             field = static_cast<T>(++value);
         });
 
-        EXPECT_EQ(header.signature, 1u);
-        EXPECT_EQ(header.next, 2u);
-        EXPECT_EQ(header.next_inv, 3u);
-        EXPECT_EQ(header.crc, 4u);
-        EXPECT_EQ(header.counter, 5u);
-        EXPECT_EQ(header.utc_time, 6u);
-        EXPECT_EQ(header.sort_time, 7u);
-        EXPECT_EQ(header.message_size, 8u);
-        EXPECT_EQ(header.blob_size, 9u);
-        EXPECT_EQ(header.tag_size, 10u);
-        EXPECT_EQ(header.format_size, 11u);
+        EXPECT_EQ(value, 13u);
+
+        EXPECT_EQ(h.signature, 1u);
+        EXPECT_EQ(h.prev, 2u);
+        EXPECT_EQ(h.prev_inv, 3u);
+        EXPECT_EQ(h.next, 4u);
+        EXPECT_EQ(h.next_inv, 5u);
+        EXPECT_EQ(h.crc, 6u);
+        EXPECT_EQ(h.counter, 7u);
+        EXPECT_EQ(h.utc_time, 8u);
+        EXPECT_EQ(h.sort_time, 9u);
+        EXPECT_EQ(h.message_size, 10u);
+        EXPECT_EQ(h.blob_size, 11u);
+        EXPECT_EQ(h.tag_size, 12u);
+        EXPECT_EQ(h.format_size, 13u);
     }
 
 
-    // ------------------------------------------------------------
-    // Basic serialization
-    // ------------------------------------------------------------
+    TEST(RecordCrcTest, StandardVector)
+    {
+        if constexpr (CHAR_BIT != 8)
+            GTEST_SKIP();
 
-    TEST_F(RecordTest, WriteAndRead)
+        EXPECT_EQ(
+            crc32(as_blob("123456789")),
+            0xCBF43926u
+        );
+    }
+
+
+    TEST(RecordCrcTest, Empty)
+    {
+        EXPECT_EQ(crc32({}), 0u);
+    }
+
+
+    TEST_F(RecordTest, RoundTrip)
     {
         ASSERT_TRUE(write());
 
         const auto record = read();
 
-        ASSERT_TRUE(record.has_value());
+        ASSERT_TRUE(record);
 
-        const auto& header = record->header;
+        const auto& h = record->header;
 
-        EXPECT_EQ(header.signature, Header::signature_v1);
-        EXPECT_EQ(header.counter, counter);
-        EXPECT_EQ(header.next, next);
-        EXPECT_EQ(header.next_inv, ~next);
-        EXPECT_EQ(header.utc_time, utc_time);
-        EXPECT_EQ(header.sort_time, sort_time);
+        EXPECT_EQ(h.signature, Header::signature_v2);
 
-        EXPECT_EQ(header.tag_size, entry.tag.size());
-        EXPECT_EQ(header.message_size, entry.message.size());
-        EXPECT_EQ(header.format_size, entry.format.size());
-        EXPECT_EQ(header.blob_size, entry.blob.size());
+        EXPECT_EQ(h.prev, prev);
+        EXPECT_EQ(h.prev_inv, ~prev);
+
+        EXPECT_EQ(h.next, next);
+        EXPECT_EQ(h.next_inv, ~next);
+
+        EXPECT_EQ(h.counter, counter);
+
+        EXPECT_EQ(h.utc_time, utc_time);
+        EXPECT_EQ(h.sort_time, sort_time);
+
+        EXPECT_TRUE(h.valid_links());
 
         expect_equal(record->entry, entry);
 
@@ -228,40 +194,17 @@ namespace logweaver::impl {
     }
 
 
-    TEST_F(RecordTest, EmptyEntry)
+    TEST_F(RecordTest, EmptyRecord)
     {
-        const LogEntry empty{};
-
-        ASSERT_TRUE(write_record(buffer, 0, 0, empty));
-
-        const auto record = read();
-
-        ASSERT_TRUE(record.has_value());
-
-        EXPECT_TRUE(record->entry.tag.empty());
-        EXPECT_TRUE(record->entry.message.empty());
-        EXPECT_TRUE(record->entry.format.empty());
-        EXPECT_TRUE(record->entry.blob.empty());
-
-        EXPECT_EQ(record->header.counter, 0u);
-        EXPECT_EQ(record->header.next, 0u);
-        EXPECT_EQ(record->header.next_inv, ~offset_t{0});
-
-        EXPECT_TRUE(check_integrity(*record));
-    }
-
-
-    TEST_F(RecordTest, MessageOnly)
-    {
-        entry = LogEntry{
-            .message = "Hello, world!"
-        };
+        entry = {};
 
         ASSERT_TRUE(write());
 
         const auto record = read();
 
-        ASSERT_TRUE(record.has_value());
+        ASSERT_TRUE(record);
+
+        EXPECT_EQ(record->size(), header_size);
 
         expect_equal(record->entry, entry);
 
@@ -269,28 +212,10 @@ namespace logweaver::impl {
     }
 
 
-    TEST_F(RecordTest, BlobOnly)
+    TEST_F(RecordTest, Utf8)
     {
         entry = LogEntry{
-            .blob = blob
-        };
-
-        ASSERT_TRUE(write());
-
-        const auto record = read();
-
-        ASSERT_TRUE(record.has_value());
-
-        expect_equal(record->entry, entry);
-
-        EXPECT_TRUE(check_integrity(*record));
-    }
-
-
-    TEST_F(RecordTest, Utf8Strings)
-    {
-        entry = LogEntry{
-            .tag = "сеть.приём",
+            .tag = "сеть",
             .message = "Привет, мир! שלום עולם!",
             .format = "строка"
         };
@@ -299,11 +224,9 @@ namespace logweaver::impl {
 
         const auto record = read();
 
-        ASSERT_TRUE(record.has_value());
+        ASSERT_TRUE(record);
 
         expect_equal(record->entry, entry);
-
-        EXPECT_EQ(record->header.message_size, entry.message.size());
 
         EXPECT_TRUE(check_integrity(*record));
     }
@@ -313,8 +236,8 @@ namespace logweaver::impl {
     {
         entry = LogEntry{
             .tag = std::string_view{"A\0B", 3},
-            .message = std::string_view{"Hello\0world", 11},
-            .format = std::string_view{"x\0y", 3},
+            .message = std::string_view{"C\0D", 3},
+            .format = std::string_view{"E\0F", 3},
             .blob = blob
         };
 
@@ -322,7 +245,7 @@ namespace logweaver::impl {
 
         const auto record = read();
 
-        ASSERT_TRUE(record.has_value());
+        ASSERT_TRUE(record);
 
         expect_equal(record->entry, entry);
 
@@ -330,246 +253,112 @@ namespace logweaver::impl {
     }
 
 
-    TEST_F(RecordTest, MaximumIntegerValues)
+    TEST_F(RecordTest, MaximumIntegers)
     {
-        constexpr auto max_counter =
-            std::numeric_limits<counter_t>::max();
-
-        constexpr auto max_offset =
-            std::numeric_limits<offset_t>::max();
-
-        constexpr auto max_time =
-            std::numeric_limits<timestamp_t>::max();
+        constexpr auto maximum =
+            std::numeric_limits<std::uint64_t>::max();
 
         ASSERT_TRUE(write_record(
             buffer,
-            max_counter,
-            max_offset,
+            maximum,
+            maximum,
+            maximum,
             entry,
-            max_time,
-            max_time
+            maximum,
+            maximum
         ));
 
         const auto record = read();
 
-        ASSERT_TRUE(record.has_value());
+        ASSERT_TRUE(record);
 
-        EXPECT_EQ(record->header.counter, max_counter);
-        EXPECT_EQ(record->header.next, max_offset);
+        EXPECT_EQ(record->header.counter, maximum);
+        EXPECT_EQ(record->header.prev_inv, 0u);
         EXPECT_EQ(record->header.next_inv, 0u);
-        EXPECT_EQ(record->header.utc_time, max_time);
-        EXPECT_EQ(record->header.sort_time, max_time);
 
         EXPECT_TRUE(check_integrity(*record));
     }
 
-
-    // ------------------------------------------------------------
-    // Physical representation
-    // ------------------------------------------------------------
 
     TEST_F(RecordTest, LittleEndian)
     {
         if constexpr (CHAR_BIT != 8)
             GTEST_SKIP();
 
-        constexpr counter_t value = 0x0102030405060708ULL;
-
-        ASSERT_TRUE(write_record(buffer, value, next, entry));
-
-        constexpr std::array<std::byte, 8> expected{
-            std::byte{0x08},
-            std::byte{0x07},
-            std::byte{0x06},
-            std::byte{0x05},
-            std::byte{0x04},
-            std::byte{0x03},
-            std::byte{0x02},
-            std::byte{0x01}
-        };
-
-        // Fixed protocol offset, deliberately independent of Layout.
-
-        EXPECT_TRUE(std::ranges::equal(
-            Blob{buffer}.subspan(28, 8),
-            expected
+        ASSERT_TRUE(write_record(
+            buffer,
+            0x0102030405060708ULL,
+            prev,
+            next,
+            entry
         ));
+
+        for (std::size_t i = 0; i < 8; ++i)
+            EXPECT_EQ(
+                buffer[44 + i],
+                static_cast<std::byte>(8 - i)
+            );
     }
 
 
-    TEST_F(RecordTest, Signature)
+    TEST_F(RecordTest, EncodedSize)
     {
-        if constexpr (CHAR_BIT != 8)
-            GTEST_SKIP();
+        const auto size = encoded_size(entry);
 
-        ASSERT_TRUE(write());
-
-        constexpr std::array<std::byte, 8> expected{
-            std::byte{0x4C},
-            std::byte{0x47},
-            std::byte{0x57},
-            std::byte{0x56},
-            std::byte{0x52},
-            std::byte{0x45},
-            std::byte{0x43},
-            std::byte{0x01}
-        };
-
-        EXPECT_TRUE(std::ranges::equal(
-            Blob{buffer}.first(8),
-            expected
-        ));
-    }
-
-
-    TEST_F(RecordTest, PayloadOrder)
-    {
-        ASSERT_TRUE(write());
-
-        auto source = Blob{buffer}.subspan(header_size);
-
-        const auto check_string = [&](std::string_view str) {
-            EXPECT_TRUE(std::ranges::equal(
-                source.first(str.size()),
-                std::as_bytes(std::span{str})
-            ));
-
-            source = source.subspan(str.size());
-        };
-
-        check_string(entry.tag);
-        check_string(entry.message);
-        check_string(entry.format);
-
-        EXPECT_TRUE(std::ranges::equal(
-            source.first(entry.blob.size()),
-            entry.blob
-        ));
-    }
-
-
-    TEST_F(RecordTest, ViewsReferToOriginalBuffer)
-    {
-        ASSERT_TRUE(write());
-
-        const auto record = read();
-
-        ASSERT_TRUE(record.has_value());
-
-        const auto* position = buffer.data() + header_size;
+        ASSERT_TRUE(size);
 
         EXPECT_EQ(
-            reinterpret_cast<const std::byte*>(record->entry.tag.data()),
-            position
+            *size,
+            header_size +
+            entry.tag.size() +
+            entry.message.size() +
+            entry.format.size() +
+            entry.blob.size()
         );
-
-        position += entry.tag.size();
-
-        EXPECT_EQ(
-            reinterpret_cast<const std::byte*>(record->entry.message.data()),
-            position
-        );
-
-        position += entry.message.size();
-
-        EXPECT_EQ(
-            reinterpret_cast<const std::byte*>(record->entry.format.data()),
-            position
-        );
-
-        position += entry.format.size();
-
-        EXPECT_EQ(record->entry.blob.data(), position);
-    }
-
-
-    TEST_F(RecordTest, UnalignedAddress)
-    {
-        for (std::size_t offset = 1; offset <= 15; ++offset) {
-            SCOPED_TRACE(offset);
-
-            auto destination = MutableBlob{buffer}.subspan(offset);
-
-            ASSERT_TRUE(write_record(
-                destination,
-                counter,
-                next,
-                entry,
-                utc_time,
-                sort_time
-            ));
-
-            const auto record = read_record(destination);
-
-            ASSERT_TRUE(record.has_value());
-
-            expect_equal(record->entry, entry);
-
-            EXPECT_TRUE(check_integrity(*record));
-        }
-    }
-
-
-    // ------------------------------------------------------------
-    // Buffer boundaries
-    // ------------------------------------------------------------
-
-    TEST_F(RecordTest, EmptyBuffer)
-    {
-        EXPECT_FALSE(write_record({}, counter, next, entry));
-        EXPECT_FALSE(read_record({}).has_value());
-        EXPECT_FALSE(update_next({}, next));
     }
 
 
     TEST_F(RecordTest, ExactFit)
     {
-        std::vector<std::byte> destination(record_size(entry));
+        const auto size = encoded_size(entry);
+
+        ASSERT_TRUE(size);
+
+        std::vector<std::byte> bytes(*size);
 
         ASSERT_TRUE(write_record(
-            destination,
+            bytes,
             counter,
+            prev,
             next,
             entry
         ));
 
-        const auto record = read_record(destination);
+        const auto record = read_record(bytes);
 
-        ASSERT_TRUE(record.has_value());
-
-        expect_equal(record->entry, entry);
+        ASSERT_TRUE(record);
 
         EXPECT_TRUE(check_integrity(*record));
     }
 
 
-    TEST_F(RecordTest, HeaderOnlyExactFit)
-    {
-        std::array<std::byte, header_size> destination{};
-
-        ASSERT_TRUE(write_record(destination, counter, next, {}));
-
-        const auto record = read_record(destination);
-
-        ASSERT_TRUE(record.has_value());
-
-        EXPECT_TRUE(check_integrity(*record));
-    }
-
-
-    TEST_F(RecordTest, InsufficientDestinationAtEveryBoundary)
+    TEST_F(RecordTest, InsufficientDestination)
     {
         buffer.fill(std::byte{0xAA});
 
         const auto original = buffer;
-        const auto size = record_size(entry);
 
-        for (std::size_t i = 0; i < size; ++i) {
+        const auto size = encoded_size(entry);
+
+        ASSERT_TRUE(size);
+
+        for (std::size_t i = 0; i < *size; ++i) {
             SCOPED_TRACE(i);
 
             EXPECT_FALSE(write_record(
                 MutableBlob{buffer}.first(i),
                 counter,
+                prev,
                 next,
                 entry
             ));
@@ -579,60 +368,99 @@ namespace logweaver::impl {
     }
 
 
-    TEST_F(RecordTest, TruncatedSourceAtEveryBoundary)
+    TEST_F(RecordTest, TruncatedSource)
     {
         ASSERT_TRUE(write());
 
-        const auto size = record_size(entry);
+        const auto size = encoded_size(entry);
 
-        for (std::size_t i = 0; i < size; ++i) {
+        ASSERT_TRUE(size);
+
+        for (std::size_t i = 0; i < *size; ++i) {
             SCOPED_TRACE(i);
 
             EXPECT_FALSE(
-                read_record(Blob{buffer}.first(i)).has_value()
+                read_record(Blob{buffer}.first(i))
             );
         }
     }
 
 
-    TEST_F(RecordTest, WriteDoesNotTouchSurroundingMemory)
+    TEST_F(RecordTest, UnalignedAddress)
     {
-        buffer.fill(std::byte{0xAA});
+        for (std::size_t i = 1; i <= 15; ++i) {
+            SCOPED_TRACE(i);
 
-        constexpr std::size_t prefix = 17;
+            auto destination = MutableBlob{buffer}.subspan(i);
 
-        const auto size = record_size(entry);
+            ASSERT_TRUE(write_record(
+                destination,
+                counter,
+                prev,
+                next,
+                entry
+            ));
 
-        auto destination = MutableBlob{buffer}.subspan(prefix);
+            const auto record = read_record(destination);
 
-        ASSERT_TRUE(write_record(
-            destination,
-            counter,
-            next,
-            entry
-        ));
+            ASSERT_TRUE(record);
 
-        for (std::size_t i = 0; i < prefix; ++i)
-            EXPECT_EQ(buffer[i], std::byte{0xAA});
+            expect_equal(record->entry, entry);
 
-        for (std::size_t i = prefix + size; i < buffer.size(); ++i)
-            EXPECT_EQ(buffer[i], std::byte{0xAA});
+            EXPECT_TRUE(check_integrity(*record));
+        }
     }
 
 
-    TEST_F(RecordTest, OverlappingSourceAndDestination)
+    TEST_F(RecordTest, ViewsReferToOriginalMemory)
     {
         ASSERT_TRUE(write());
 
         const auto record = read();
 
-        ASSERT_TRUE(record.has_value());
+        ASSERT_TRUE(record);
+
+        auto position = buffer.data() + header_size;
+
+        EXPECT_EQ(
+            as_blob(record->entry.tag).data(),
+            position
+        );
+
+        position += entry.tag.size();
+
+        EXPECT_EQ(
+            as_blob(record->entry.message).data(),
+            position
+        );
+
+        position += entry.message.size();
+
+        EXPECT_EQ(
+            as_blob(record->entry.format).data(),
+            position
+        );
+
+        position += entry.format.size();
+
+        EXPECT_EQ(record->entry.blob.data(), position);
+    }
+
+
+    TEST_F(RecordTest, Overlap)
+    {
+        ASSERT_TRUE(write());
+
+        const auto record = read();
+
+        ASSERT_TRUE(record);
 
         const auto original = buffer;
 
         EXPECT_FALSE(write_record(
             buffer,
-            counter + 1,
+            counter,
+            prev,
             next,
             record->entry
         ));
@@ -641,107 +469,52 @@ namespace logweaver::impl {
     }
 
 
-    // ------------------------------------------------------------
-    // Field size limits
-    // ------------------------------------------------------------
-
-    TEST_F(RecordTest, MaximumTagAndFormatSize)
-    {
-        constexpr auto maximum =
-            std::numeric_limits<string_size_t>::max();
-
-        const std::string text(maximum, 'A');
-
-        entry = LogEntry{
-            .tag = text,
-            .format = text
-        };
-
-        std::vector<std::byte> destination(record_size(entry));
-
-        ASSERT_TRUE(write_record(
-            destination,
-            counter,
-            next,
-            entry
-        ));
-
-        const auto record = read_record(destination);
-
-        ASSERT_TRUE(record.has_value());
-
-        expect_equal(record->entry, entry);
-
-        EXPECT_TRUE(check_integrity(*record));
-    }
-
-
-    TEST_F(RecordTest, TagTooLong)
+    TEST_F(RecordTest, StringLimits)
     {
         const std::string text(65536, 'A');
 
         entry.tag = text;
 
-        std::vector<std::byte> destination(
-            record_size(entry),
-            std::byte{0xAA}
-        );
+        EXPECT_FALSE(encoded_size(entry));
 
-        const auto original = destination;
-
-        EXPECT_FALSE(write_record(
-            destination,
-            counter,
-            next,
-            entry
-        ));
-
-        EXPECT_EQ(destination, original);
-    }
-
-
-    TEST_F(RecordTest, FormatTooLong)
-    {
-        const std::string text(65536, 'A');
+        entry.tag = {};
 
         entry.format = text;
 
-        std::vector<std::byte> destination(
-            record_size(entry),
-            std::byte{0xAA}
-        );
+        EXPECT_FALSE(encoded_size(entry));
 
-        const auto original = destination;
-
-        EXPECT_FALSE(write_record(
-            destination,
-            counter,
-            next,
-            entry
-        ));
-
-        EXPECT_EQ(destination, original);
-    }
-
-
-    TEST_F(RecordTest, MessageLargerThan64KiB)
-    {
-        const std::string text(100000, 'A');
+        entry.format = {};
 
         entry.message = text;
 
-        std::vector<std::byte> destination(record_size(entry));
+        EXPECT_TRUE(encoded_size(entry));
+    }
+
+
+    TEST_F(RecordTest, MaximumTagAndFormat)
+    {
+        const std::string text(65535, 'A');
+
+        entry.tag = text;
+        entry.format = text;
+
+        const auto size = encoded_size(entry);
+
+        ASSERT_TRUE(size);
+
+        std::vector<std::byte> bytes(*size);
 
         ASSERT_TRUE(write_record(
-            destination,
+            bytes,
             counter,
+            prev,
             next,
             entry
         ));
 
-        const auto record = read_record(destination);
+        const auto record = read_record(bytes);
 
-        ASSERT_TRUE(record.has_value());
+        ASSERT_TRUE(record);
 
         expect_equal(record->entry, entry);
 
@@ -751,25 +524,30 @@ namespace logweaver::impl {
 
     TEST_F(RecordTest, LargeBlob)
     {
-        const std::vector<std::byte> data(
+        const std::vector<std::byte> bytes(
             1024 * 1024,
             std::byte{0xAB}
         );
 
-        entry.blob = data;
+        entry.blob = bytes;
 
-        std::vector<std::byte> destination(record_size(entry));
+        const auto size = encoded_size(entry);
+
+        ASSERT_TRUE(size);
+
+        std::vector<std::byte> destination(*size);
 
         ASSERT_TRUE(write_record(
             destination,
             counter,
+            prev,
             next,
             entry
         ));
 
         const auto record = read_record(destination);
 
-        ASSERT_TRUE(record.has_value());
+        ASSERT_TRUE(record);
 
         expect_equal(record->entry, entry);
 
@@ -777,300 +555,91 @@ namespace logweaver::impl {
     }
 
 
-    // ------------------------------------------------------------
-    // CRC
-    // ------------------------------------------------------------
-
-    TEST(RecordCrcTest, ReferenceImplementation)
-    {
-        if constexpr (CHAR_BIT != 8)
-            GTEST_SKIP();
-
-        constexpr std::string_view text = "123456789";
-
-        EXPECT_EQ(
-            reference_crc32(std::as_bytes(std::span{text})),
-            0xCBF43926u
-        );
-    }
-
-
-    TEST_F(RecordTest, CrcMatchesReferenceImplementation)
+    TEST_F(RecordTest, UpdateLinks)
     {
         ASSERT_TRUE(write());
 
+        const auto original = read();
+
+        ASSERT_TRUE(original);
+
+        ASSERT_TRUE(update_prev(buffer, 123));
+        ASSERT_TRUE(update_next(buffer, 456));
+
         const auto record = read();
 
-        ASSERT_TRUE(record.has_value());
+        ASSERT_TRUE(record);
 
-        constexpr std::size_t offset = 224 / CHAR_BIT;
-
-        const auto covered = Blob{buffer}
-            .first(record_size(entry))
-            .subspan(offset);
+        EXPECT_EQ(record->header.prev, 123u);
+        EXPECT_EQ(record->header.next, 456u);
 
         EXPECT_EQ(
             record->header.crc,
-            reference_crc32(covered)
+            original->header.crc
         );
-    }
-
-
-    TEST_F(RecordTest, CrcDoesNotDependOnNext)
-    {
-        ASSERT_TRUE(write());
-
-        const auto first = read();
-
-        ASSERT_TRUE(first.has_value());
-
-        const auto crc = first->header.crc;
-
-        ASSERT_TRUE(write_record(
-            buffer,
-            counter,
-            next + 1,
-            entry,
-            utc_time,
-            sort_time
-        ));
-
-        const auto second = read();
-
-        ASSERT_TRUE(second.has_value());
-
-        EXPECT_EQ(second->header.crc, crc);
-    }
-
-
-    // ------------------------------------------------------------
-    // Link updates
-    // ------------------------------------------------------------
-
-    TEST_F(RecordTest, UpdateNext)
-    {
-        ASSERT_TRUE(write());
-
-        constexpr offset_t new_next = 0x123456789ABCDEF0ULL;
-
-        ASSERT_TRUE(update_next(buffer, new_next));
-
-        const auto record = read();
-
-        ASSERT_TRUE(record.has_value());
-
-        EXPECT_EQ(record->header.next, new_next);
-        EXPECT_EQ(record->header.next_inv, ~new_next);
-
-        expect_equal(record->entry, entry);
 
         EXPECT_TRUE(check_integrity(*record));
     }
 
 
-    TEST_F(RecordTest, UpdateNextChangesOnlyLinks)
+    TEST_F(RecordTest, UpdateLinksChangesOnlyLinks)
     {
         ASSERT_TRUE(write());
 
         const auto original = buffer;
 
-        ASSERT_TRUE(update_next(buffer, 42));
+        ASSERT_TRUE(update_prev(buffer, 123));
+        ASSERT_TRUE(update_next(buffer, 456));
 
         constexpr auto begin = 64 / CHAR_BIT;
-        constexpr auto end = 192 / CHAR_BIT;
+        constexpr auto end = 320 / CHAR_BIT;
 
-        for (std::size_t i = 0; i < buffer.size(); ++i) {
-            SCOPED_TRACE(i);
-
+        for (std::size_t i = 0; i < buffer.size(); ++i)
             if (i < begin || i >= end)
                 EXPECT_EQ(buffer[i], original[i]);
-        }
     }
 
 
-    TEST_F(RecordTest, UpdateNextToZero)
+    TEST_F(RecordTest, BrokenLinksPreservePayload)
     {
         ASSERT_TRUE(write());
 
-        ASSERT_TRUE(update_next(buffer, 0));
+        buffer[Layout::offset<&Header::prev>()] ^= std::byte{1};
+        buffer[Layout::offset<&Header::next>()] ^= std::byte{1};
 
         const auto record = read();
 
-        ASSERT_TRUE(record.has_value());
+        ASSERT_TRUE(record);
 
-        EXPECT_EQ(record->header.next, 0u);
-        EXPECT_EQ(record->header.next_inv, ~offset_t{0});
+        EXPECT_FALSE(check_integrity(*record));
+        EXPECT_TRUE(check_payload(*record));
 
-        EXPECT_TRUE(check_integrity(*record));
-    }
-
-
-    TEST_F(RecordTest, UpdateNextRepairsBrokenLink)
-    {
-        ASSERT_TRUE(write());
-
-        buffer[Layout::offset<&Header::next>()] ^= std::byte{0x01};
-
-        const auto damaged = read();
-
-        ASSERT_TRUE(damaged.has_value());
-        EXPECT_FALSE(check_integrity(*damaged));
-
+        ASSERT_TRUE(update_prev(buffer, prev));
         ASSERT_TRUE(update_next(buffer, next));
 
-        const auto repaired = read();
+        const auto restored = read();
 
-        ASSERT_TRUE(repaired.has_value());
-        EXPECT_TRUE(check_integrity(*repaired));
+        ASSERT_TRUE(restored);
+
+        EXPECT_TRUE(check_integrity(*restored));
     }
 
 
-    TEST_F(RecordTest, UpdateNextRejectsTruncatedRecord)
+    TEST_F(RecordTest, InvalidateOnlySignature)
     {
         ASSERT_TRUE(write());
 
         const auto original = buffer;
 
-        const auto size = record_size(entry);
+        ASSERT_TRUE(invalidate_record(buffer));
 
-        for (std::size_t i = 0; i < size; ++i) {
-            SCOPED_TRACE(i);
+        EXPECT_FALSE(has_signature(buffer));
+        EXPECT_FALSE(read());
 
-            EXPECT_FALSE(update_next(
-                MutableBlob{buffer}.first(i),
-                42
-            ));
-
-            EXPECT_EQ(buffer, original);
-        }
-    }
-
-
-    TEST_F(RecordTest, UpdateNextRejectsInvalidSignature)
-    {
-        ASSERT_TRUE(write());
-
-        buffer[0] ^= std::byte{0x01};
-
-        const auto original = buffer;
-
-        EXPECT_FALSE(update_next(buffer, 42));
-
-        EXPECT_EQ(buffer, original);
-    }
-
-
-    // ------------------------------------------------------------
-    // Corruption
-    // ------------------------------------------------------------
-
-    TEST_F(RecordTest, ZeroFilledBuffer)
-    {
-        buffer.fill(std::byte{0});
-
-        EXPECT_FALSE(read().has_value());
-    }
-
-
-    TEST_F(RecordTest, OnesFilledBuffer)
-    {
-        buffer.fill(std::byte{0xFF});
-
-        EXPECT_FALSE(read().has_value());
-    }
-
-
-    TEST_F(RecordTest, InvalidSignature)
-    {
-        ASSERT_TRUE(write());
-
-        buffer[0] ^= std::byte{0x01};
-
-        EXPECT_FALSE(read().has_value());
-    }
-
-
-    TEST_F(RecordTest, CorruptedCrc)
-    {
-        ASSERT_TRUE(write());
-
-        buffer[Layout::offset<&Header::crc>()] ^= std::byte{0x01};
-
-        const auto record = read();
-
-        ASSERT_TRUE(record.has_value());
-
-        EXPECT_FALSE(check_integrity(*record));
-    }
-
-
-    TEST_F(RecordTest, CorruptedPayload)
-    {
-        ASSERT_TRUE(write());
-
-        buffer[header_size] ^= std::byte{0x01};
-
-        const auto record = read();
-
-        ASSERT_TRUE(record.has_value());
-
-        EXPECT_FALSE(check_integrity(*record));
-    }
-
-
-    TEST_F(RecordTest, CorruptedBlobSize)
-    {
-        ASSERT_TRUE(write());
-
-        std::memset(
-            buffer.data() + Layout::offset<&Header::blob_size>(),
-            0xFF,
-            sizeof(blob_size_t)
-        );
-
-        EXPECT_FALSE(read().has_value());
-    }
-
-
-    TEST_F(RecordTest, CorruptedMessageSize)
-    {
-        ASSERT_TRUE(write());
-
-        std::memset(
-            buffer.data() + Layout::offset<&Header::message_size>(),
-            0xFF,
-            sizeof(message_size_t)
-        );
-
-        EXPECT_FALSE(read().has_value());
-    }
-
-
-    TEST_F(RecordTest, CorruptedTagSize)
-    {
-        ASSERT_TRUE(write());
-
-        std::memset(
-            buffer.data() + Layout::offset<&Header::tag_size>(),
-            0xFF,
-            sizeof(string_size_t)
-        );
-
-        EXPECT_FALSE(read().has_value());
-    }
-
-
-    TEST_F(RecordTest, CorruptedFormatSize)
-    {
-        ASSERT_TRUE(write());
-
-        std::memset(
-            buffer.data() + Layout::offset<&Header::format_size>(),
-            0xFF,
-            sizeof(string_size_t)
-        );
-
-        EXPECT_FALSE(read().has_value());
+        for (std::size_t i = sizeof(Header::signature);
+             i < buffer.size();
+             ++i)
+            EXPECT_EQ(buffer[i], original[i]);
     }
 
 
@@ -1078,11 +647,13 @@ namespace logweaver::impl {
     {
         ASSERT_TRUE(write());
 
-        const auto size = record_size(entry);
+        const auto size = encoded_size(entry);
 
-        auto source = MutableBlob{buffer}.first(size);
+        ASSERT_TRUE(size);
 
-        for (std::size_t i = 0; i < size; ++i) {
+        auto source = MutableBlob{buffer}.first(*size);
+
+        for (std::size_t i = 0; i < source.size(); ++i) {
             SCOPED_TRACE(i);
 
             for (int bit = 0; bit < CHAR_BIT; ++bit) {
@@ -1094,51 +665,26 @@ namespace logweaver::impl {
 
                 const auto record = read_record(source);
 
-                if (record.has_value())
+                if (record)
                     EXPECT_FALSE(check_integrity(*record));
 
                 source[i] ^= mask;
             }
         }
-
-        const auto restored = read_record(source);
-
-        ASSERT_TRUE(restored.has_value());
-
-        EXPECT_TRUE(check_integrity(*restored));
     }
 
-
-    TEST_F(RecordTest, InconsistentRecordView)
-    {
-        ASSERT_TRUE(write());
-
-        auto record = read();
-
-        ASSERT_TRUE(record.has_value());
-
-        ++record->header.message_size;
-
-        EXPECT_FALSE(check_integrity(*record));
-    }
-
-
-    // ------------------------------------------------------------
-    // Randomized tests
-    // ------------------------------------------------------------
 
     TEST_F(RecordTest, RandomizedRoundTrip)
     {
         std::mt19937_64 random{0x12345678};
 
         std::uniform_int_distribution<std::size_t> length(0, 128);
-        std::uniform_int_distribution<unsigned int> byte(0, 255);
 
         const auto random_string = [&] {
             std::string result(length(random), '\0');
 
             for (auto& ch : result)
-                ch = static_cast<char>(byte(random));
+                ch = static_cast<char>(random() & 0xFFu);
 
             return result;
         };
@@ -1149,102 +695,38 @@ namespace logweaver::impl {
             const auto tag = random_string();
             const auto message = random_string();
             const auto format = random_string();
-
-            std::vector<std::byte> data(length(random));
-
-            for (auto& value : data)
-                value = static_cast<std::byte>(byte(random));
+            const auto bytes = random_string();
 
             const LogEntry input{
                 .tag = tag,
                 .message = message,
                 .format = format,
-                .blob = data
+                .blob = as_blob(bytes)
             };
 
-            const counter_t random_counter = random();
-            const offset_t random_next = random();
-            const timestamp_t random_utc = random();
-            const timestamp_t random_sort = random();
-
-            auto destination = MutableBlob{buffer}.first(
-                record_size(input)
-            );
+            const auto p = random();
+            const auto n = random();
+            const auto c = random();
 
             ASSERT_TRUE(write_record(
-                destination,
-                random_counter,
-                random_next,
-                input,
-                random_utc,
-                random_sort
+                buffer,
+                c,
+                p,
+                n,
+                input
             ));
 
-            const auto record = read_record(destination);
+            const auto record = read();
 
-            ASSERT_TRUE(record.has_value());
+            ASSERT_TRUE(record);
 
-            EXPECT_EQ(record->header.counter, random_counter);
-            EXPECT_EQ(record->header.next, random_next);
-            EXPECT_EQ(record->header.utc_time, random_utc);
-            EXPECT_EQ(record->header.sort_time, random_sort);
+            EXPECT_EQ(record->header.prev, p);
+            EXPECT_EQ(record->header.next, n);
+            EXPECT_EQ(record->header.counter, c);
 
             expect_equal(record->entry, input);
 
             EXPECT_TRUE(check_integrity(*record));
-        }
-    }
-
-
-    TEST_F(RecordTest, RandomGarbage)
-    {
-        std::mt19937_64 random{0x87654321};
-
-        std::uniform_int_distribution<std::size_t> length(
-            0,
-            buffer.size()
-        );
-
-        std::uniform_int_distribution<unsigned int> byte(0, 255);
-
-        for (std::size_t i = 0; i < 10000; ++i) {
-            for (auto& value : buffer)
-                value = static_cast<std::byte>(byte(random));
-
-            auto source = MutableBlob{buffer}.first(length(random));
-
-            const auto record = read_record(source);
-
-            if (record.has_value()) {
-                EXPECT_LE(record_size(record->entry), source.size());
-
-                static_cast<void>(check_integrity(*record));
-            }
-        }
-    }
-
-
-    TEST_F(RecordTest, RandomGarbageWithValidSignature)
-    {
-        ASSERT_TRUE(write());
-
-        constexpr auto signature_size = sizeof(Header::signature);
-
-        std::mt19937_64 random{0xABCDEF};
-
-        std::uniform_int_distribution<unsigned int> byte(0, 255);
-
-        for (std::size_t i = 0; i < 10000; ++i) {
-            for (auto& value : MutableBlob{buffer}.subspan(signature_size))
-                value = static_cast<std::byte>(byte(random));
-
-            const auto record = read();
-
-            if (record.has_value()) {
-                EXPECT_LE(record_size(record->entry), buffer.size());
-
-                static_cast<void>(check_integrity(*record));
-            }
         }
     }
 

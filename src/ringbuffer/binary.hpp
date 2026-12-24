@@ -1,0 +1,297 @@
+#pragma once
+
+#include <array>
+#include <bit>
+#include <climits>
+#include <concepts>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <functional>
+#include <span>
+#include <string_view>
+#include <type_traits>
+#include <utility>
+
+
+namespace logweaver::impl {
+
+    using Blob = std::span<const std::byte>;
+    using MutableBlob = std::span<std::byte>;
+
+
+    template<typename T>
+    concept strict_uint =
+        std::unsigned_integral<T> &&
+        !std::same_as<std::remove_cv_t<T>, bool>;
+
+
+    template<class Header, auto... Members>
+    struct HeaderLayout {
+
+    private:
+
+        template<auto Left, auto Right>
+        static constexpr bool same_member =
+            std::is_same_v<
+                std::integral_constant<decltype(Left), Left>,
+                std::integral_constant<decltype(Right), Right>
+            >;
+
+    public:
+
+        static constexpr std::size_t size =
+            (sizeof(std::declval<Header&>().*Members) + ...);
+
+
+        template<auto Member>
+        [[nodiscard]]
+        static consteval std::size_t offset()
+        {
+            static_assert(
+                (same_member<Member, Members> || ...),
+                "Member is missing from the serialized layout"
+            );
+
+            constexpr std::array sizes{
+                sizeof(std::declval<Header&>().*Members)...
+            };
+
+            constexpr std::array matches{
+                same_member<Member, Members>...
+            };
+
+            std::size_t result{};
+
+            for (std::size_t i = 0; i < sizes.size(); ++i) {
+                if (matches[i])
+                    return result;
+
+                result += sizes[i];
+            }
+
+            return result;
+        }
+
+
+        template<class H, class Visitor>
+        static constexpr void visit(H& header, Visitor visitor)
+            noexcept((noexcept(visitor(header.*Members)) && ...))
+        {
+            (visitor(header.*Members), ...);
+        }
+    };
+
+
+    // ------------------------------------------------------------
+    // Physical memory write
+    // ------------------------------------------------------------
+
+#ifdef LOGWEAVER_FAULT_INJECTION
+
+    // Provided by the fault injection test executable.
+
+    void store_bytes(
+        std::byte* destination,
+        const void* source,
+        std::size_t size
+    ) noexcept;
+
+#else
+
+    inline void store_bytes(
+        std::byte* destination,
+        const void* source,
+        std::size_t size
+    ) noexcept
+    {
+        std::memcpy(destination, source, size);
+    }
+
+#endif
+
+
+    // ------------------------------------------------------------
+    // Integer serialization
+    // ------------------------------------------------------------
+
+    template<strict_uint T>
+    inline void write_integer(MutableBlob& out, T value) noexcept
+    {
+        if constexpr (std::endian::native == std::endian::little) {
+            store_bytes(out.data(), &value, sizeof(T));
+        } else {
+            std::array<std::byte, sizeof(T)> bytes{};
+
+            for (std::size_t i = 0; i < sizeof(T); ++i)
+                bytes[i] = static_cast<std::byte>(
+                    value >> (CHAR_BIT * i)
+                );
+
+            store_bytes(out.data(), bytes.data(), bytes.size());
+        }
+
+        out = out.subspan(sizeof(T));
+    }
+
+
+    template<strict_uint T>
+    inline void read_integer(Blob& in, T& value) noexcept
+    {
+        if constexpr (std::endian::native == std::endian::little) {
+            std::memcpy(&value, in.data(), sizeof(T));
+        } else {
+            std::uint64_t result{};
+
+            for (std::size_t i = 0; i < sizeof(T); ++i)
+                result |= std::to_integer<std::uint64_t>(in[i])
+                          << (CHAR_BIT * i);
+
+            value = static_cast<T>(result);
+        }
+
+        in = in.subspan(sizeof(T));
+    }
+
+
+    // ------------------------------------------------------------
+    // Header serialization
+    // ------------------------------------------------------------
+
+    template<class Header>
+    inline void write_header(
+        MutableBlob destination,
+        const Header& header
+    ) noexcept
+    {
+        Header::Layout::visit(header, [&](auto value) noexcept {
+            write_integer(destination, value);
+        });
+    }
+
+
+    template<class Header>
+    inline void read_header(
+        Blob source,
+        Header& header
+    ) noexcept
+    {
+        Header::Layout::visit(header, [&](auto& value) noexcept {
+            read_integer(source, value);
+        });
+    }
+
+
+    template<strict_uint T>
+    [[nodiscard]]
+    inline T read_at(Blob source, std::size_t offset) noexcept
+    {
+        auto in = source.subspan(offset);
+
+        T value{};
+
+        read_integer(in, value);
+
+        return value;
+    }
+
+
+    template<strict_uint T>
+    inline void write_at(
+        MutableBlob destination,
+        std::size_t offset,
+        T value
+    ) noexcept
+    {
+        auto out = destination.subspan(offset);
+
+        write_integer(out, value);
+    }
+
+
+    // ------------------------------------------------------------
+    // Memory views
+    // ------------------------------------------------------------
+
+    [[nodiscard]]
+    inline Blob as_blob(std::string_view value) noexcept
+    {
+        return std::as_bytes(std::span{value});
+    }
+
+
+    [[nodiscard]]
+    inline bool overlaps(Blob a, Blob b) noexcept
+    {
+        if (a.empty() || b.empty())
+            return false;
+
+        const std::less<const std::byte*> before;
+
+        return before(a.data(), b.data() + b.size()) &&
+               before(b.data(), a.data() + a.size());
+    }
+
+
+    // ------------------------------------------------------------
+    // CRC-32/ISO-HDLC
+    // ------------------------------------------------------------
+
+    inline constexpr auto crc32_table = [] {
+        std::array<std::uint32_t, 256> table{};
+
+        for (std::uint32_t i = 0; i < table.size(); ++i) {
+            auto value = i;
+
+            for (int bit = 0; bit < 8; ++bit)
+                value = (value >> 1) ^
+                        ((value & 1u) ? 0xEDB88320u : 0u);
+
+            table[i] = value;
+        }
+
+        return table;
+    }();
+
+
+    class Crc32 {
+
+        std::uint32_t state_ = 0xFFFFFFFFu;
+
+    public:
+
+        void append(Blob data) noexcept
+        {
+            for (auto byte : data) {
+                const auto word =
+                    std::to_integer<std::uint32_t>(byte);
+
+                for (int shift = 0; shift < CHAR_BIT; shift += 8)
+                    state_ = (state_ >> 8) ^
+                        crc32_table[
+                            (state_ ^ (word >> shift)) & 0xFFu
+                        ];
+            }
+        }
+
+
+        [[nodiscard]]
+        std::uint32_t value() const noexcept
+        {
+            return state_ ^ 0xFFFFFFFFu;
+        }
+    };
+
+
+    [[nodiscard]]
+    inline std::uint32_t crc32(Blob data) noexcept
+    {
+        Crc32 crc;
+
+        crc.append(data);
+
+        return crc.value();
+    }
+
+
+} // namespace logweaver::impl
