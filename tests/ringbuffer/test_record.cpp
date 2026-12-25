@@ -47,6 +47,12 @@ namespace logweaver::impl {
             };
 
             LogEntry entry{
+                .utc_time = utc_time,
+                .sort_time = sort_time,
+                .pid = 1234,
+                .tid = 5678,
+                .hostname = "station",
+                .process = "worker",
                 .tag = "network.receive",
                 .message = "Packet received",
                 .format = "binary",
@@ -64,9 +70,7 @@ namespace logweaver::impl {
                     counter,
                     prev,
                     next,
-                    entry,
-                    utc_time,
-                    sort_time
+                    entry
                 );
             }
 
@@ -81,6 +85,12 @@ namespace logweaver::impl {
 
         void expect_equal(const LogEntry& a, const LogEntry& b)
         {
+            EXPECT_EQ(a.utc_time, b.utc_time);
+            EXPECT_EQ(a.sort_time, b.sort_time);
+            EXPECT_EQ(a.pid, b.pid);
+            EXPECT_EQ(a.tid, b.tid);
+            EXPECT_EQ(a.hostname, b.hostname);
+            EXPECT_EQ(a.process, b.process);
             EXPECT_EQ(a.tag, b.tag);
             EXPECT_EQ(a.message, b.message);
             EXPECT_EQ(a.format, b.format);
@@ -93,7 +103,7 @@ namespace logweaver::impl {
 
     TEST(RecordLayoutTest, SerializedSize)
     {
-        EXPECT_EQ(header_size * CHAR_BIT, 640u);
+        EXPECT_EQ(header_size * CHAR_BIT, 800u);
     }
 
 
@@ -108,10 +118,14 @@ namespace logweaver::impl {
         EXPECT_EQ(Layout::offset<&Header::counter>() * CHAR_BIT, 352u);
         EXPECT_EQ(Layout::offset<&Header::utc_time>() * CHAR_BIT, 416u);
         EXPECT_EQ(Layout::offset<&Header::sort_time>() * CHAR_BIT, 480u);
-        EXPECT_EQ(Layout::offset<&Header::message_size>() * CHAR_BIT, 544u);
-        EXPECT_EQ(Layout::offset<&Header::blob_size>() * CHAR_BIT, 576u);
-        EXPECT_EQ(Layout::offset<&Header::tag_size>() * CHAR_BIT, 608u);
-        EXPECT_EQ(Layout::offset<&Header::format_size>() * CHAR_BIT, 624u);
+        EXPECT_EQ(Layout::offset<&Header::pid>() * CHAR_BIT, 544u);
+        EXPECT_EQ(Layout::offset<&Header::tid>() * CHAR_BIT, 608u);
+        EXPECT_EQ(Layout::offset<&Header::message_size>() * CHAR_BIT, 672u);
+        EXPECT_EQ(Layout::offset<&Header::blob_size>() * CHAR_BIT, 704u);
+        EXPECT_EQ(Layout::offset<&Header::hostname_size>() * CHAR_BIT, 736u);
+        EXPECT_EQ(Layout::offset<&Header::process_size>() * CHAR_BIT, 752u);
+        EXPECT_EQ(Layout::offset<&Header::tag_size>() * CHAR_BIT, 768u);
+        EXPECT_EQ(Layout::offset<&Header::format_size>() * CHAR_BIT, 784u);
     }
 
 
@@ -127,7 +141,7 @@ namespace logweaver::impl {
             field = static_cast<T>(++value);
         });
 
-        EXPECT_EQ(value, 13u);
+        EXPECT_EQ(value, 17u);
 
         EXPECT_EQ(h.signature, 1u);
         EXPECT_EQ(h.prev, 2u);
@@ -138,10 +152,14 @@ namespace logweaver::impl {
         EXPECT_EQ(h.counter, 7u);
         EXPECT_EQ(h.utc_time, 8u);
         EXPECT_EQ(h.sort_time, 9u);
-        EXPECT_EQ(h.message_size, 10u);
-        EXPECT_EQ(h.blob_size, 11u);
-        EXPECT_EQ(h.tag_size, 12u);
-        EXPECT_EQ(h.format_size, 13u);
+        EXPECT_EQ(h.pid, 10u);
+        EXPECT_EQ(h.tid, 11u);
+        EXPECT_EQ(h.message_size, 12u);
+        EXPECT_EQ(h.blob_size, 13u);
+        EXPECT_EQ(h.hostname_size, 14u);
+        EXPECT_EQ(h.process_size, 15u);
+        EXPECT_EQ(h.tag_size, 16u);
+        EXPECT_EQ(h.format_size, 17u);
     }
 
 
@@ -173,7 +191,7 @@ namespace logweaver::impl {
 
         const auto& h = record->header;
 
-        EXPECT_EQ(h.signature, Header::signature_v2);
+        EXPECT_EQ(h.signature, Header::signature_v3);
 
         EXPECT_EQ(h.prev, prev);
         EXPECT_EQ(h.prev_inv, ~prev);
@@ -185,6 +203,11 @@ namespace logweaver::impl {
 
         EXPECT_EQ(h.utc_time, utc_time);
         EXPECT_EQ(h.sort_time, sort_time);
+        EXPECT_EQ(h.pid, entry.pid);
+        EXPECT_EQ(h.tid, entry.tid);
+        EXPECT_EQ(h.hostname_size, entry.hostname.size());
+        EXPECT_EQ(h.process_size, entry.process.size());
+        EXPECT_EQ(record->size(), encoded_size(entry));
 
         EXPECT_TRUE(h.valid_links());
 
@@ -215,6 +238,8 @@ namespace logweaver::impl {
     TEST_F(RecordTest, Utf8)
     {
         entry = LogEntry{
+            .hostname = "машина",
+            .process = "תהליך",
             .tag = "сеть",
             .message = "Привет, мир! שלום עולם!",
             .format = "строка"
@@ -235,6 +260,8 @@ namespace logweaver::impl {
     TEST_F(RecordTest, EmbeddedNulls)
     {
         entry = LogEntry{
+            .hostname = std::string_view{"H\0S", 3},
+            .process = std::string_view{"P\0R", 3},
             .tag = std::string_view{"A\0B", 3},
             .message = std::string_view{"C\0D", 3},
             .format = std::string_view{"E\0F", 3},
@@ -258,20 +285,24 @@ namespace logweaver::impl {
         constexpr auto maximum =
             std::numeric_limits<std::uint64_t>::max();
 
+        entry.utc_time = maximum;
+        entry.sort_time = maximum;
+        entry.pid = maximum;
+        entry.tid = maximum;
+
         ASSERT_TRUE(write_record(
             buffer,
             maximum,
             maximum,
             maximum,
-            entry,
-            maximum,
-            maximum
+            entry
         ));
 
         const auto record = read();
 
         ASSERT_TRUE(record);
 
+        expect_equal(record->entry, entry);
         EXPECT_EQ(record->header.counter, maximum);
         EXPECT_EQ(record->header.prev_inv, 0u);
         EXPECT_EQ(record->header.next_inv, 0u);
@@ -310,6 +341,8 @@ namespace logweaver::impl {
         EXPECT_EQ(
             *size,
             header_size +
+            entry.hostname.size() +
+            entry.process.size() +
             entry.tag.size() +
             entry.message.size() +
             entry.format.size() +
@@ -422,6 +455,12 @@ namespace logweaver::impl {
 
         auto position = buffer.data() + header_size;
 
+        EXPECT_EQ(as_blob(record->entry.hostname).data(), position);
+        position += entry.hostname.size();
+
+        EXPECT_EQ(as_blob(record->entry.process).data(), position);
+        position += entry.process.size();
+
         EXPECT_EQ(
             as_blob(record->entry.tag).data(),
             position
@@ -466,6 +505,69 @@ namespace logweaver::impl {
         ));
 
         EXPECT_EQ(buffer, original);
+    }
+
+
+    TEST_F(RecordTest, MetadataStringLimits)
+    {
+        constexpr auto limit = std::numeric_limits<string_size_t>::max();
+        const std::string hostname(limit, 'H');
+        const std::string process(limit, 'P');
+
+        entry.hostname = hostname;
+        entry.process = process;
+
+        const auto size = encoded_size(entry);
+        ASSERT_TRUE(size);
+
+        std::vector<std::byte> bytes(*size + 1);
+        ASSERT_TRUE(write_record(bytes, counter, prev, next, entry));
+
+        const auto record = read_record(bytes);
+        ASSERT_TRUE(record);
+        expect_equal(record->entry, entry);
+        EXPECT_TRUE(check_integrity(*record));
+
+        const auto original = bytes;
+        const std::string oversized(limit + 1, 'X');
+
+        for (auto member : {&LogEntry::hostname, &LogEntry::process}) {
+            auto invalid = entry;
+            invalid.*member = oversized;
+            EXPECT_FALSE(encoded_size(invalid));
+            EXPECT_FALSE(write_record(bytes, counter, prev, next, invalid));
+            EXPECT_EQ(bytes, original);
+        }
+    }
+
+
+    TEST_F(RecordTest, MetadataConsistency)
+    {
+        ASSERT_TRUE(write());
+        const auto record = read();
+        ASSERT_TRUE(record);
+
+        for (auto member : {&LogEntry::pid, &LogEntry::tid,
+                            &LogEntry::utc_time, &LogEntry::sort_time}) {
+            auto changed = *record;
+            changed.entry.*member ^= 1;
+            EXPECT_FALSE(check_payload(changed));
+        }
+    }
+
+
+    TEST_F(RecordTest, MetadataCrc)
+    {
+        ASSERT_TRUE(write());
+
+        for (auto offset : {544u, 608u, 736u, 752u, 800u, 856u}) {
+            SCOPED_TRACE(offset);
+            buffer[offset / CHAR_BIT] ^= std::byte{1};
+            const auto record = read();
+            ASSERT_TRUE(record);
+            EXPECT_FALSE(check_payload(*record));
+            buffer[offset / CHAR_BIT] ^= std::byte{1};
+        }
     }
 
 

@@ -27,6 +27,15 @@ namespace logweaver::impl {
 
     struct LogEntry {
 
+        timestamp_t utc_time{};
+        timestamp_t sort_time{};
+
+        std::uint64_t pid{};
+        std::uint64_t tid{};
+
+        std::string_view hostname{};
+        std::string_view process{};
+
         std::string_view tag{};
         std::string_view message{};
         std::string_view format{};
@@ -37,7 +46,9 @@ namespace logweaver::impl {
         [[nodiscard]]
         auto fields() const noexcept
         {
-            return std::array<Blob, 4>{
+            return std::array{
+                as_blob(hostname),
+                as_blob(process),
                 as_blob(tag),
                 as_blob(message),
                 as_blob(format),
@@ -49,9 +60,9 @@ namespace logweaver::impl {
 
     struct RecordHeader {
 
-        // "LGWVREC" + version 2
-        static constexpr std::uint64_t signature_v2 =
-            0x024345525657474CULL;
+        // "LGWVREC" + version 3
+        static constexpr std::uint64_t signature_v3 =
+            0x034345525657474CULL;
 
         std::uint64_t signature{};
 
@@ -68,8 +79,13 @@ namespace logweaver::impl {
         timestamp_t utc_time{};
         timestamp_t sort_time{};
 
+        std::uint64_t pid{};
+        std::uint64_t tid{};
+
         message_size_t message_size{};
         blob_size_t blob_size{};
+        string_size_t hostname_size{};
+        string_size_t process_size{};
         string_size_t tag_size{};
         string_size_t format_size{};
 
@@ -85,8 +101,12 @@ namespace logweaver::impl {
             &RecordHeader::counter,
             &RecordHeader::utc_time,
             &RecordHeader::sort_time,
+            &RecordHeader::pid,
+            &RecordHeader::tid,
             &RecordHeader::message_size,
             &RecordHeader::blob_size,
+            &RecordHeader::hostname_size,
+            &RecordHeader::process_size,
             &RecordHeader::tag_size,
             &RecordHeader::format_size
         >;
@@ -127,6 +147,8 @@ namespace logweaver::impl {
         std::size_t size() const noexcept
         {
             return RecordHeader::serialized_size +
+                   entry.hostname.size() +
+                   entry.process.size() +
                    entry.tag.size() +
                    entry.message.size() +
                    entry.format.size() +
@@ -159,9 +181,7 @@ namespace logweaver::impl {
         counter_t counter,
         offset_t prev,
         offset_t next,
-        const LogEntry& entry,
-        timestamp_t utc_time = 0,
-        timestamp_t sort_time = 0
+        const LogEntry& entry
     ) noexcept;
 
 

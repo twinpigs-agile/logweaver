@@ -411,7 +411,15 @@ namespace logweaver::impl {
         const auto original = memory;
 
         const auto history = capture(memory, [&] {
-            EXPECT_TRUE(write("First"));
+            EXPECT_TRUE(ring.write(LogEntry{
+                .utc_time = 100,
+                .sort_time = 200,
+                .pid = 300,
+                .tid = 400,
+                .hostname = "station",
+                .process = "worker",
+                .message = "First"
+            }));
         });
 
         check_crashes(original, history, [](const RingBuffer& restored) {
@@ -430,6 +438,14 @@ namespace logweaver::impl {
                     first->record.entry.message,
                     "First"
                 );
+
+                const auto& entry = first->record.entry;
+                EXPECT_EQ(entry.utc_time, 100u);
+                EXPECT_EQ(entry.sort_time, 200u);
+                EXPECT_EQ(entry.pid, 300u);
+                EXPECT_EQ(entry.tid, 400u);
+                EXPECT_EQ(entry.hostname, "station");
+                EXPECT_EQ(entry.process, "worker");
 
                 EXPECT_EQ(
                     first->record.header.counter,

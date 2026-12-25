@@ -35,7 +35,7 @@ namespace logweaver::impl {
         constexpr auto covered_offset =
             Layout::offset<&Header::counter>();
 
-        static_assert(header_size * CHAR_BIT == 640);
+        static_assert(header_size * CHAR_BIT == 800);
 
         static_assert(signature_offset == 0);
 
@@ -77,7 +77,11 @@ namespace logweaver::impl {
         const LogEntry& entry
     ) noexcept
     {
-        if (entry.tag.size() >
+        if (entry.hostname.size() >
+                std::numeric_limits<string_size_t>::max() ||
+            entry.process.size() >
+                std::numeric_limits<string_size_t>::max() ||
+            entry.tag.size() >
                 std::numeric_limits<string_size_t>::max() ||
             entry.message.size() >
                 std::numeric_limits<message_size_t>::max() ||
@@ -109,7 +113,7 @@ namespace logweaver::impl {
         return read_at<std::uint64_t>(
             source,
             signature_offset
-        ) == Header::signature_v2;
+        ) == Header::signature_v3;
     }
 
 
@@ -143,7 +147,14 @@ namespace logweaver::impl {
 
         source = source.subspan(header_size);
 
-        if (!take_string(source, h.tag_size, entry.tag) ||
+        entry.utc_time = h.utc_time;
+        entry.sort_time = h.sort_time;
+        entry.pid = h.pid;
+        entry.tid = h.tid;
+
+        if (!take_string(source, h.hostname_size, entry.hostname) ||
+            !take_string(source, h.process_size, entry.process) ||
+            !take_string(source, h.tag_size, entry.tag) ||
             !take_string(source, h.message_size, entry.message) ||
             !take_string(source, h.format_size, entry.format) ||
             h.blob_size > source.size())
@@ -162,9 +173,7 @@ namespace logweaver::impl {
         counter_t counter,
         offset_t prev,
         offset_t next,
-        const LogEntry& entry,
-        timestamp_t utc_time,
-        timestamp_t sort_time
+        const LogEntry& entry
     ) noexcept
     {
         const auto size = encoded_size(entry);
@@ -188,12 +197,18 @@ namespace logweaver::impl {
             .next_inv = static_cast<offset_t>(~next),
             .crc = 0,
             .counter = counter,
-            .utc_time = utc_time,
-            .sort_time = sort_time,
+            .utc_time = entry.utc_time,
+            .sort_time = entry.sort_time,
+            .pid = entry.pid,
+            .tid = entry.tid,
             .message_size =
                 static_cast<message_size_t>(entry.message.size()),
             .blob_size =
                 static_cast<blob_size_t>(entry.blob.size()),
+            .hostname_size =
+                static_cast<string_size_t>(entry.hostname.size()),
+            .process_size =
+                static_cast<string_size_t>(entry.process.size()),
             .tag_size =
                 static_cast<string_size_t>(entry.tag.size()),
             .format_size =
@@ -224,7 +239,7 @@ namespace logweaver::impl {
         write_at(
             record,
             signature_offset,
-            Header::signature_v2
+            Header::signature_v3
         );
 
         return true;
@@ -276,7 +291,13 @@ namespace logweaver::impl {
         const auto& h = record.header;
         const auto& entry = record.entry;
 
-        if (h.signature != Header::signature_v2 ||
+        if (h.signature != Header::signature_v3 ||
+            h.utc_time != entry.utc_time ||
+            h.sort_time != entry.sort_time ||
+            h.pid != entry.pid ||
+            h.tid != entry.tid ||
+            h.hostname_size != entry.hostname.size() ||
+            h.process_size != entry.process.size() ||
             h.tag_size != entry.tag.size() ||
             h.message_size != entry.message.size() ||
             h.format_size != entry.format.size() ||

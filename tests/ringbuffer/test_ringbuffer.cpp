@@ -45,9 +45,11 @@ namespace logweaver::impl {
             )
             {
                 return ring.write(
-                    LogEntry{.message = message},
-                    time,
-                    time
+                    LogEntry{
+                        .utc_time = time,
+                        .sort_time = time,
+                        .message = message
+                    }
                 );
             }
         };
@@ -94,6 +96,66 @@ namespace logweaver::impl {
         EXPECT_EQ(prev->offset, record->offset);
 
         EXPECT_EQ(ring.validate(), RingError::none);
+    }
+
+
+    TEST(RingMetadataTest, WrapEvictionAndRecovery)
+    {
+        std::array<std::byte, header_size + 3 * (record_size + 6)> memory{};
+        RingBuffer ring{memory};
+        ASSERT_EQ(ring.initialize(), RingError::none);
+
+        const auto make_entry = [](counter_t counter) {
+            return LogEntry{
+                .utc_time = 100 + counter,
+                .sort_time = 200 + counter,
+                .pid = 300 + counter,
+                .tid = 400 + counter,
+                .hostname = counter % 2 ? "pc1" : "pc2",
+                .process = counter % 2 ? "app" : "svc"
+            };
+        };
+
+        for (counter_t counter = 1; counter <= 5; ++counter) {
+            const auto result = ring.write(make_entry(counter));
+            ASSERT_TRUE(result);
+            EXPECT_EQ(result.evicted, counter > 3 ? 1u : 0u);
+        }
+
+        const auto verify = [&] {
+            ASSERT_EQ(ring.validate(), RingError::none);
+
+            for (bool reverse : {false, true}) {
+                auto position = reverse ? ring.last() : ring.first();
+
+                for (counter_t index = 0; index < 3; ++index) {
+                    ASSERT_TRUE(position);
+                    const auto counter = reverse ? 5 - index : 3 + index;
+                    const auto expected = make_entry(counter);
+                    const auto& entry = position->record.entry;
+
+                    EXPECT_EQ(position->record.header.counter, counter);
+                    EXPECT_EQ(entry.utc_time, expected.utc_time);
+                    EXPECT_EQ(entry.sort_time, expected.sort_time);
+                    EXPECT_EQ(entry.pid, expected.pid);
+                    EXPECT_EQ(entry.tid, expected.tid);
+                    EXPECT_EQ(entry.hostname, expected.hostname);
+                    EXPECT_EQ(entry.process, expected.process);
+
+                    position = reverse ? ring.prev(*position) : ring.next(*position);
+                }
+            }
+        };
+
+        verify();
+
+        std::fill_n(memory.begin(), header_size, std::byte{0xFF});
+        const auto result = ring.repair();
+        ASSERT_TRUE(result);
+        EXPECT_TRUE(result.state_lost);
+        EXPECT_EQ(result.recovered, 3u);
+
+        verify();
     }
 
 

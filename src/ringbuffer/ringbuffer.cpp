@@ -144,7 +144,7 @@ namespace logweaver::impl {
 
         read_header(bytes, result);
 
-        if (result.signature != State::signature_v2 ||
+        if (result.signature != State::signature_v3 ||
             result.capacity != capacity())
             return std::nullopt;
 
@@ -236,7 +236,7 @@ namespace logweaver::impl {
         }
 
         State initial{
-            .signature = State::signature_v2,
+            .signature = State::signature_v3,
             .capacity = capacity(),
             .generation = 1
         };
@@ -475,9 +475,7 @@ namespace logweaver::impl {
     // ------------------------------------------------------------
 
     WriteResult RingBuffer::write(
-        const LogEntry& entry,
-        timestamp_t utc_time,
-        timestamp_t sort_time
+        const LogEntry& entry
     ) noexcept
     {
         if (buffer_.size() < minimum_size)
@@ -639,9 +637,7 @@ namespace logweaver::impl {
                 current->counter,
                 previous,
                 following,
-                entry,
-                utc_time,
-                sort_time))
+                entry))
             return {.error = RingError::recovery_required};
 
         // Phase 5. Update adjacent records.
@@ -776,7 +772,7 @@ namespace logweaver::impl {
         const auto memory = data();
 
         State recovered{
-            .signature = State::signature_v2,
+            .signature = State::signature_v3,
             .capacity = cap
         };
 

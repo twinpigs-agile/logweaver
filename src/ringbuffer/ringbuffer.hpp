@@ -11,9 +11,9 @@ namespace logweaver::impl {
 
     struct RingState {
 
-        // "LGWRING" + version 2
-        static constexpr std::uint64_t signature_v2 =
-            0x02474E495257474CULL;
+        // "LGWRING" + version 3
+        static constexpr std::uint64_t signature_v3 =
+            0x03474E495257474CULL;
 
         std::uint64_t signature{};
 
@@ -168,9 +168,7 @@ namespace logweaver::impl {
 
         [[nodiscard]]
         WriteResult write(
-            const LogEntry& entry,
-            timestamp_t utc_time = 0,
-            timestamp_t sort_time = 0
+            const LogEntry& entry
         ) noexcept;
 
 
