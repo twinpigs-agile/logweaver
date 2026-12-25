@@ -16,6 +16,9 @@ set(LOGWEAVER_CORE_SOURCES
 
         src/ringbuffer/ringbuffer.hpp
         src/ringbuffer/ringbuffer.cpp
+
+        src/ringbuffer/ringbuffers.hpp
+        src/ringbuffer/ringbuffers.cpp
 )
 
 
@@ -40,6 +43,7 @@ if(BUILD_TESTING)
     add_executable(logweaver_tests
             tests/ringbuffer/test_record.cpp
             tests/ringbuffer/test_ringbuffer.cpp
+            tests/ringbuffer/test_ringbuffers.cpp
     )
 
     target_link_libraries(logweaver_tests PRIVATE
@@ -59,6 +63,7 @@ if(BUILD_TESTING)
             ${LOGWEAVER_CORE_SOURCES}
 
             tests/ringbuffer/test_crash.cpp
+            tests/ringbuffer/test_ringbuffers_crash.cpp
     )
 
     target_compile_definitions(logweaver_crash_tests PRIVATE

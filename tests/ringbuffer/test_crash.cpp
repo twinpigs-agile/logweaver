@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include "../../src/ringbuffer/ringbuffer.hpp"
+#include "write_trace.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -30,12 +31,7 @@ namespace logweaver::impl {
             RecordHeader::serialized_size;
 
 
-        struct ByteWrite {
-
-            std::size_t offset{};
-
-            std::byte value{};
-        };
+        using namespace fault;
 
 
         class WriteTrace {
@@ -110,6 +106,18 @@ namespace logweaver::impl {
     } // namespace
 
 
+    void fault::start(MutableBlob memory)
+    {
+        trace.start(memory);
+    }
+
+
+    std::vector<fault::ByteWrite> fault::stop() noexcept
+    {
+        return trace.stop();
+    }
+
+
     // Test implementation linked instead of the production inline
     // implementation.
 
@@ -126,52 +134,6 @@ namespace logweaver::impl {
 
 
     namespace {
-
-        using Memory = std::vector<std::byte>;
-
-        using History = std::vector<ByteWrite>;
-
-
-        template<class Operation>
-        [[nodiscard]]
-        History capture(
-            MutableBlob memory,
-            Operation operation
-        )
-        {
-            trace.start(memory);
-
-            operation();
-
-            return trace.stop();
-        }
-
-
-        template<class Callback>
-        void replay_crashes(
-            Blob original,
-            const History& history,
-            Callback callback
-        )
-        {
-            Memory memory(
-                original.begin(),
-                original.end()
-            );
-
-            std::size_t step{};
-
-            callback(Blob{memory}, step);
-
-            for (const auto& write : history) {
-                memory[write.offset] = write.value;
-
-                ++step;
-
-                callback(Blob{memory}, step);
-            }
-        }
-
 
         [[nodiscard]]
         std::vector<counter_t> get_counters(

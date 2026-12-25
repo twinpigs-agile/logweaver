@@ -1,4 +1,4 @@
-#include "ringbuffer.hpp"
+#include "ringbuffers.hpp"
 
 #include <algorithm>
 #include <array>
@@ -474,8 +474,16 @@ namespace logweaver::impl {
     // Write
     // ------------------------------------------------------------
 
-    WriteResult RingBuffer::write(
-        const LogEntry& entry
+    WriteResult RingBuffer::write(const LogEntry& entry) noexcept
+    {
+        return write_impl(entry, 0, {});
+    }
+
+
+    WriteResult RingBuffer::write_impl(
+        const LogEntry& entry,
+        counter_t external,
+        MutableBlob reservation
     ) noexcept
     {
         if (buffer_.size() < minimum_size)
@@ -598,7 +606,16 @@ namespace logweaver::impl {
         // Phase 2. Reserve the counter.
 
         ++current->generation;
-        ++current->counter;
+
+        if (reservation.empty()) {
+            ++current->counter;
+        } else {
+            if (external <= current->counter)
+                return {.error = RingError::recovery_required};
+
+            RingBuffers::reserve(reservation, external);
+            current->counter = external;
+        }
 
         write_state(*current);
 
@@ -758,6 +775,18 @@ namespace logweaver::impl {
 
     RepairResult RingBuffer::repair() noexcept
     {
+        return repair_impl(false);
+    }
+
+
+    RepairResult RingBuffer::repair_exhaustive() noexcept
+    {
+        return repair_impl(true);
+    }
+
+
+    RepairResult RingBuffer::repair_impl(bool exhaustive) noexcept
+    {
         if (buffer_.size() < minimum_size)
             return {.error = RingError::buffer_too_small};
 
@@ -813,7 +842,7 @@ namespace logweaver::impl {
 
             const auto size = candidate->size();
 
-            if (!budget.consume(size, cap))
+            if (!exhaustive && !budget.consume(size, cap))
                 return {.error = RingError::recovery_failed};
 
             if (!check_payload(*candidate)) {
@@ -874,7 +903,7 @@ namespace logweaver::impl {
 
                     const auto size = record->size();
 
-                    if (!second_budget.consume(size, cap))
+                    if (!exhaustive && !second_budget.consume(size, cap))
                         return false;
 
                     if (!check_payload(*record)) {

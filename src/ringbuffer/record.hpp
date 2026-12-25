@@ -146,13 +146,12 @@ namespace logweaver::impl {
         [[nodiscard]]
         std::size_t size() const noexcept
         {
-            return RecordHeader::serialized_size +
-                   entry.hostname.size() +
-                   entry.process.size() +
-                   entry.tag.size() +
-                   entry.message.size() +
-                   entry.format.size() +
-                   entry.blob.size();
+            auto result = RecordHeader::serialized_size;
+
+            for (auto field : entry.fields())
+                result += field.size();
+
+            return result;
         }
     };
 

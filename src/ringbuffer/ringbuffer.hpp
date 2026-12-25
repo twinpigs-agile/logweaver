@@ -90,7 +90,13 @@ namespace logweaver::impl {
         generation_overflow,
         overlapping_source,
         recovery_required,
-        recovery_failed
+        recovery_failed,
+        invalid_configuration,
+        configuration_lost,
+        unsupported_version,
+        invalid_index,
+        insufficient_workspace,
+        duplicate_counter
     };
 
 
@@ -157,6 +163,10 @@ namespace logweaver::impl {
         [[nodiscard]]
         RepairResult repair() noexcept;
 
+        // Explicit bounded exhaustive retry for overlapping CRC candidates.
+        [[nodiscard]]
+        RepairResult repair_exhaustive() noexcept;
+
 
         [[nodiscard]]
         std::optional<RingState> state() const noexcept;
@@ -218,8 +228,20 @@ namespace logweaver::impl {
 
     private:
 
+        friend class RingBuffers;
+
         MutableBlob buffer_;
 
+        [[nodiscard]]
+        WriteResult write_impl(
+            const LogEntry& entry,
+            counter_t external,
+            MutableBlob reservation
+        ) noexcept;
+
+
+        [[nodiscard]]
+        RepairResult repair_impl(bool exhaustive) noexcept;
 
         [[nodiscard]]
         MutableBlob data() noexcept;
