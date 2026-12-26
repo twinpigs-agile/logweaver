@@ -1,3 +1,4 @@
+// File: src/ringbuffer/ringbuffers.cpp
 #include "ringbuffers.hpp"
 
 #include <algorithm>
@@ -472,192 +473,6 @@ namespace logweaver::impl {
     }
 
 
-    RingCursor RingBuffers::forward(Workspace workspace, counter_t after) const noexcept
-    {
-        return cursor(workspace, std::nullopt, false, after);
-    }
-
-
-    RingCursor RingBuffers::forward(
-        Workspace workspace,
-        Selection indices,
-        counter_t after
-    ) const noexcept
-    {
-        return cursor(workspace, indices, false, after);
-    }
-
-
-    RingCursor RingBuffers::reverse(Workspace workspace) const noexcept
-    {
-        return cursor(workspace, std::nullopt, true, 0);
-    }
-
-
-    RingCursor RingBuffers::reverse(Workspace workspace, Selection indices) const noexcept
-    {
-        return cursor(workspace, indices, true, 0);
-    }
-
-
-    RingCursor RingBuffers::cursor(
-        Workspace workspace,
-        std::optional<Selection> indices,
-        bool reverse,
-        counter_t after
-    ) const noexcept
-    {
-        RingCursor result;
-        Config config;
-        result.error_ = configuration(buffer_, config);
-
-        if (result.error_ != RingError::none)
-            return result;
-
-        const auto limit = counter();
-        const auto count = indices ? indices->size() : config.count;
-
-        if (!limit)
-            result.error_ = RingError::invalid_state;
-        else if (count > workspace.size())
-            result.error_ = RingError::insufficient_workspace;
-        else if (overlaps(buffer_, std::as_bytes(workspace)) ||
-                 (indices && overlaps(std::as_bytes(*indices), std::as_bytes(workspace))))
-            result.error_ = RingError::overlapping_source;
-
-        if (result.error_ != RingError::none)
-            return result;
-
-        result.limit_ = *limit;
-        result.reverse_ = reverse;
-        result.slots_ = workspace.first(count);
-
-        for (std::size_t slot_index = 0; slot_index < count; ++slot_index) {
-            const auto index = indices ? (*indices)[slot_index] : slot_index;
-            auto& slot = workspace[slot_index];
-
-            if (index >= config.count) {
-                result.error_ = RingError::invalid_index;
-                return result;
-            }
-
-            slot.memory_ = region(buffer_, config, index);
-            const RingBuffer ring{slot.memory_};
-            const auto state = ring.state();
-
-            if (!state || state->pending() || state->counter > *limit) {
-                result.error_ = RingError::invalid_state;
-                return result;
-            }
-
-            slot.state_ = *state;
-            slot.remaining_ = state->count;
-
-            if (state->empty())
-                continue;
-
-            const auto position = reverse ? ring.last() : ring.first();
-
-            if (!position ||
-                (reverse ? position->record.header.next != state->first
-                         : position->record.header.prev != state->last)) {
-                result.error_ = RingError::corrupted_link;
-                return result;
-            }
-
-            slot.candidate_ = {index, *position};
-
-            while (!reverse && slot.remaining_ &&
-                   slot.candidate_.position.record.header.counter <= after) {
-                result.advance(slot);
-
-                if (result.error_ != RingError::none)
-                    return result;
-            }
-        }
-
-        return result;
-    }
-
-
-    void RingCursor::advance(Slot& slot) noexcept
-    {
-        auto& position = slot.candidate_.position;
-        const auto& header = position.record.header;
-        const auto& state = slot.state_;
-
-        if (!header.counter || header.counter > state.counter) {
-            error_ = RingError::corrupted_record;
-            return;
-        }
-
-        if (--slot.remaining_ == 0) {
-            if (position.offset != (reverse_ ? state.first : state.last) ||
-                (reverse_ ? header.prev != state.last : header.next != state.first))
-                error_ = RingError::corrupted_link;
-
-            return;
-        }
-
-        const RingBuffer ring{slot.memory_};
-        const auto following = reverse_ ? ring.prev(position) : ring.next(position);
-
-        if (!following ||
-            (reverse_ ? following->record.header.counter >= header.counter
-                      : following->record.header.counter <= header.counter)) {
-            error_ = RingError::corrupted_link;
-            return;
-        }
-
-        position = *following;
-    }
-
-
-    std::optional<MergedRecord> RingCursor::next() noexcept
-    {
-        if (error_ != RingError::none)
-            return std::nullopt;
-
-        Slot* selected{};
-        counter_t best{};
-
-        for (auto& slot : slots_) {
-            if (!slot.remaining_)
-                continue;
-
-            const auto value = slot.candidate_.position.record.header.counter;
-
-            if (selected && value == best) {
-                error_ = RingError::duplicate_counter;
-                return std::nullopt;
-            }
-
-            if (!selected || (reverse_ ? value > best : value < best)) {
-                selected = &slot;
-                best = value;
-            }
-        }
-
-        if (!selected)
-            return std::nullopt;
-
-        if (!best || best > limit_ ||
-            (previous_ && (reverse_ ? best >= *previous_ : best <= *previous_))) {
-            error_ = RingError::corrupted_record;
-            return std::nullopt;
-        }
-
-        const auto result = selected->candidate_;
-        previous_ = best;
-        advance(*selected);
-
-        if (error_ != RingError::none)
-            return std::nullopt;
-
-        return result;
-    }
-
-
     RingError RingBuffers::validate() const noexcept
     {
         Config config;
@@ -666,7 +481,10 @@ namespace logweaver::impl {
         if (error != RingError::none)
             return error;
 
-        if (!valid_table(buffer_, config, 0) || !valid_table(buffer_, config, 1))
+        auto descriptors = table(buffer_, config.count, 0);
+        // A byte-identical replica has the same checked CRCs and partition.
+        if (!valid_table(buffer_, config, 0) ||
+            !std::ranges::equal(descriptors, table(buffer_, config.count, 1)))
             return RingError::configuration_lost;
 
         const auto global = counter();
@@ -674,8 +492,12 @@ namespace logweaver::impl {
         if (!global)
             return RingError::invalid_state;
 
-        for (std::size_t index = 0; index < config.count; ++index) {
-            const RingBuffer ring{region(buffer_, config, index)};
+        while (!descriptors.empty()) {
+            Descriptor item;
+            read_header(descriptors, item);
+            descriptors = descriptors.subspan(descriptor_size);
+
+            const RingBuffer ring{buffer_.subspan(item.offset, item.size)};
             const auto status = ring.validate();
 
             if (status != RingError::none)
@@ -687,21 +509,6 @@ namespace logweaver::impl {
             if (!first || !second || first->counter < second->counter ||
                 first->counter > *global)
                 return RingError::invalid_state;
-
-            // Pairwise merges detect duplicates without allocating K slots.
-            if (!first->count)
-                continue;
-
-            for (std::size_t other = 0; other < index; ++other) {
-                std::array<RingCursor::Slot, 2> slots{};
-                const std::array indices{other, index};
-                auto merged = forward(slots, indices);
-
-                while (merged.next()) {}
-
-                if (merged.error() != RingError::none)
-                    return merged.error();
-            }
         }
 
         return RingError::none;

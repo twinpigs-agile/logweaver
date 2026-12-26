@@ -1,3 +1,4 @@
+// File: src/ringbuffer/ringbuffer.cpp
 #include "ringbuffers.hpp"
 
 #include <algorithm>
@@ -255,7 +256,7 @@ namespace logweaver::impl {
     // Record access
     // ------------------------------------------------------------
 
-    std::optional<RecordView> RingBuffer::decode(
+    std::optional<Record> RingBuffer::decode(
         offset_t offset
     ) const noexcept
     {
@@ -268,19 +269,32 @@ namespace logweaver::impl {
     }
 
 
+    bool RingBuffer::valid_links(offset_t offset, const Record& record) const noexcept
+    {
+        const auto prev = record.prev();
+        const auto next = record.next();
+
+        if (!record.valid_links() || !valid_offset(prev) || !valid_offset(next))
+            return false;
+
+        if (prev == offset || next == offset)
+            return prev == next;
+
+        // A damaged length can fit in the ring yet include a neighbor's header.
+        // Records never straddle the physical end of the data region.
+        const auto end = offset + record.size();
+        return (next >= end || next + record_header_size <= offset) &&
+               (prev >= end || prev + record_header_size <= offset);
+    }
+
+
     std::optional<RecordPosition> RingBuffer::read(
         offset_t offset
     ) const noexcept
     {
         const auto record = decode(offset);
 
-        if (!record || !check_integrity(*record))
-            return std::nullopt;
-
-        const auto& h = record->header;
-
-        if (!valid_offset(h.prev) ||
-            !valid_offset(h.next))
+        if (!record || !record->counter() || !valid_links(offset, *record))
             return std::nullopt;
 
         return RecordPosition{
@@ -316,13 +330,13 @@ namespace logweaver::impl {
         const RecordPosition& current
     ) const noexcept
     {
-        if (!current.record.header.valid_next())
+        if (!current.record.valid_next())
             return std::nullopt;
 
-        const auto result = read(current.record.header.next);
+        const auto result = read(current.record.next());
 
         if (!result ||
-            result->record.header.prev != current.offset)
+            result->record.prev() != current.offset)
             return std::nullopt;
 
         return result;
@@ -333,13 +347,13 @@ namespace logweaver::impl {
         const RecordPosition& current
     ) const noexcept
     {
-        if (!current.record.header.valid_prev())
+        if (!current.record.valid_prev())
             return std::nullopt;
 
-        const auto result = read(current.record.header.prev);
+        const auto result = read(current.record.prev());
 
         if (!result ||
-            result->record.header.next != current.offset)
+            result->record.next() != current.offset)
             return std::nullopt;
 
         return result;
@@ -402,9 +416,17 @@ namespace logweaver::impl {
 
         auto position = read(current->last);
 
-        while (position && index != 0) {
-            position = prev(*position);
-            --index;
+        if (!position || position->record.next() != current->first ||
+            position->record.counter() > current->counter)
+            return std::nullopt;
+
+        for (std::uint64_t i = 1; i <= index; ++i) {
+            const auto older = prev(*position);
+            if (!older || older->record.counter() >= position->record.counter() ||
+                (older->offset == current->first) != (i + 1 == current->count))
+                return std::nullopt;
+
+            position = older;
         }
 
         return position;
@@ -421,22 +443,21 @@ namespace logweaver::impl {
             current->empty() || counter >= current->counter)
             return std::nullopt;
 
-        auto position = current->last;
-
+        auto position = read(current->last);
         std::optional<RecordPosition> result;
 
         for (std::uint64_t i = 0; i < current->count; ++i) {
-            const auto record = read(position);
-
-            if (!record)
+            if (!position || position->record.counter() > current->counter ||
+                (result && position->record.counter() >= result->record.counter()) ||
+                (position->offset == current->first) != (i + 1 == current->count))
                 return std::nullopt;
 
-            if (record->record.header.counter <= counter)
+            if (position->record.counter() <= counter)
                 break;
 
-            result = record;
-
-            position = record->record.header.prev;
+            result = position;
+            if (i + 1 < current->count)
+                position = prev(*position);
         }
 
         return result;
@@ -452,18 +473,21 @@ namespace logweaver::impl {
         if (!current || current->pending() || current->empty())
             return std::nullopt;
 
-        auto position = current->first;
+        auto position = read(current->first);
+        counter_t previous{};
 
         for (std::uint64_t i = 0; i < current->count; ++i) {
-            const auto record = read(position);
-
-            if (!record)
+            if (!position || position->record.counter() <= previous ||
+                position->record.counter() > current->counter ||
+                (position->offset == current->last) != (i + 1 == current->count))
                 return std::nullopt;
 
-            if (record->record.header.sort_time > sort_time)
-                return record;
+            if (position->record.sort_time() > sort_time)
+                return position;
 
-            position = record->record.header.next;
+            previous = position->record.counter();
+            if (i + 1 < current->count)
+                position = next(*position);
         }
 
         return std::nullopt;
@@ -531,8 +555,8 @@ namespace logweaver::impl {
             if (!tail)
                 return {.error = RingError::corrupted_record};
 
-            if (!tail->header.valid_links() ||
-                tail->header.next != current->first)
+            if (!tail->valid_links() ||
+                tail->next() != current->first)
                 return {.error = RingError::corrupted_link};
 
             const auto end = current->last + tail->size();
@@ -567,28 +591,28 @@ namespace logweaver::impl {
                 if (!oldest)
                     return {.error = RingError::corrupted_record};
 
-                const auto& h = oldest->header;
+                const auto next = oldest->next();
 
-                if (!h.valid_links() ||
-                    !valid_offset(h.next) ||
-                    h.next == first)
+                if (!oldest->valid_links() ||
+                    !valid_offset(next) ||
+                    next == first)
                     return {.error = RingError::corrupted_link};
 
                 const auto remaining =
                     distance(first, current->last, cap);
 
                 const auto step =
-                    distance(first, h.next, cap);
+                    distance(first, next, cap);
 
                 if (step < oldest->size() ||
                     step > remaining)
                     return {.error = RingError::corrupted_link};
 
                 if ((current->count == 2) !=
-                    (h.next == current->last))
+                    (next == current->last))
                     return {.error = RingError::corrupted_link};
 
-                current->first = h.next;
+                current->first = next;
 
                 --current->count;
             }
@@ -596,7 +620,7 @@ namespace logweaver::impl {
             if (!current->empty()) {
                 const auto head = decode(current->first);
 
-                if (!head || !head->header.valid_links())
+                if (!head || !head->valid_links())
                     return {.error = RingError::corrupted_link};
             }
         }
@@ -626,10 +650,10 @@ namespace logweaver::impl {
         for (std::uint64_t i = 0; i < evicted; ++i) {
             const auto record = decode(victim);
 
-            if (!record || !record->header.valid_next())
+            if (!record || !record->valid_next())
                 return {.error = RingError::recovery_required};
 
-            const auto following = record->header.next;
+            const auto following = record->next();
 
             invalidate(victim);
 
@@ -721,39 +745,40 @@ namespace logweaver::impl {
             if (!record)
                 return RingError::corrupted_record;
 
-            const auto& h = record->header;
+            const auto next = record->next();
+            const auto counter = record->counter();
 
-            if (!h.valid_links() ||
-                !valid_offset(h.prev) ||
-                !valid_offset(h.next) ||
-                h.prev != previous)
+            if (!record->valid_links() ||
+                !valid_offset(record->prev()) ||
+                !valid_offset(next) ||
+                record->prev() != previous)
                 return RingError::corrupted_link;
 
             if (!check_payload(*record))
                 return RingError::corrupted_record;
 
-            if (h.counter <= previous_counter ||
-                h.counter > current->counter)
+            if (counter <= previous_counter ||
+                counter > current->counter)
                 return RingError::corrupted_record;
 
-            previous_counter = h.counter;
+            previous_counter = counter;
 
             if (record->size() > cap - traversed)
                 return RingError::corrupted_record;
 
             if (i + 1 == current->count) {
                 if (position != current->last ||
-                    h.next != current->first)
+                    next != current->first)
                     return RingError::corrupted_link;
 
                 return RingError::none;
             }
 
             if (position == current->last ||
-                h.next == current->first)
+                next == current->first)
                 return RingError::corrupted_link;
 
-            const auto step = distance(position, h.next, cap);
+            const auto step = distance(position, next, cap);
 
             if (step < record->size() ||
                 step >= cap - traversed)
@@ -762,7 +787,7 @@ namespace logweaver::impl {
             traversed += step;
 
             previous = position;
-            position = h.next;
+            position = next;
         }
 
         return RingError::corrupted_link;
@@ -835,7 +860,7 @@ namespace logweaver::impl {
 
             const auto candidate = read_record(source);
 
-            if (!candidate || candidate->header.counter == 0) {
+            if (!candidate || candidate->counter() == 0) {
                 ++offset;
                 continue;
             }
@@ -850,8 +875,8 @@ namespace logweaver::impl {
                 continue;
             }
 
-            if (candidate->header.counter > maximum) {
-                maximum = candidate->header.counter;
+            if (candidate->counter() > maximum) {
+                maximum = candidate->counter();
                 newest = offset;
                 newest_size = size;
             }
@@ -911,7 +936,7 @@ namespace logweaver::impl {
                         continue;
                     }
 
-                    const auto counter = record->header.counter;
+                    const auto counter = record->counter();
 
                     if (counter <= previous_counter ||
                         counter >= maximum) {

@@ -1,3 +1,4 @@
+// File: tests/ringbuffer/test_crash.cpp
 #include <gtest/gtest.h>
 
 #include "../../src/ringbuffer/ringbuffer.hpp"
@@ -43,6 +44,7 @@ namespace logweaver::impl {
                 memory_ = memory;
 
                 writes_.clear();
+                stores = 0;
             }
 
 
@@ -82,6 +84,7 @@ namespace logweaver::impl {
                 if (size > memory_.size() - offset)
                     std::terminate();
 
+                ++stores;
                 const auto* bytes =
                     static_cast<const std::byte*>(source);
 
@@ -92,6 +95,8 @@ namespace logweaver::impl {
                     });
                 }
             }
+
+            std::size_t stores{};
 
         private:
 
@@ -115,6 +120,12 @@ namespace logweaver::impl {
     std::vector<fault::ByteWrite> fault::stop() noexcept
     {
         return trace.stop();
+    }
+
+
+    std::size_t fault::store_count() noexcept
+    {
+        return trace.stores;
     }
 
 
@@ -154,7 +165,7 @@ namespace logweaver::impl {
                     break;
 
                 result.push_back(
-                    position->record.header.counter
+                    position->record.counter()
                 );
 
                 position = ring.next(*position);
@@ -196,11 +207,11 @@ namespace logweaver::impl {
                 ASSERT_TRUE(backward);
 
                 EXPECT_GT(
-                    forward->record.header.counter,
+                    forward->record.counter(),
                     previous
                 );
 
-                previous = forward->record.header.counter;
+                previous = forward->record.counter();
 
                 EXPECT_TRUE(
                     check_integrity(forward->record)
@@ -397,20 +408,20 @@ namespace logweaver::impl {
                 ASSERT_TRUE(first);
 
                 EXPECT_EQ(
-                    first->record.entry.message,
+                    first->record.message(),
                     "First"
                 );
 
-                const auto& entry = first->record.entry;
-                EXPECT_EQ(entry.utc_time, 100u);
-                EXPECT_EQ(entry.sort_time, 200u);
-                EXPECT_EQ(entry.pid, 300u);
-                EXPECT_EQ(entry.tid, 400u);
-                EXPECT_EQ(entry.hostname, "station");
-                EXPECT_EQ(entry.process, "worker");
+                const auto& entry = first->record;
+                EXPECT_EQ(entry.utc_time(), 100u);
+                EXPECT_EQ(entry.sort_time(), 200u);
+                EXPECT_EQ(entry.pid(), 300u);
+                EXPECT_EQ(entry.tid(), 400u);
+                EXPECT_EQ(entry.hostname(), "station");
+                EXPECT_EQ(entry.process(), "worker");
 
                 EXPECT_EQ(
-                    first->record.header.counter,
+                    first->record.counter(),
                     1u
                 );
             }
@@ -715,7 +726,7 @@ namespace logweaver::impl {
                 damaged_offsets.push_back(position->offset);
             else
                 expected.push_back(
-                    position->record.header.counter
+                    position->record.counter()
                 );
 
             position = ring.next(*position);

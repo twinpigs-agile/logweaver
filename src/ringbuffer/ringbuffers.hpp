@@ -1,16 +1,174 @@
+// File: src/ringbuffer/ringbuffers.hpp
 #pragma once
 
 #include "ringbuffer.hpp"
+#include "recordbatch.hpp"
 
+#include <iterator>
+#include <ranges>
 #include <span>
 
 
 namespace logweaver::impl {
 
-    // Views borrow the storage. Reacquire after mutation or relocation.
+    struct CopyResult {
+        RingError error{};
+        std::size_t bytes{};
+        std::size_t records{};
+        counter_t last_counter{};
+        bool more{};
+
+        [[nodiscard]]
+        explicit operator bool() const noexcept { return error == RingError::none; }
+    };
+
+
+    // The supplied memory must outlive readers, iterators and record views.
+    // A write or repair that changes this ring invalidates its iterators and
+    // record views. Obtain fresh ones from the reader after the change.
+    // Reinitializing or relocating storage invalidates all views of it.
+    // The caller must exclude concurrent modification during iteration.
     class RingReader {
 
     public:
+
+        // Traversal checks record extents, links and counter order. Use
+        // check_integrity(record) or validate() to verify payload CRCs.
+        // A failed native traversal stops at its end. Inspect error() on the
+        // traversing iterator to distinguish failure from ordinary exhaustion.
+        // A standard adaptor may still attempt a dereference or another step
+        // when corruption disconnects it from an interior endpoint. Such use
+        // of a failed iterator throws its RingError. Validate storage first
+        // when the caller requires exception-free use of arbitrary adaptors.
+        template<bool Reverse>
+        class BasicIterator {
+
+        public:
+
+            using iterator_concept = std::bidirectional_iterator_tag;
+            // Legacy ForwardIterator requires an lvalue reference on dereference.
+            using iterator_category = std::input_iterator_tag;
+            using value_type = Record;
+            using difference_type = std::ptrdiff_t;
+            using reference = Record;
+            using pointer = void;
+
+            BasicIterator() noexcept = default;
+
+            [[nodiscard]]
+            Record operator*() const;
+
+            BasicIterator& operator++();
+            BasicIterator& operator--();
+
+            BasicIterator operator++(int)
+            {
+                auto copy = *this;
+                ++*this;
+                return copy;
+            }
+
+            BasicIterator operator--(int)
+            {
+                auto copy = *this;
+                --*this;
+                return copy;
+            }
+
+            [[nodiscard]]
+            bool operator==(const BasicIterator& other) const noexcept
+            {
+                return memory_.data() == other.memory_.data() &&
+                       memory_.size() == other.memory_.size() &&
+                       current_.data() == other.current_.data();
+            }
+
+            [[nodiscard]]
+            RingError error() const noexcept { return error_; }
+
+        private:
+
+            friend class RingReader;
+
+            explicit BasicIterator(MutableBlob memory) noexcept : memory_(memory) {}
+
+            template<bool Newest>
+            void open() noexcept;
+
+            template<bool Older>
+            void step() noexcept;
+
+            void seek(offset_t offset, std::uint64_t index) noexcept;
+
+            [[nodiscard]]
+            offset_t offset() const noexcept;
+
+            template<auto Member>
+            [[nodiscard]]
+            std::uint64_t state_field() const noexcept;
+
+            void fail(RingError error) noexcept;
+
+            MutableBlob memory_{};
+            Blob current_{}; // Exact checked extent, empty at end.
+            std::uint64_t index_{}; // Chronological ordinal, oldest is zero.
+            RingError error_{};
+            // Index of the checked serialized state, or state_count for a fresh end.
+            std::uint8_t state_slot_{RingHeader::state_count};
+        };
+
+        using iterator = BasicIterator<false>;
+        using const_iterator = iterator;
+        using reverse_iterator = BasicIterator<true>;
+        using const_reverse_iterator = reverse_iterator;
+
+        [[nodiscard]]
+        iterator begin() const noexcept;
+
+        [[nodiscard]]
+        iterator end() const noexcept { return iterator{ring_.buffer_}; }
+
+        [[nodiscard]]
+        iterator cbegin() const noexcept { return begin(); }
+
+        [[nodiscard]]
+        iterator cend() const noexcept { return end(); }
+
+        [[nodiscard]]
+        reverse_iterator rbegin() const noexcept;
+
+        [[nodiscard]]
+        reverse_iterator rend() const noexcept { return reverse_iterator{ring_.buffer_}; }
+
+        [[nodiscard]]
+        reverse_iterator crbegin() const noexcept { return rbegin(); }
+
+        [[nodiscard]]
+        reverse_iterator crend() const noexcept { return rend(); }
+
+        [[nodiscard]]
+        std::ranges::subrange<iterator> oldest_first() const noexcept { return {begin(), end()}; }
+
+        [[nodiscard]]
+        std::ranges::subrange<reverse_iterator> newest_first() const noexcept { return {rbegin(), rend()}; }
+
+        // Find the strict counter boundary from the tail. Failure during
+        // this search produces an empty subrange with an error on begin().
+        // Records beyond the search path are checked as iteration reaches them.
+        [[nodiscard]]
+        std::ranges::subrange<iterator> after(counter_t counter) const noexcept;
+
+        // Copy the oldest complete records newer than counter. The caller
+        // excludes writes for this call and supplies separate storage.
+        // bytes and records describe the copied prefix, even on corruption.
+        // last_counter is zero for an empty prefix. more indicates a space
+        // limit, with buffer_too_small if even the first record did not fit.
+        // Check CRCs on RecordBatch{destination.first(result.bytes)} later.
+        [[nodiscard]]
+        CopyResult copy_after(counter_t counter, MutableBlob destination) const noexcept;
+
+        [[nodiscard]]
+        RingError validate() const noexcept { return ring_.validate(); }
 
         [[nodiscard]]
         std::size_t capacity() const noexcept { return ring_.capacity(); }
@@ -74,8 +232,22 @@ namespace logweaver::impl {
 
         explicit RingReader(MutableBlob memory) noexcept : ring_(memory) {}
 
+        [[nodiscard]]
+        CopyResult copy_from(iterator start, MutableBlob destination) const noexcept;
+
         RingBuffer ring_;
     };
+
+
+    static_assert(std::bidirectional_iterator<RingReader::iterator>);
+    static_assert(std::bidirectional_iterator<RingReader::reverse_iterator>);
+    static_assert(std::ranges::bidirectional_range<RingReader>);
+    static_assert(std::ranges::bidirectional_range<const RingReader>);
+    static_assert(std::ranges::common_range<RingReader>);
+    static_assert(std::ranges::bidirectional_range<decltype(std::declval<RingReader>().oldest_first())>);
+    static_assert(std::ranges::common_range<decltype(std::declval<RingReader>().oldest_first())>);
+    static_assert(std::ranges::bidirectional_range<decltype(std::declval<RingReader>().newest_first())>);
+    static_assert(std::ranges::common_range<decltype(std::declval<RingReader>().newest_first())>);
 
 
     struct CollectionRepair {
@@ -97,56 +269,11 @@ namespace logweaver::impl {
     };
 
 
-    struct MergedRecord {
-
-        std::size_t index{};
-        RecordPosition position{};
-    };
-
-
-    // Both workspace and storage must stay alive and unchanged by the
-    // caller until iteration ends. A null result with error() == none is EOF.
-    class RingCursor {
-
-    public:
-
-        class Slot {
-            friend class RingCursor;
-            friend class RingBuffers;
-
-            MutableBlob memory_{};
-            RingState state_{};
-            MergedRecord candidate_{};
-            std::uint64_t remaining_{};
-        };
-
-        [[nodiscard]]
-        std::optional<MergedRecord> next() noexcept;
-
-        [[nodiscard]]
-        RingError error() const noexcept { return error_; }
-
-    private:
-
-        friend class RingBuffers;
-
-        std::span<Slot> slots_{};
-        bool reverse_{};
-        RingError error_{};
-        counter_t limit_{};
-        std::optional<counter_t> previous_{};
-
-        void advance(Slot& slot) noexcept;
-    };
-
-
     class RingBuffers {
 
     public:
 
         using Sizes = std::span<const std::uint64_t>;
-        using Workspace = std::span<RingCursor::Slot>;
-        using Selection = std::span<const std::size_t>;
 
         explicit RingBuffers(MutableBlob buffer) noexcept : buffer_(buffer) {}
 
@@ -174,22 +301,6 @@ namespace logweaver::impl {
         WriteResult write(std::size_t index, const LogEntry& entry) noexcept;
 
         [[nodiscard]]
-        RingCursor forward(Workspace workspace, counter_t after = 0) const noexcept;
-
-        [[nodiscard]]
-        RingCursor forward(
-            Workspace workspace,
-            Selection indices,
-            counter_t after = 0
-        ) const noexcept;
-
-        [[nodiscard]]
-        RingCursor reverse(Workspace workspace) const noexcept;
-
-        [[nodiscard]]
-        RingCursor reverse(Workspace workspace, Selection indices) const noexcept;
-
-        [[nodiscard]]
         RingError validate() const noexcept;
 
         // Fallback must be the original partition, never a guessed layout.
@@ -205,15 +316,11 @@ namespace logweaver::impl {
         MutableBlob buffer_;
 
         static void reserve(MutableBlob states, counter_t counter) noexcept;
-
-        [[nodiscard]]
-        RingCursor cursor(
-            Workspace workspace,
-            std::optional<Selection> indices,
-            bool reverse,
-            counter_t after
-        ) const noexcept;
     };
 
 
 } // namespace logweaver::impl
+
+// Iterators borrow the supplied storage and can outlive the reader object.
+template<>
+inline constexpr bool std::ranges::enable_borrowed_range<logweaver::impl::RingReader> = true;

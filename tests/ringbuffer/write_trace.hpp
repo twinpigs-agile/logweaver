@@ -1,3 +1,4 @@
+// File: tests/ringbuffer/write_trace.hpp
 #pragma once
 
 #include "../../src/ringbuffer/binary.hpp"
@@ -17,6 +18,7 @@ namespace logweaver::impl::fault {
 
     void start(MutableBlob memory);
     std::vector<ByteWrite> stop() noexcept;
+    std::size_t store_count() noexcept;
 
 
     using Memory = std::vector<std::byte>;

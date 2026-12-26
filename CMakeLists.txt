@@ -13,12 +13,14 @@ set(LOGWEAVER_CORE_SOURCES
 
         src/ringbuffer/record.hpp
         src/ringbuffer/record.cpp
+        src/ringbuffer/recordbatch.hpp
 
         src/ringbuffer/ringbuffer.hpp
         src/ringbuffer/ringbuffer.cpp
 
         src/ringbuffer/ringbuffers.hpp
         src/ringbuffer/ringbuffers.cpp
+        src/ringbuffer/ringiterator.cpp
 )
 
 
@@ -44,6 +46,7 @@ if(BUILD_TESTING)
             tests/ringbuffer/test_record.cpp
             tests/ringbuffer/test_ringbuffer.cpp
             tests/ringbuffer/test_ringbuffers.cpp
+            tests/ringbuffer/test_recordbatch.cpp
     )
 
     target_link_libraries(logweaver_tests PRIVATE

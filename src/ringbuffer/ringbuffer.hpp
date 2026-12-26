@@ -1,3 +1,4 @@
+// File: src/ringbuffer/ringbuffer.hpp
 #pragma once
 
 #include "record.hpp"
@@ -74,7 +75,7 @@ namespace logweaver::impl {
 
         offset_t offset{invalid_offset};
 
-        RecordView record{};
+        Record record;
     };
 
 
@@ -94,9 +95,7 @@ namespace logweaver::impl {
         invalid_configuration,
         configuration_lost,
         unsupported_version,
-        invalid_index,
-        insufficient_workspace,
-        duplicate_counter
+        invalid_index
     };
 
 
@@ -182,6 +181,8 @@ namespace logweaver::impl {
         ) noexcept;
 
 
+        // Navigation checks structure. Use check_integrity() for a record's
+        // CRC or validate() to check the complete ring.
         [[nodiscard]]
         std::optional<RecordPosition> first() const noexcept;
 
@@ -229,6 +230,7 @@ namespace logweaver::impl {
     private:
 
         friend class RingBuffers;
+        friend class RingReader;
 
         MutableBlob buffer_;
 
@@ -265,7 +267,11 @@ namespace logweaver::impl {
 
 
         [[nodiscard]]
-        std::optional<RecordView> decode(
+        bool valid_links(offset_t offset, const Record& record) const noexcept;
+
+
+        [[nodiscard]]
+        std::optional<Record> decode(
             offset_t offset
         ) const noexcept;
 

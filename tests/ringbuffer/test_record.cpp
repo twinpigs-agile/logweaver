@@ -1,3 +1,4 @@
+// File: tests/ringbuffer/test_record.cpp
 #include <gtest/gtest.h>
 
 #include "../../src/ringbuffer/record.hpp"
@@ -10,6 +11,7 @@
 #include <limits>
 #include <random>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 
@@ -21,6 +23,10 @@ namespace logweaver::impl {
         using Layout = Header::Layout;
 
         constexpr auto header_size = Header::serialized_size;
+
+        static_assert(sizeof(Record) == sizeof(Blob));
+        static_assert(std::is_trivially_copyable_v<Record>);
+        static_assert(std::same_as<decltype(std::declval<Record>().raw()), Blob>);
 
 
         class RecordTest : public ::testing::Test {
@@ -76,26 +82,26 @@ namespace logweaver::impl {
 
 
             [[nodiscard]]
-            std::optional<RecordView> read() const
+            std::optional<Record> read() const
             {
                 return read_record(buffer);
             }
         };
 
 
-        void expect_equal(const LogEntry& a, const LogEntry& b)
+        void expect_equal(const Record& a, const LogEntry& b)
         {
-            EXPECT_EQ(a.utc_time, b.utc_time);
-            EXPECT_EQ(a.sort_time, b.sort_time);
-            EXPECT_EQ(a.pid, b.pid);
-            EXPECT_EQ(a.tid, b.tid);
-            EXPECT_EQ(a.hostname, b.hostname);
-            EXPECT_EQ(a.process, b.process);
-            EXPECT_EQ(a.tag, b.tag);
-            EXPECT_EQ(a.message, b.message);
-            EXPECT_EQ(a.format, b.format);
+            EXPECT_EQ(a.utc_time(), b.utc_time);
+            EXPECT_EQ(a.sort_time(), b.sort_time);
+            EXPECT_EQ(a.pid(), b.pid);
+            EXPECT_EQ(a.tid(), b.tid);
+            EXPECT_EQ(a.hostname(), b.hostname);
+            EXPECT_EQ(a.process(), b.process);
+            EXPECT_EQ(a.tag(), b.tag);
+            EXPECT_EQ(a.message(), b.message);
+            EXPECT_EQ(a.format(), b.format);
 
-            EXPECT_TRUE(std::ranges::equal(a.blob, b.blob));
+            EXPECT_TRUE(std::ranges::equal(a.blob(), b.blob));
         }
 
     } // namespace
@@ -189,29 +195,27 @@ namespace logweaver::impl {
 
         ASSERT_TRUE(record);
 
-        const auto& h = record->header;
-
-        EXPECT_EQ(h.signature, Header::signature_v3);
-
-        EXPECT_EQ(h.prev, prev);
-        EXPECT_EQ(h.prev_inv, ~prev);
-
-        EXPECT_EQ(h.next, next);
-        EXPECT_EQ(h.next_inv, ~next);
-
-        EXPECT_EQ(h.counter, counter);
-
-        EXPECT_EQ(h.utc_time, utc_time);
-        EXPECT_EQ(h.sort_time, sort_time);
-        EXPECT_EQ(h.pid, entry.pid);
-        EXPECT_EQ(h.tid, entry.tid);
-        EXPECT_EQ(h.hostname_size, entry.hostname.size());
-        EXPECT_EQ(h.process_size, entry.process.size());
+        EXPECT_EQ(record->signature(), Header::signature_v3);
+        EXPECT_EQ(record->prev(), prev);
+        EXPECT_EQ(record->prev_inv(), ~prev);
+        EXPECT_EQ(record->next(), next);
+        EXPECT_EQ(record->next_inv(), ~next);
+        EXPECT_EQ(record->counter(), counter);
+        EXPECT_EQ(record->utc_time(), utc_time);
+        EXPECT_EQ(record->sort_time(), sort_time);
+        EXPECT_EQ(record->pid(), entry.pid);
+        EXPECT_EQ(record->tid(), entry.tid);
+        EXPECT_EQ(record->hostname_size(), entry.hostname.size());
+        EXPECT_EQ(record->process_size(), entry.process.size());
+        EXPECT_EQ(record->message_size(), entry.message.size());
+        EXPECT_EQ(record->format_size(), entry.format.size());
+        EXPECT_EQ(record->tag_size(), entry.tag.size());
+        EXPECT_EQ(record->blob_size(), entry.blob.size());
         EXPECT_EQ(record->size(), encoded_size(entry));
 
-        EXPECT_TRUE(h.valid_links());
+        EXPECT_TRUE(record->valid_links());
 
-        expect_equal(record->entry, entry);
+        expect_equal(*record, entry);
 
         EXPECT_TRUE(check_integrity(*record));
     }
@@ -229,7 +233,7 @@ namespace logweaver::impl {
 
         EXPECT_EQ(record->size(), header_size);
 
-        expect_equal(record->entry, entry);
+        expect_equal(*record, entry);
 
         EXPECT_TRUE(check_integrity(*record));
     }
@@ -251,7 +255,7 @@ namespace logweaver::impl {
 
         ASSERT_TRUE(record);
 
-        expect_equal(record->entry, entry);
+        expect_equal(*record, entry);
 
         EXPECT_TRUE(check_integrity(*record));
     }
@@ -274,7 +278,7 @@ namespace logweaver::impl {
 
         ASSERT_TRUE(record);
 
-        expect_equal(record->entry, entry);
+        expect_equal(*record, entry);
 
         EXPECT_TRUE(check_integrity(*record));
     }
@@ -302,10 +306,10 @@ namespace logweaver::impl {
 
         ASSERT_TRUE(record);
 
-        expect_equal(record->entry, entry);
-        EXPECT_EQ(record->header.counter, maximum);
-        EXPECT_EQ(record->header.prev_inv, 0u);
-        EXPECT_EQ(record->header.next_inv, 0u);
+        expect_equal(*record, entry);
+        EXPECT_EQ(record->counter(), maximum);
+        EXPECT_EQ(record->prev_inv(), 0u);
+        EXPECT_EQ(record->next_inv(), 0u);
 
         EXPECT_TRUE(check_integrity(*record));
     }
@@ -375,6 +379,59 @@ namespace logweaver::impl {
     }
 
 
+    TEST_F(RecordTest, RawContainsExactlyOneIndependentRecord)
+    {
+        ASSERT_TRUE(write());
+        const auto length = encoded_size(entry);
+        ASSERT_TRUE(length);
+        auto following = MutableBlob{buffer}.subspan(*length);
+        ASSERT_TRUE(write_record(following, counter + 1, 0, 0, {}));
+
+        const auto record = read();
+        ASSERT_TRUE(record);
+        EXPECT_EQ(record->raw().data(), buffer.data());
+        ASSERT_EQ(record->raw().size(), *length);
+        EXPECT_EQ(record->raw().data() + record->size(), following.data());
+        const auto bytes = record->raw();
+        const std::vector<std::byte> owned(bytes.begin(), bytes.end());
+        buffer.fill(std::byte{});
+
+        const auto restored = read_record(owned);
+        ASSERT_TRUE(restored);
+        EXPECT_EQ(restored->raw().data(), owned.data());
+        EXPECT_EQ(restored->counter(), counter);
+        EXPECT_EQ(restored->prev(), prev);
+        EXPECT_EQ(restored->next(), next);
+        EXPECT_TRUE(overlaps(owned, as_blob(restored->message())));
+        EXPECT_TRUE(overlaps(owned, restored->blob()));
+        expect_equal(*restored, entry);
+        EXPECT_TRUE(check_integrity(*restored));
+    }
+
+
+    TEST_F(RecordTest, RejectsOversizedFieldLengths)
+    {
+        ASSERT_TRUE(write());
+        for (auto offset : {Layout::offset<&Header::hostname_size>(),
+                            Layout::offset<&Header::process_size>(),
+                            Layout::offset<&Header::tag_size>(),
+                            Layout::offset<&Header::format_size>()}) {
+            auto copy = buffer;
+            write_at(copy, offset, std::numeric_limits<string_size_t>::max());
+            EXPECT_FALSE(read_record(copy));
+        }
+
+        write_at(buffer, Layout::offset<&Header::message_size>(),
+                 std::numeric_limits<message_size_t>::max());
+        EXPECT_FALSE(read());
+        write_at(buffer, Layout::offset<&Header::blob_size>(),
+                 std::numeric_limits<blob_size_t>::max());
+        EXPECT_FALSE(read());
+        write_at(buffer, Layout::offset<&Header::message_size>(), message_size_t{});
+        EXPECT_FALSE(read());
+    }
+
+
     TEST_F(RecordTest, InsufficientDestination)
     {
         buffer.fill(std::byte{0xAA});
@@ -438,7 +495,7 @@ namespace logweaver::impl {
 
             ASSERT_TRUE(record);
 
-            expect_equal(record->entry, entry);
+            expect_equal(*record, entry);
 
             EXPECT_TRUE(check_integrity(*record));
         }
@@ -455,34 +512,34 @@ namespace logweaver::impl {
 
         auto position = buffer.data() + header_size;
 
-        EXPECT_EQ(as_blob(record->entry.hostname).data(), position);
+        EXPECT_EQ(as_blob(record->hostname()).data(), position);
         position += entry.hostname.size();
 
-        EXPECT_EQ(as_blob(record->entry.process).data(), position);
+        EXPECT_EQ(as_blob(record->process()).data(), position);
         position += entry.process.size();
 
         EXPECT_EQ(
-            as_blob(record->entry.tag).data(),
+            as_blob(record->tag()).data(),
             position
         );
 
         position += entry.tag.size();
 
         EXPECT_EQ(
-            as_blob(record->entry.message).data(),
+            as_blob(record->message()).data(),
             position
         );
 
         position += entry.message.size();
 
         EXPECT_EQ(
-            as_blob(record->entry.format).data(),
+            as_blob(record->format()).data(),
             position
         );
 
         position += entry.format.size();
 
-        EXPECT_EQ(record->entry.blob.data(), position);
+        EXPECT_EQ(record->blob().data(), position);
     }
 
 
@@ -501,7 +558,9 @@ namespace logweaver::impl {
             counter,
             prev,
             next,
-            record->entry
+            {.hostname = record->hostname(), .process = record->process(),
+             .tag = record->tag(), .message = record->message(),
+             .format = record->format(), .blob = record->blob()}
         ));
 
         EXPECT_EQ(buffer, original);
@@ -525,7 +584,7 @@ namespace logweaver::impl {
 
         const auto record = read_record(bytes);
         ASSERT_TRUE(record);
-        expect_equal(record->entry, entry);
+        expect_equal(*record, entry);
         EXPECT_TRUE(check_integrity(*record));
 
         const auto original = bytes;
@@ -544,14 +603,13 @@ namespace logweaver::impl {
     TEST_F(RecordTest, MetadataConsistency)
     {
         ASSERT_TRUE(write());
-        const auto record = read();
-        ASSERT_TRUE(record);
-
-        for (auto member : {&LogEntry::pid, &LogEntry::tid,
-                            &LogEntry::utc_time, &LogEntry::sort_time}) {
-            auto changed = *record;
-            changed.entry.*member ^= 1;
-            EXPECT_FALSE(check_payload(changed));
+        for (auto offset : {Layout::offset<&Header::pid>(), Layout::offset<&Header::tid>(),
+                            Layout::offset<&Header::utc_time>(), Layout::offset<&Header::sort_time>()}) {
+            auto copy = buffer;
+            copy[offset] ^= std::byte{1};
+            const auto changed = read_record(copy);
+            ASSERT_TRUE(changed);
+            EXPECT_FALSE(check_payload(*changed));
         }
     }
 
@@ -618,7 +676,7 @@ namespace logweaver::impl {
 
         ASSERT_TRUE(record);
 
-        expect_equal(record->entry, entry);
+        expect_equal(*record, entry);
 
         EXPECT_TRUE(check_integrity(*record));
     }
@@ -651,7 +709,7 @@ namespace logweaver::impl {
 
         ASSERT_TRUE(record);
 
-        expect_equal(record->entry, entry);
+        expect_equal(*record, entry);
 
         EXPECT_TRUE(check_integrity(*record));
     }
@@ -664,6 +722,7 @@ namespace logweaver::impl {
         const auto original = read();
 
         ASSERT_TRUE(original);
+        const auto original_crc = original->crc();
 
         ASSERT_TRUE(update_prev(buffer, 123));
         ASSERT_TRUE(update_next(buffer, 456));
@@ -672,12 +731,12 @@ namespace logweaver::impl {
 
         ASSERT_TRUE(record);
 
-        EXPECT_EQ(record->header.prev, 123u);
-        EXPECT_EQ(record->header.next, 456u);
+        EXPECT_EQ(record->prev(), 123u);
+        EXPECT_EQ(record->next(), 456u);
 
         EXPECT_EQ(
-            record->header.crc,
-            original->header.crc
+            record->crc(),
+            original_crc
         );
 
         EXPECT_TRUE(check_integrity(*record));
@@ -822,11 +881,11 @@ namespace logweaver::impl {
 
             ASSERT_TRUE(record);
 
-            EXPECT_EQ(record->header.prev, p);
-            EXPECT_EQ(record->header.next, n);
-            EXPECT_EQ(record->header.counter, c);
+            EXPECT_EQ(record->prev(), p);
+            EXPECT_EQ(record->next(), n);
+            EXPECT_EQ(record->counter(), c);
 
-            expect_equal(record->entry, input);
+            expect_equal(*record, input);
 
             EXPECT_TRUE(check_integrity(*record));
         }

@@ -1,3 +1,4 @@
+// File: src/ringbuffer/record.hpp
 #pragma once
 
 #include "binary.hpp"
@@ -8,6 +9,7 @@
 #include <limits>
 #include <optional>
 #include <string_view>
+#include <type_traits>
 
 
 namespace logweaver::impl {
@@ -113,46 +115,74 @@ namespace logweaver::impl {
 
         static constexpr std::size_t serialized_size =
             Layout::size;
-
-
-        [[nodiscard]]
-        bool valid_prev() const noexcept
-        {
-            return prev_inv == static_cast<offset_t>(~prev);
-        }
-
-
-        [[nodiscard]]
-        bool valid_next() const noexcept
-        {
-            return next_inv == static_cast<offset_t>(~next);
-        }
-
-
-        [[nodiscard]]
-        bool valid_links() const noexcept
-        {
-            return valid_prev() && valid_next();
-        }
     };
 
 
-    struct RecordView {
+    // read_record() checks the signature and all lengths, then binds exactly
+    // one record. The caller owns the bytes and must keep them stable for the
+    // lifetime of the Record and every returned string_view or span. A write,
+    // repair, reinitialization or relocation of its ring invalidates them.
+    class Record {
 
-        RecordHeader header{};
-        LogEntry entry{};
+        template<auto Member>
+        [[nodiscard]]
+        auto field() const noexcept
+        {
+            using T = std::remove_cvref_t<decltype(RecordHeader{}.*Member)>;
+            return read_at<T>(bytes_, RecordHeader::Layout::offset<Member>());
+        }
 
+    public:
+
+        [[nodiscard]] std::uint64_t signature() const noexcept { return field<&RecordHeader::signature>(); }
+        [[nodiscard]] counter_t counter() const noexcept { return field<&RecordHeader::counter>(); }
+        [[nodiscard]] timestamp_t utc_time() const noexcept { return field<&RecordHeader::utc_time>(); }
+        [[nodiscard]] timestamp_t sort_time() const noexcept { return field<&RecordHeader::sort_time>(); }
+        [[nodiscard]] std::uint64_t pid() const noexcept { return field<&RecordHeader::pid>(); }
+        [[nodiscard]] std::uint64_t tid() const noexcept { return field<&RecordHeader::tid>(); }
+
+        [[nodiscard]] string_size_t hostname_size() const noexcept { return field<&RecordHeader::hostname_size>(); }
+        [[nodiscard]] string_size_t process_size() const noexcept { return field<&RecordHeader::process_size>(); }
+        [[nodiscard]] string_size_t tag_size() const noexcept { return field<&RecordHeader::tag_size>(); }
+        [[nodiscard]] message_size_t message_size() const noexcept { return field<&RecordHeader::message_size>(); }
+        [[nodiscard]] string_size_t format_size() const noexcept { return field<&RecordHeader::format_size>(); }
+        [[nodiscard]] blob_size_t blob_size() const noexcept { return field<&RecordHeader::blob_size>(); }
+
+        [[nodiscard]] std::string_view hostname() const noexcept;
+        [[nodiscard]] std::string_view process() const noexcept;
+        [[nodiscard]] std::string_view tag() const noexcept;
+        [[nodiscard]] std::string_view message() const noexcept;
+        [[nodiscard]] std::string_view format() const noexcept;
+        [[nodiscard]] Blob blob() const noexcept;
+
+        [[nodiscard]] offset_t prev() const noexcept { return field<&RecordHeader::prev>(); }
+        [[nodiscard]] offset_t next() const noexcept { return field<&RecordHeader::next>(); }
+        [[nodiscard]] offset_t prev_inv() const noexcept { return field<&RecordHeader::prev_inv>(); }
+        [[nodiscard]] offset_t next_inv() const noexcept { return field<&RecordHeader::next_inv>(); }
+        [[nodiscard]] std::uint32_t crc() const noexcept { return field<&RecordHeader::crc>(); }
+        [[nodiscard]] std::size_t size() const noexcept { return bytes_.size(); }
+        [[nodiscard]] Blob raw() const noexcept { return bytes_; }
 
         [[nodiscard]]
-        std::size_t size() const noexcept
-        {
-            auto result = RecordHeader::serialized_size;
+        bool valid_prev() const noexcept { return prev_inv() == ~prev(); }
 
-            for (auto field : entry.fields())
-                result += field.size();
+        [[nodiscard]]
+        bool valid_next() const noexcept { return next_inv() == ~next(); }
 
-            return result;
-        }
+        [[nodiscard]]
+        bool valid_links() const noexcept { return valid_prev() && valid_next(); }
+
+    private:
+
+        friend std::optional<Record> read_record(Blob source) noexcept;
+        friend class RingReader;
+
+        explicit Record(Blob bytes) noexcept : bytes_(bytes) {}
+
+        [[nodiscard]]
+        std::string_view text(std::size_t offset, std::size_t length) const noexcept;
+
+        Blob bytes_;
     };
 
 
@@ -171,7 +201,7 @@ namespace logweaver::impl {
 
 
     [[nodiscard]]
-    std::optional<RecordView> read_record(Blob source) noexcept;
+    std::optional<Record> read_record(Blob source) noexcept;
 
 
     [[nodiscard]]
@@ -198,12 +228,16 @@ namespace logweaver::impl {
     ) noexcept;
 
 
+    // CRC covers the serialized counter, metadata, lengths and payload.
+    // Recovery can still use a record whose mutable links were damaged.
     [[nodiscard]]
-    bool check_payload(const RecordView& record) noexcept;
+    bool check_payload(const Record& record) noexcept;
 
 
+    // Additionally check the complemented links. Only the enclosing ring
+    // can verify the targets and their reciprocal links.
     [[nodiscard]]
-    bool check_integrity(const RecordView& record) noexcept;
+    bool check_integrity(const Record& record) noexcept;
 
 
 } // namespace logweaver::impl

@@ -1,6 +1,6 @@
+// File: src/ringbuffer/record.cpp
 #include "record.hpp"
 
-#include <array>
 #include <climits>
 #include <limits>
 
@@ -44,31 +44,6 @@ namespace logweaver::impl {
         static_assert(next_offset < covered_offset);
         static_assert(next_inv_offset < covered_offset);
         static_assert(crc_offset < covered_offset);
-
-
-        [[nodiscard]]
-        bool take_string(
-            Blob& source,
-            std::uint32_t length,
-            std::string_view& result
-        ) noexcept
-        {
-            if (length > source.size())
-                return false;
-
-            const auto size = static_cast<std::size_t>(length);
-
-            result = size == 0
-                ? std::string_view{}
-                : std::string_view{
-                    reinterpret_cast<const char*>(source.data()),
-                    size
-                };
-
-            source = source.subspan(size);
-
-            return true;
-        }
 
     } // namespace
 
@@ -132,39 +107,72 @@ namespace logweaver::impl {
     }
 
 
-    std::optional<RecordView> read_record(Blob source) noexcept
+    std::optional<Record> read_record(Blob source) noexcept
     {
-        if (source.size() < header_size ||
-            !has_signature(source))
+        if (source.size() < header_size || !has_signature(source))
             return std::nullopt;
 
-        RecordView record;
+        // The v3 length fields (two u32 and four u16) fit in a u64 sum,
+        // including on platforms where size_t is narrower.
+        const Record record{source};
+        const std::uint64_t length = std::uint64_t{header_size} +
+            record.hostname_size() + record.process_size() + record.tag_size() +
+            record.message_size() + record.format_size() + record.blob_size();
 
-        auto& h = record.header;
-        auto& entry = record.entry;
-
-        read_header(source, h);
-
-        source = source.subspan(header_size);
-
-        entry.utc_time = h.utc_time;
-        entry.sort_time = h.sort_time;
-        entry.pid = h.pid;
-        entry.tid = h.tid;
-
-        if (!take_string(source, h.hostname_size, entry.hostname) ||
-            !take_string(source, h.process_size, entry.process) ||
-            !take_string(source, h.tag_size, entry.tag) ||
-            !take_string(source, h.message_size, entry.message) ||
-            !take_string(source, h.format_size, entry.format) ||
-            h.blob_size > source.size())
+        if (length > source.size())
             return std::nullopt;
 
-        entry.blob = source.first(
-            static_cast<std::size_t>(h.blob_size)
-        );
+        return Record{source.first(static_cast<std::size_t>(length))};
+    }
 
-        return record;
+
+    std::string_view Record::text(std::size_t offset, std::size_t length) const noexcept
+    {
+        if (!length || offset > size() || length > size() - offset)
+            return {};
+
+        return {reinterpret_cast<const char*>(bytes_.data() + offset), length};
+    }
+
+
+    std::string_view Record::hostname() const noexcept
+    {
+        return text(header_size, hostname_size());
+    }
+
+
+    std::string_view Record::process() const noexcept
+    {
+        return text(header_size + hostname_size(), process_size());
+    }
+
+
+    std::string_view Record::tag() const noexcept
+    {
+        const auto offset = header_size + hostname_size() + process_size();
+        return text(offset, tag_size());
+    }
+
+
+    std::string_view Record::message() const noexcept
+    {
+        const auto offset = header_size + hostname_size() + process_size() + tag_size();
+        return text(offset, message_size());
+    }
+
+
+    std::string_view Record::format() const noexcept
+    {
+        const auto length = format_size();
+        const auto tail = std::uint64_t{length} + blob_size();
+        return tail <= size() ? text(size() - tail, length) : std::string_view{};
+    }
+
+
+    Blob Record::blob() const noexcept
+    {
+        const auto length = blob_size();
+        return length <= size() ? bytes_.last(length) : Blob{};
     }
 
 
@@ -286,43 +294,16 @@ namespace logweaver::impl {
     }
 
 
-    bool check_payload(const RecordView& record) noexcept
+    bool check_payload(const Record& record) noexcept
     {
-        const auto& h = record.header;
-        const auto& entry = record.entry;
-
-        if (h.signature != Header::signature_v3 ||
-            h.utc_time != entry.utc_time ||
-            h.sort_time != entry.sort_time ||
-            h.pid != entry.pid ||
-            h.tid != entry.tid ||
-            h.hostname_size != entry.hostname.size() ||
-            h.process_size != entry.process.size() ||
-            h.tag_size != entry.tag.size() ||
-            h.message_size != entry.message.size() ||
-            h.format_size != entry.format.size() ||
-            h.blob_size != entry.blob.size())
-            return false;
-
-        std::array<std::byte, header_size> bytes;
-
-        write_header(bytes, h);
-
-        Crc32 crc;
-
-        crc.append(Blob{bytes}.subspan(covered_offset));
-
-        for (auto field : entry.fields())
-            crc.append(field);
-
-        return h.crc == crc.value();
+        return record.signature() == Header::signature_v3 &&
+               record.crc() == crc32(record.raw().subspan(covered_offset));
     }
 
 
-    bool check_integrity(const RecordView& record) noexcept
+    bool check_integrity(const Record& record) noexcept
     {
-        return record.header.valid_links() &&
-               check_payload(record);
+        return record.valid_links() && check_payload(record);
     }
 
 

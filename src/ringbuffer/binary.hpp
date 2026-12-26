@@ -1,3 +1,4 @@
+// File: src/ringbuffer/binary.hpp
 #pragma once
 
 #include <array>
@@ -96,6 +97,10 @@ namespace logweaver::impl {
         const void* source,
         std::size_t size
     ) noexcept;
+
+    namespace fault {
+        void observe_crc(Blob bytes) noexcept;
+    }
 
 #else
 
@@ -262,6 +267,9 @@ namespace logweaver::impl {
 
         void append(Blob data) noexcept
         {
+#ifdef LOGWEAVER_FAULT_INJECTION
+            fault::observe_crc(data);
+#endif
             for (auto byte : data) {
                 const auto word =
                     std::to_integer<std::uint32_t>(byte);

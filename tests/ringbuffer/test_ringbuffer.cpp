@@ -1,3 +1,4 @@
+// File: tests/ringbuffer/test_ringbuffer.cpp
 #include <gtest/gtest.h>
 
 #include "../../src/ringbuffer/ringbuffer.hpp"
@@ -83,8 +84,8 @@ namespace logweaver::impl {
 
         ASSERT_TRUE(record);
 
-        EXPECT_EQ(record->record.header.prev, record->offset);
-        EXPECT_EQ(record->record.header.next, record->offset);
+        EXPECT_EQ(record->record.prev(), record->offset);
+        EXPECT_EQ(record->record.next(), record->offset);
 
         const auto next = ring.next(*record);
         const auto prev = ring.prev(*record);
@@ -132,15 +133,15 @@ namespace logweaver::impl {
                     ASSERT_TRUE(position);
                     const auto counter = reverse ? 5 - index : 3 + index;
                     const auto expected = make_entry(counter);
-                    const auto& entry = position->record.entry;
+                    const auto& entry = position->record;
 
-                    EXPECT_EQ(position->record.header.counter, counter);
-                    EXPECT_EQ(entry.utc_time, expected.utc_time);
-                    EXPECT_EQ(entry.sort_time, expected.sort_time);
-                    EXPECT_EQ(entry.pid, expected.pid);
-                    EXPECT_EQ(entry.tid, expected.tid);
-                    EXPECT_EQ(entry.hostname, expected.hostname);
-                    EXPECT_EQ(entry.process, expected.process);
+                    EXPECT_EQ(position->record.counter(), counter);
+                    EXPECT_EQ(entry.utc_time(), expected.utc_time);
+                    EXPECT_EQ(entry.sort_time(), expected.sort_time);
+                    EXPECT_EQ(entry.pid(), expected.pid);
+                    EXPECT_EQ(entry.tid(), expected.tid);
+                    EXPECT_EQ(entry.hostname(), expected.hostname);
+                    EXPECT_EQ(entry.process(), expected.process);
 
                     position = reverse ? ring.prev(*position) : ring.next(*position);
                 }
@@ -174,7 +175,7 @@ namespace logweaver::impl {
         for (const auto* expected : {"A", "B", "C"}) {
             ASSERT_TRUE(position);
 
-            EXPECT_EQ(position->record.entry.message, expected);
+            EXPECT_EQ(position->record.message(), expected);
 
             position = ring.next(*position);
         }
@@ -202,7 +203,7 @@ namespace logweaver::impl {
         for (const auto* expected : {"C", "B", "A"}) {
             ASSERT_TRUE(position);
 
-            EXPECT_EQ(position->record.entry.message, expected);
+            EXPECT_EQ(position->record.message(), expected);
 
             position = ring.prev(*position);
         }
@@ -227,9 +228,9 @@ namespace logweaver::impl {
         ASSERT_TRUE(b);
         ASSERT_TRUE(c);
 
-        EXPECT_EQ(a->record.entry.message, "A");
-        EXPECT_EQ(b->record.entry.message, "B");
-        EXPECT_EQ(c->record.entry.message, "C");
+        EXPECT_EQ(a->record.message(), "A");
+        EXPECT_EQ(b->record.message(), "B");
+        EXPECT_EQ(c->record.message(), "C");
 
         EXPECT_FALSE(ring.from_end(3));
     }
@@ -245,7 +246,7 @@ namespace logweaver::impl {
 
         ASSERT_TRUE(record);
 
-        EXPECT_EQ(record->record.entry.message, "B");
+        EXPECT_EQ(record->record.message(), "B");
 
         EXPECT_FALSE(ring.find_after(3));
 
@@ -253,7 +254,7 @@ namespace logweaver::impl {
 
         ASSERT_TRUE(by_time);
 
-        EXPECT_EQ(by_time->record.entry.message, "C");
+        EXPECT_EQ(by_time->record.message(), "C");
     }
 
 
@@ -271,8 +272,8 @@ namespace logweaver::impl {
 
         ASSERT_TRUE(last);
 
-        EXPECT_EQ(last->record.entry.message, "B");
-        EXPECT_EQ(last->record.header.counter, 2u);
+        EXPECT_EQ(last->record.message(), "B");
+        EXPECT_EQ(last->record.counter(), 2u);
     }
 
 
@@ -291,7 +292,7 @@ namespace logweaver::impl {
 
         ASSERT_TRUE(last);
 
-        EXPECT_EQ(last->record.entry.message, "B");
+        EXPECT_EQ(last->record.message(), "B");
     }
 
 
@@ -415,7 +416,7 @@ namespace logweaver::impl {
             ASSERT_TRUE(first);
 
             EXPECT_EQ(
-                first->record.header.counter,
+                first->record.counter(),
                 i > 5 ? i - 4 : 1
             );
         }
@@ -455,11 +456,11 @@ namespace logweaver::impl {
         ASSERT_TRUE(first);
         ASSERT_TRUE(last);
 
-        EXPECT_EQ(first->record.entry.message, "A");
-        EXPECT_EQ(last->record.entry.message, "C");
+        EXPECT_EQ(first->record.message(), "A");
+        EXPECT_EQ(last->record.message(), "C");
 
-        EXPECT_EQ(first->record.header.next, last->offset);
-        EXPECT_EQ(last->record.header.prev, first->offset);
+        EXPECT_EQ(first->record.next(), last->offset);
+        EXPECT_EQ(last->record.prev(), first->offset);
     }
 
 
@@ -758,7 +759,7 @@ namespace logweaver::impl {
             ASSERT_TRUE(position);
 
             EXPECT_EQ(
-                position->record.header.counter,
+                position->record.counter(),
                 counter
             );
 
@@ -867,7 +868,7 @@ namespace logweaver::impl {
                 ASSERT_TRUE(forward);
 
                 EXPECT_EQ(
-                    forward->record.entry.message,
+                    forward->record.message(),
                     value
                 );
 
@@ -891,7 +892,7 @@ namespace logweaver::impl {
                 ASSERT_TRUE(backward);
 
                 EXPECT_EQ(
-                    backward->record.entry.message,
+                    backward->record.message(),
                     *it
                 );
 
