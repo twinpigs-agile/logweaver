@@ -9,16 +9,33 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #else
-#include <unistd.h>
-#ifdef __APPLE__
 #include <pthread.h>
-#else
+#include <unistd.h>
+#ifdef __linux__
 #include <sys/syscall.h>
 #endif
 #endif
 
 
 namespace logweaver::impl::platform {
+
+#ifndef _WIN32
+    void register_pid_refresh(std::uint64_t& pid)
+    {
+        // Publish the address before installing the handler. In the child,
+        // update just the private PID copy without entering the singleton
+        // initialization guard or touching any process-shared state.
+        static std::uint64_t* cached_pid{};
+        cached_pid = &pid;
+        const auto refresh = []() noexcept {
+            *cached_pid = static_cast<std::uint64_t>(getpid());
+        };
+        if (const auto error = pthread_atfork(nullptr, nullptr, refresh)) {
+            cached_pid = nullptr;
+            throw std::system_error(error, std::system_category(), "register logger fork handler");
+        }
+    }
+#endif
 
     ProcessInfo process_info()
     {

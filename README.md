@@ -59,8 +59,26 @@ deployment](src/storage/README.md) for paths, permissions and recovery.
   while other static objects are being destroyed. Changing the environment
   or configuration does not redirect an initialized client.
 - Normal writes allocate no heap memory and take only the storage mutex.
-  Keep the shared library loaded for the lifetime of the process. After
-  a POSIX fork, use exec before logging from the child.
+  Keep the shared library loaded for the lifetime of the process.
+
+## POSIX prefork workers
+
+Initialize the client in a single-threaded parent before calling `fork()`.
+Either `initialize()` or the first successful write does this. Fork between
+logging calls, with no storage lock held. Parent and child can then log to
+the inherited mapping using the same interprocess mutex and event counter.
+Repeated and nested forks are supported. Each child refreshes its own cached
+PID without reopening storage. If handler registration fails, initialization
+returns `Status::platform_error` and can be retried.
+
+When a **multithreaded** process calls `fork()`, the child must restrict
+itself to async-signal-safe operations until a successful `exec()`. Neither
+logging nor initialization is async-signal-safe. Do not call them from the
+child before exec, including from other fork handlers. Use `_exit()` if
+exec fails. See [pthread_atfork(3)](https://man7.org/linux/man-pages/man3/pthread_atfork.3.html).
+Only use regular `fork()` for prefork logging. Calls that bypass the
+registered handlers, such as `_Fork()` or a raw system call, cannot refresh
+the cached PID.
 
 ## Build and install the client
 

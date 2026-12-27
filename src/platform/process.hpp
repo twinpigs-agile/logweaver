@@ -18,4 +18,11 @@ namespace logweaver::impl::platform {
     ProcessInfo process_info();
     std::uint64_t thread_id();
 
+    // Called once by the process-lifetime client after opening storage.
+#ifdef _WIN32
+    inline void register_pid_refresh(std::uint64_t&) noexcept {}
+#else
+    void register_pid_refresh(std::uint64_t& pid);
+#endif
+
 } // namespace logweaver::impl::platform

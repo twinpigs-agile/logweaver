@@ -51,7 +51,10 @@ enum {
 };
 
 /* Optional. The first valid write also initializes the default storage.
-   Failure is retryable. Success keeps storage open until process exit. */
+   Failure is retryable. Success keeps storage open until process exit.
+   POSIX prefork workers may inherit the initialized client from a single-
+   threaded parent. After fork from a multithreaded parent, do not call
+   either API in the child before a successful exec. */
 LOGWEAVER_API logweaver_status_t logweaver_initialize(void) LOGWEAVER_NOEXCEPT;
 
 /* Lengths are bytes. Each pointer must be readable for the indicated length

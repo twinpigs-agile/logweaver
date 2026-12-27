@@ -15,8 +15,15 @@ namespace logweaver::impl {
     namespace {
 
         struct Client {
-            const platform::ProcessInfo process = platform::process_info();
+            platform::ProcessInfo process = platform::process_info();
             Storage storage = Storage::open_default();
+
+            Client()
+            {
+                // Register last. After success the PID address must remain
+                // valid for the process lifetime, including across forks.
+                platform::register_pid_refresh(process.pid);
+            }
         };
 
         Client& client()

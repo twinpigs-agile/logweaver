@@ -146,6 +146,11 @@ if(BUILD_TESTING)
 
     add_executable(logweaver_client_tests tests/client/test_logger.cpp tests/client/c_client.c)
     target_link_libraries(logweaver_client_tests PRIVATE logweaver::client logweaver_core GTest::gtest)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT BUILD_SHARED_LIBS)
+        # Exercise registration failure without any hooks in the shipped client.
+        target_compile_definitions(logweaver_client_tests PRIVATE LOGWEAVER_WRAP_ATFORK)
+        target_link_options(logweaver_client_tests PRIVATE "LINKER:--wrap=pthread_atfork")
+    endif()
     gtest_discover_tests(logweaver_client_tests)
 
     # A custom main also runs the child processes used by these tests.

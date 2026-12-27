@@ -24,6 +24,18 @@
 
 extern "C" logweaver_status_t write_from_c(void);
 
+#ifdef LOGWEAVER_WRAP_ATFORK
+using ForkHandler = void (*)();
+static bool reject_registration{};
+extern "C" int __real_pthread_atfork(ForkHandler, ForkHandler, ForkHandler);
+extern "C" int __wrap_pthread_atfork(ForkHandler prepare, ForkHandler parent, ForkHandler child)
+{
+    if (reject_registration)
+        return ENOMEM;
+    return __real_pthread_atfork(prepare, parent, child);
+}
+#endif
+
 #ifndef LOGWEAVER_SHARED
 // Count C++ allocations only during the calls under test, excluding GoogleTest.
 static thread_local std::size_t* allocations{};
@@ -300,6 +312,155 @@ namespace logweaver {
             EXPECT_EQ(access->validate(), impl::RingError::none);
             EXPECT_EQ(access->counter(), 2u);
         }
+
+#ifndef _WIN32
+        bool exited_successfully(pid_t child)
+        {
+            int status{};
+            pid_t result;
+            do {
+                result = waitpid(child, &status, 0);
+            } while (result < 0 && errno == EINTR);
+            return result == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+        }
+
+        TEST_F(LoggerTest, RepeatedAndNestedForksRetainStorageAndRefreshOnlyChildPid)
+        {
+            if (!child_name)
+                return run_child();
+
+            ASSERT_EQ(initialize(), Status::ok);
+            const auto parent = static_cast<std::uint64_t>(getpid());
+            Storage observer(file);
+            const auto identity = observer.lock()->metadata()->storage_uuid;
+            ASSERT_EQ(write(Severity::info, "parent", "start"), Status::ok);
+
+            // An attempt to resolve and open default storage again would fail.
+            ASSERT_EQ(setenv("LOGWEAVER_HOME", file.c_str(), 1), 0);
+            std::array<pid_t, 2> children{};
+            for (auto& child : children) {
+                child = fork();
+                if (child == 0) {
+                    if (write(Severity::info, "child", "before") != Status::ok)
+                        _exit(1);
+                    const auto nested = fork();
+                    if (nested == 0)
+                        _exit(write(Severity::warning, "grandchild", "nested") == Status::ok ? 0 : 2);
+                    if (nested < 0 || !exited_successfully(nested))
+                        _exit(3);
+                    // Report the actual grandchild PID returned by fork().
+                    _exit(write(Severity::info, "child", std::to_string(nested)) == Status::ok ? 0 : 4);
+                }
+                ASSERT_GT(child, 0);
+                ASSERT_TRUE(exited_successfully(child));
+                ASSERT_EQ(write(Severity::info, "parent", "after"), Status::ok);
+            }
+
+            auto access = observer.lock();
+            ASSERT_EQ(access->validate(), impl::RingError::none);
+            EXPECT_EQ(access->metadata()->storage_uuid, identity);
+            ASSERT_EQ(access->counter(), 9u);
+            const auto info = access->buffer(1);
+            const auto warnings = access->buffer(2);
+            ASSERT_TRUE(info && warnings);
+            ASSERT_EQ(info->count(), 7u);
+            ASSERT_EQ(warnings->count(), 2u);
+            auto event = info->begin();
+            auto nested = warnings->begin();
+            std::uint64_t counter = 1;
+            const auto first = *event++;
+            EXPECT_EQ(first.pid(), parent);
+            EXPECT_EQ(first.counter(), counter++);
+            for (const auto child : children) {
+                const auto before = *event++;
+                const auto grandchild = *nested++;
+                const auto after = *event++;
+                const auto resumed = *event++;
+                EXPECT_EQ(before.counter(), counter++);
+                EXPECT_EQ(grandchild.counter(), counter++);
+                EXPECT_EQ(after.counter(), counter++);
+                EXPECT_EQ(resumed.counter(), counter++);
+                EXPECT_EQ(before.pid(), static_cast<std::uint64_t>(child));
+                EXPECT_NE(grandchild.pid(), parent);
+                EXPECT_NE(grandchild.pid(), before.pid());
+                EXPECT_EQ(std::to_string(grandchild.pid()), after.message());
+                EXPECT_EQ(after.pid(), before.pid());
+                EXPECT_EQ(resumed.pid(), parent);
+            }
+        }
+
+        TEST_F(LoggerTest, PreforkWorkersAndParentShareOneCounter)
+        {
+            if (!child_name)
+                return run_child();
+
+            // Initialize lazily, then let all processes write without exec.
+            ASSERT_EQ(write(Severity::info, "parent", "start"), Status::ok);
+            constexpr std::size_t count = 100;
+            const auto emit = [] {
+                for (std::size_t i = 0; i < count; ++i)
+                    if (logweaver_write(LOGWEAVER_SEVERITY_INFO, "worker", 6, "event", 5,
+                                        nullptr, 0, nullptr, 0) != LOGWEAVER_OK)
+                        return false;
+                return true;
+            };
+            std::array<pid_t, 3> pids{getpid()};
+            for (std::size_t i = 1; i < pids.size(); ++i) {
+                pids[i] = fork();
+                if (!pids[i])
+                    _exit(emit() ? 0 : 1);
+                ASSERT_GT(pids[i], 0);
+            }
+            EXPECT_TRUE(emit());
+            for (std::size_t i = 1; i < pids.size(); ++i)
+                EXPECT_TRUE(exited_successfully(pids[i]));
+
+            Storage data(file);
+            auto access = data.lock();
+            ASSERT_EQ(access->validate(), impl::RingError::none);
+            ASSERT_EQ(access->counter(), 1 + count * pids.size());
+            const auto reader = access->buffer(1);
+            ASSERT_TRUE(reader);
+            std::array<std::size_t, 3> records{};
+            std::uint64_t counter{};
+            for (const auto& record : *reader) {
+                EXPECT_EQ(record.counter(), ++counter);
+                const auto it = std::ranges::find(pids, record.pid());
+                ASSERT_NE(it, pids.end());
+                ++records[it - pids.begin()];
+            }
+            EXPECT_EQ(records[0], count + 1);
+            EXPECT_EQ(records[1], count);
+            EXPECT_EQ(records[2], count);
+        }
+
+#ifdef LOGWEAVER_WRAP_ATFORK
+        TEST_F(LoggerTest, ForkRegistrationFailureAllowsRetry)
+        {
+            if (!child_name)
+                return run_child();
+
+            reject_registration = true;
+            EXPECT_EQ(initialize(), Status::platform_error);
+            EXPECT_EQ(write(Severity::info, {}, "failed"), Status::platform_error);
+            reject_registration = false;
+            ASSERT_EQ(initialize(), Status::ok);
+            reject_registration = true;
+            ASSERT_EQ(initialize(), Status::ok);
+            const auto child = fork();
+            if (!child)
+                _exit(write(Severity::info, {}, "retry") == Status::ok ? 0 : 1);
+            ASSERT_GT(child, 0);
+            ASSERT_TRUE(exited_successfully(child));
+            Storage data(file);
+            auto access = data.lock();
+            ASSERT_EQ(access->counter(), 1u);
+            const auto first = access->buffer(1)->first();
+            ASSERT_TRUE(first);
+            EXPECT_EQ(first->record.pid(), static_cast<std::uint64_t>(child));
+        }
+#endif
+#endif
 
         TEST_F(LoggerTest, ConcurrentFirstInitializationAndWrites)
         {
