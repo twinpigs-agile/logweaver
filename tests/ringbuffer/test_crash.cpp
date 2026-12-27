@@ -1,6 +1,8 @@
 // File: tests/ringbuffer/test_crash.cpp
 #include <gtest/gtest.h>
 
+#include "storage_fixture.hpp"
+
 #include "../../src/ringbuffer/ringbuffer.hpp"
 #include "write_trace.hpp"
 
@@ -385,8 +387,8 @@ namespace logweaver::impl {
 
         const auto history = capture(memory, [&] {
             EXPECT_TRUE(ring.write(LogEntry{
-                .utc_time = 100,
-                .sort_time = 200,
+                .time_base = 100,
+                .monotonic_ns = 200,
                 .pid = 300,
                 .tid = 400,
                 .hostname = "station",
@@ -413,8 +415,8 @@ namespace logweaver::impl {
                 );
 
                 const auto& entry = first->record;
-                EXPECT_EQ(entry.utc_time(), 100u);
-                EXPECT_EQ(entry.sort_time(), 200u);
+                EXPECT_EQ(entry.time_base(), 100u);
+                EXPECT_EQ(entry.monotonic_ns(), 200u);
                 EXPECT_EQ(entry.pid(), 300u);
                 EXPECT_EQ(entry.tid(), 400u);
                 EXPECT_EQ(entry.hostname(), "station");
@@ -573,7 +575,7 @@ namespace logweaver::impl {
         ASSERT_TRUE(write("D"));
 
         memory[
-            header_size + b.offset + record_size
+            RingState::serialized_size + b.offset + record_size
         ] ^= std::byte{1};
 
         ASSERT_NE(ring.validate(), RingError::none);
@@ -615,7 +617,7 @@ namespace logweaver::impl {
 
         using H = RecordHeader;
 
-        const auto base = header_size + b.offset;
+        const auto base = RingState::serialized_size + b.offset;
 
         memory[
             base + H::Layout::offset<&H::prev>()
@@ -649,6 +651,31 @@ namespace logweaver::impl {
     // Recovery without state copies
     // ------------------------------------------------------------
 
+    TEST_F(RingCrashTest, OnlyPendingReservationSurvivesRepeatedRepair)
+    {
+        ASSERT_TRUE(ring.write({.message = "keep"}));
+        const auto last = ring.write({.message = "lost"});
+        ASSERT_TRUE(last);
+        // Only the trailing reservation still knows counter 2.
+        std::fill_n(memory.begin(), RingState::serialized_size, std::byte{});
+        memory[RingState::serialized_size + last.offset] ^= std::byte{1};
+        ASSERT_TRUE(ring.state()->pending());
+        const auto damaged = memory;
+        const auto history = fault::capture(memory, [&] { ASSERT_TRUE(ring.repair()); });
+        ASSERT_FALSE(history.empty());
+        fault::replay_crashes(damaged, history, [&](Blob image, std::size_t step) {
+            SCOPED_TRACE(step);
+            fault::Memory bytes(image.begin(), image.end());
+            RingBuffer restored{bytes};
+            ASSERT_TRUE(restored.repair());
+            ASSERT_EQ(restored.validate(), RingError::none);
+            ASSERT_EQ(restored.state()->count, 1u);
+            EXPECT_EQ(restored.first()->record.message(), "keep");
+            EXPECT_EQ(restored.write({}).counter, 3u);
+        });
+    }
+
+
     TEST_F(RingCrashTest, RepairDestroyedHeader)
     {
         ASSERT_TRUE(write("A"));
@@ -656,11 +683,7 @@ namespace logweaver::impl {
         ASSERT_TRUE(write("C"));
         ASSERT_TRUE(write("D"));
 
-        std::fill_n(
-            memory.begin(),
-            header_size,
-            std::byte{0xFF}
-        );
+        fixture::erase_states(memory, std::byte{0xFF});
 
         ASSERT_FALSE(ring.state());
 
@@ -734,7 +757,7 @@ namespace logweaver::impl {
 
         for (auto offset : damaged_offsets)
             memory[
-                header_size + offset + record_size
+                RingState::serialized_size + offset + record_size
             ] ^= std::byte{1};
 
         const auto original = memory;

@@ -29,8 +29,9 @@ namespace logweaver::impl {
 
     struct LogEntry {
 
-        timestamp_t utc_time{};
-        timestamp_t sort_time{};
+        // Both timestamps are opaque metadata. Only the counter orders records.
+        timestamp_t time_base{};
+        timestamp_t monotonic_ns{};
 
         std::uint64_t pid{};
         std::uint64_t tid{};
@@ -62,9 +63,9 @@ namespace logweaver::impl {
 
     struct RecordHeader {
 
-        // "LGWVREC" + version 3
-        static constexpr std::uint64_t signature_v3 =
-            0x034345525657474CULL;
+        // "LGWVREC" + version 4
+        static constexpr std::uint64_t signature_v4 =
+            0x044345525657474CULL;
 
         std::uint64_t signature{};
 
@@ -78,8 +79,8 @@ namespace logweaver::impl {
 
         counter_t counter{};
 
-        timestamp_t utc_time{};
-        timestamp_t sort_time{};
+        timestamp_t time_base{};
+        timestamp_t monotonic_ns{};
 
         std::uint64_t pid{};
         std::uint64_t tid{};
@@ -101,8 +102,8 @@ namespace logweaver::impl {
             &RecordHeader::next_inv,
             &RecordHeader::crc,
             &RecordHeader::counter,
-            &RecordHeader::utc_time,
-            &RecordHeader::sort_time,
+            &RecordHeader::time_base,
+            &RecordHeader::monotonic_ns,
             &RecordHeader::pid,
             &RecordHeader::tid,
             &RecordHeader::message_size,
@@ -136,8 +137,8 @@ namespace logweaver::impl {
 
         [[nodiscard]] std::uint64_t signature() const noexcept { return field<&RecordHeader::signature>(); }
         [[nodiscard]] counter_t counter() const noexcept { return field<&RecordHeader::counter>(); }
-        [[nodiscard]] timestamp_t utc_time() const noexcept { return field<&RecordHeader::utc_time>(); }
-        [[nodiscard]] timestamp_t sort_time() const noexcept { return field<&RecordHeader::sort_time>(); }
+        [[nodiscard]] timestamp_t time_base() const noexcept { return field<&RecordHeader::time_base>(); }
+        [[nodiscard]] timestamp_t monotonic_ns() const noexcept { return field<&RecordHeader::monotonic_ns>(); }
         [[nodiscard]] std::uint64_t pid() const noexcept { return field<&RecordHeader::pid>(); }
         [[nodiscard]] std::uint64_t tid() const noexcept { return field<&RecordHeader::tid>(); }
 

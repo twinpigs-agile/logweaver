@@ -88,7 +88,7 @@ namespace logweaver::impl {
         return read_at<std::uint64_t>(
             source,
             signature_offset
-        ) == Header::signature_v3;
+        ) == Header::signature_v4;
     }
 
 
@@ -205,8 +205,8 @@ namespace logweaver::impl {
             .next_inv = static_cast<offset_t>(~next),
             .crc = 0,
             .counter = counter,
-            .utc_time = entry.utc_time,
-            .sort_time = entry.sort_time,
+            .time_base = entry.time_base,
+            .monotonic_ns = entry.monotonic_ns,
             .pid = entry.pid,
             .tid = entry.tid,
             .message_size =
@@ -247,7 +247,7 @@ namespace logweaver::impl {
         write_at(
             record,
             signature_offset,
-            Header::signature_v3
+            Header::signature_v4
         );
 
         return true;
@@ -296,7 +296,7 @@ namespace logweaver::impl {
 
     bool check_payload(const Record& record) noexcept
     {
-        return record.signature() == Header::signature_v3 &&
+        return record.signature() == Header::signature_v4 &&
                record.crc() == crc32(record.raw().subspan(covered_offset));
     }
 

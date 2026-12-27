@@ -14,7 +14,7 @@ namespace logweaver::impl {
     template<auto Member>
     std::uint64_t RingReader::BasicIterator<Reverse>::state_field() const noexcept
     {
-        const auto field = state_slot_ * RingState::serialized_size + RingState::Layout::offset<Member>();
+        const auto field = RingHeader::offset(memory_.size(), state_slot_) + RingState::Layout::offset<Member>();
         return read_at<std::uint64_t>(memory_, field);
     }
 

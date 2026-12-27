@@ -1,5 +1,6 @@
 // File: src/ringbuffer/ringbuffers.cpp
 #include "ringbuffers.hpp"
+#include "storageformat.hpp"
 
 #include <algorithm>
 #include <array>
@@ -12,55 +13,7 @@ namespace logweaver::impl {
 
         using Sizes = RingBuffers::Sizes;
 
-        struct Config {
-            std::uint64_t signature{};
-            std::uint64_t total{};
-            std::uint64_t count{};
-            std::uint32_t table_crc{};
-            std::uint32_t crc{};
-
-            using Layout = HeaderLayout<
-                Config, &Config::signature, &Config::total, &Config::count,
-                &Config::table_crc, &Config::crc
-            >;
-
-            bool operator==(const Config&) const = default;
-        };
-
-
-        struct Descriptor {
-            offset_t offset{};
-            std::uint64_t size{};
-            std::uint32_t crc{};
-
-            using Layout = HeaderLayout<
-                Descriptor, &Descriptor::offset, &Descriptor::size, &Descriptor::crc
-            >;
-
-            bool operator==(const Descriptor&) const = default;
-        };
-
-
-        struct Global {
-            std::uint64_t signature{};
-            std::uint64_t generation{};
-            counter_t counter{};
-            std::uint32_t crc{};
-
-            using Layout = HeaderLayout<
-                Global, &Global::signature, &Global::generation,
-                &Global::counter, &Global::crc
-            >;
-        };
-
-
-        constexpr std::uint64_t config_signature = 0x015445535657474CULL;
-        constexpr std::uint64_t state_signature = 0x01544E435657474CULL;
-        constexpr auto config_size = Config::Layout::size;
-        constexpr auto state_size = Global::Layout::size;
-        constexpr auto descriptor_size = Descriptor::Layout::size;
-        constexpr auto states_offset = 2 * config_size;
-        constexpr auto tables_offset = states_offset + 2 * state_size;
+        using namespace storage;
         constexpr auto maximum = std::numeric_limits<counter_t>::max();
 
 
@@ -73,6 +26,15 @@ namespace logweaver::impl {
 
             write_header(encoded, header);
             write_at(encoded, end, crc32(Blob{encoded}.first(end)));
+            if constexpr (std::same_as<Header, Metadata>) {
+                // Reformat invalidates both signatures. Restoring one before
+                // replacing the body could resurrect the previous UUID and
+                // its still-valid CRC on an interrupted publication.
+                constexpr auto prefix = sizeof(Metadata::signature);
+                store_bytes(bytes.data() + prefix, encoded.data() + prefix, length - prefix);
+                store_bytes(bytes.data(), encoded.data(), prefix);
+                return;
+            }
             store_bytes(bytes.data(), encoded.data(), length);
         }
 
@@ -87,29 +49,84 @@ namespace logweaver::impl {
         }
 
 
+        Metadata encode_metadata(StorageMetadata value, std::uint64_t generation,
+                                 const Config& config) noexcept
+        {
+            const auto& clock = value.clock;
+            return {Metadata::magic, generation, value.storage_uuid.high, value.storage_uuid.low,
+                    clock.boot_id.high, clock.boot_id.low, clock.time_base, clock.timer_frequency,
+                    std::bit_cast<std::uint64_t>(clock.correction_ns),
+                    clock.correction_monotonic_ns, config.generation, config.crc};
+        }
+
+
+        StorageMetadata unpack(const Metadata& info) noexcept
+        {
+            return {{info.uuid_high, info.uuid_low},
+                    {{info.boot_high, info.boot_low}, info.time_base, info.timer_frequency,
+                     std::bit_cast<std::int64_t>(info.correction_ns), info.correction_monotonic_ns}};
+        }
+
+
+        // A torn publication can leave two different clock generations.
+        // Only the clock may differ. Never choose between competing identities.
+        RingError select_metadata(Blob memory, Metadata& selected, std::size_t& stale) noexcept
+        {
+            if (memory.size() < 2 * fixed_size)
+                return RingError::buffer_too_small;
+
+            Metadata copies[2];
+            bool valid[2]{};
+            for (std::size_t i = 0; i < 2; ++i) {
+                auto& info = copies[i];
+                if (!decode(metadata_bytes(memory, i), info))
+                    continue;
+                if (info.signature != Metadata::magic &&
+                    (info.signature << 8) == (Metadata::magic << 8))
+                    return RingError::unsupported_version;
+                valid[i] = info.signature == Metadata::magic && info.generation && info.config_generation &&
+                           (info.uuid_high || info.uuid_low) && info.timer_frequency;
+            }
+
+            if (!valid[0] && !valid[1])
+                return RingError::metadata_lost;
+
+            if (valid[0] && valid[1]) {
+                const auto& a = copies[0];
+                const auto& b = copies[1];
+                if (a == b) {
+                    selected = a;
+                    return RingError::none;
+                }
+                if (a.uuid_high != b.uuid_high || a.uuid_low != b.uuid_low ||
+                    a.config_generation != b.config_generation || a.config_crc != b.config_crc ||
+                    a.generation == b.generation)
+                    return RingError::metadata_lost;
+            }
+
+            stale = !valid[0] || (valid[1] && copies[1].generation > copies[0].generation) ? 0 : 1;
+            selected = copies[1 - stale];
+            return RingError::recovery_required;
+        }
+
+
+        RingError checked_metadata(Blob memory, const Config& config, Metadata& info) noexcept
+        {
+            std::size_t stale{};
+            const auto error = select_metadata(memory, info, stale);
+            if (error != RingError::none)
+                return error;
+            if (info.config_crc != config.crc || info.config_generation != config.generation)
+                return RingError::invalid_configuration;
+            return RingError::none;
+        }
+
+
         bool fits(std::size_t size, std::uint64_t count) noexcept
         {
-            return count && size >= tables_offset &&
-                   count <= (size - tables_offset) /
+            return count && size >= 2 * fixed_size &&
+                   count <= (size - 2 * fixed_size) /
                        (2 * descriptor_size + RingBuffer::minimum_size);
-        }
-
-
-        std::size_t data_offset(std::size_t count) noexcept
-        {
-            return tables_offset + 2 * count * descriptor_size;
-        }
-
-
-        MutableBlob table(
-            MutableBlob memory,
-            std::size_t count,
-            std::size_t copy
-        ) noexcept
-        {
-            const auto length = count * descriptor_size;
-
-            return memory.subspan(tables_offset + copy * length, length);
         }
 
 
@@ -119,20 +136,26 @@ namespace logweaver::impl {
             Config& config
         ) noexcept
         {
-            if (memory.size() < tables_offset)
+            if (memory.size() < 2 * fixed_size)
                 return RingError::buffer_too_small;
 
-            if (!decode(memory.subspan(copy * config_size), config))
+            // The original collection signature had a shorter header.
+            // Recognize it without ever interpreting its record layout.
+            if (!copy && read_at<std::uint64_t>(memory, 0) == 0x015445535657474CULL &&
+                read_at<std::uint32_t>(memory, 28) == crc32(memory.first(28)))
+                return RingError::unsupported_version;
+
+            if (!decode(config_bytes(memory, copy), config))
                 return RingError::configuration_lost;
 
-            if (config.signature != config_signature) {
-                if ((config.signature << 8) == (config_signature << 8))
+            if (config.signature != Config::magic) {
+                if ((config.signature << 8) == (Config::magic << 8))
                     return RingError::unsupported_version;
 
                 return RingError::configuration_lost;
             }
 
-            if (config.total != memory.size() || !fits(memory.size(), config.count))
+            if (!config.generation || config.total != memory.size() || !fits(memory.size(), config.count))
                 return RingError::configuration_lost;
 
             return RingError::none;
@@ -195,7 +218,7 @@ namespace logweaver::impl {
 
                 if (!decode(bytes.subspan(index * descriptor_size), item) ||
                     item.offset != offset || item.size < RingBuffer::minimum_size ||
-                    item.size > memory.size() - offset)
+                    item.size > memory.size() - data_offset(config.count) - offset)
                     return false;
 
                 offset += item.size;
@@ -221,8 +244,8 @@ namespace logweaver::impl {
             if (!decode(table(memory, config.count, 0).subspan(start), first) ||
                 !decode(table(memory, config.count, 1).subspan(start), second) ||
                 first != second || first.offset < data_offset(config.count) ||
-                first.offset > memory.size() || first.size < RingBuffer::minimum_size ||
-                first.size > memory.size() - first.offset)
+                first.offset > memory.size() - data_offset(config.count) || first.size < RingBuffer::minimum_size ||
+                first.size > memory.size() - data_offset(config.count) - first.offset)
                 return {};
 
             return memory.subspan(first.offset, first.size);
@@ -263,26 +286,27 @@ namespace logweaver::impl {
         }
 
 
-        bool matches(const Config& config, Sizes sizes) noexcept
+        Config make_config(std::size_t total, Sizes sizes, std::uint64_t generation) noexcept
         {
-            if (config.count != sizes.size())
-                return false;
-
             Crc32 crc;
             auto offset = data_offset(sizes.size());
 
             for (auto size : sizes) {
                 std::array<std::byte, descriptor_size> bytes{};
-                publish(bytes, Descriptor{offset, size});
+                write_header(bytes, Descriptor{offset, size});
                 crc.append(Blob{bytes}.first(descriptor_fields));
                 offset += size;
             }
 
-            return crc.value() == config.table_crc;
+            Config config{Config::magic, total, sizes.size(), generation, crc.value()};
+            std::array<std::byte, config_size> bytes{};
+            write_header(bytes, config);
+            config.crc = crc32(Blob{bytes}.first(Config::Layout::offset<&Config::crc>()));
+            return config;
         }
 
 
-        void configure(MutableBlob memory, Sizes sizes) noexcept
+        void configure(MutableBlob memory, Sizes sizes, const Config& config) noexcept
         {
             for (std::size_t copy = 0; copy < 2; ++copy) {
                 auto bytes = table(memory, sizes.size(), copy);
@@ -294,8 +318,7 @@ namespace logweaver::impl {
                     offset += sizes[index];
                 }
 
-                publish(memory.subspan(copy * config_size),
-                        Config{config_signature, memory.size(), sizes.size(), table_checksum(bytes)});
+                publish(config_bytes(memory, copy), config);
             }
         }
 
@@ -304,18 +327,27 @@ namespace logweaver::impl {
         {
             Global state;
 
-            if (memory.size() < tables_offset ||
-                !decode(memory.subspan(states_offset + copy * state_size), state) ||
-                state.signature != state_signature || state.generation != state.counter)
+            if (memory.size() < 2 * fixed_size ||
+                !decode(state_bytes(memory, copy), state) ||
+                state.signature != Global::magic || state.generation != state.counter)
                 return std::nullopt;
 
             return state.counter;
         }
 
-
-        MutableBlob states(MutableBlob memory) noexcept
+        bool unsupported_counter(Blob memory) noexcept
         {
-            return memory.subspan(states_offset, 2 * state_size);
+            if (memory.size() < 2 * fixed_size)
+                return false;
+            for (auto side : {0, 1}) {
+                const auto bytes = state_bytes(memory, side);
+                const auto signature = read_at<std::uint64_t>(bytes, 0);
+                Global state;
+                if (signature != Global::magic && (signature << 8) == (Global::magic << 8) &&
+                    decode(bytes, state))
+                    return true;
+            }
+            return false;
         }
 
     } // namespace
@@ -330,7 +362,7 @@ namespace logweaver::impl {
         if (!fits(limit, sizes.size()))
             return std::nullopt;
 
-        auto total = data_offset(sizes.size());
+        auto total = 2 * data_offset(sizes.size());
 
         for (auto size : sizes) {
             if (size < RingBuffer::minimum_size || size > limit - total)
@@ -343,18 +375,36 @@ namespace logweaver::impl {
     }
 
 
-    RingError RingBuffers::initialize(Sizes sizes) noexcept
+    RingError RingBuffers::initialize(Sizes sizes, StorageMetadata metadata) noexcept
     {
         const auto required = required_size(sizes);
 
-        if (!required || overlaps(buffer_, std::as_bytes(sizes)))
+        if (!required || overlaps(buffer_, std::as_bytes(sizes)) ||
+            metadata.storage_uuid == Uuid{} || !metadata.clock.timer_frequency)
             return RingError::invalid_configuration;
 
         if (*required > buffer_.size())
             return RingError::buffer_too_small;
 
-        configure(buffer_, sizes);
-        reserve(states(buffer_), 0);
+        // A partition is immutable until explicitly reformatted. A reformat
+        // starts a new configuration generation even for identical sizes.
+        std::uint64_t generation{};
+        for (auto side : {0, 1}) {
+            Config prior;
+            if (read_config(buffer_, side, prior) == RingError::none)
+                generation = std::max(generation, prior.generation);
+        }
+        if (generation == maximum)
+            return RingError::generation_overflow;
+
+        // Retire both old identities before touching any ring. If destructive
+        // initialization stops halfway, repair cannot bind a partial format
+        // to either the old or the new identity.
+        for (auto side : {0, 1})
+            write_at(metadata_bytes(buffer_, side), 0, std::uint64_t{});
+        const auto config = make_config(buffer_.size(), sizes, generation + 1);
+        configure(buffer_, sizes, config);
+        reserve(buffer_, 0);
 
         auto offset = data_offset(sizes.size());
 
@@ -368,6 +418,41 @@ namespace logweaver::impl {
             offset += size;
         }
 
+        const auto info = encode_metadata(metadata, 1, config);
+        for (auto side : {0, 1})
+            publish(metadata_bytes(buffer_, side), info);
+        return RingError::none;
+    }
+
+
+    std::optional<StorageMetadata> RingBuffers::metadata() const noexcept
+    {
+        Config config;
+        Metadata info;
+        if (configuration(buffer_, config) != RingError::none ||
+            checked_metadata(buffer_, config, info) != RingError::none)
+            return std::nullopt;
+        return unpack(info);
+    }
+
+
+    RingError RingBuffers::update_clock(ClockMetadata clock) noexcept
+    {
+        if (!clock.timer_frequency)
+            return RingError::invalid_configuration;
+        Config config;
+        Metadata info;
+        if (const auto error = configuration(buffer_, config); error != RingError::none)
+            return error;
+        if (const auto error = checked_metadata(buffer_, config, info); error != RingError::none)
+            return error;
+        if (info.generation == maximum)
+            return RingError::generation_overflow;
+
+        const auto next = encode_metadata({{info.uuid_high, info.uuid_low}, clock},
+                                          info.generation + 1, config);
+        publish(metadata_bytes(buffer_, 0), next);
+        publish(metadata_bytes(buffer_, 1), next);
         return RingError::none;
     }
 
@@ -435,10 +520,10 @@ namespace logweaver::impl {
     // a normal write. No record is published until both reservations finish.
     void RingBuffers::reserve(MutableBlob bytes, counter_t counter) noexcept
     {
-        const Global state{state_signature, counter, counter};
+        const Global state{Global::magic, counter, counter};
 
-        publish(bytes, state);
-        publish(bytes.subspan(state_size), state);
+        publish(state_bytes(bytes, 0), state);
+        publish(state_bytes(bytes, 1), state);
     }
 
 
@@ -456,6 +541,10 @@ namespace logweaver::impl {
         if (index >= config.count)
             return {.error = RingError::invalid_index};
 
+        Metadata info;
+        if (const auto status = checked_metadata(buffer_, config, info); status != RingError::none)
+            return {.error = status};
+
         const auto memory = region(buffer_, config, index);
         const auto current = counter();
 
@@ -466,10 +555,10 @@ namespace logweaver::impl {
             return {.error = RingError::counter_overflow};
 
         for (auto field : entry.fields())
-            if (overlaps(states(buffer_), field))
+            if (overlaps(buffer_.first(fixed_size), field) || overlaps(buffer_.last(fixed_size), field))
                 return {.error = RingError::overlapping_source};
 
-        return RingBuffer{memory}.write_impl(entry, *current + 1, states(buffer_));
+        return RingBuffer{memory}.write_impl(entry, *current + 1, buffer_);
     }
 
 
@@ -487,6 +576,12 @@ namespace logweaver::impl {
             !std::ranges::equal(descriptors, table(buffer_, config.count, 1)))
             return RingError::configuration_lost;
 
+        Metadata info;
+        if (const auto status = checked_metadata(buffer_, config, info); status != RingError::none)
+            return status;
+
+        if (unsupported_counter(buffer_))
+            return RingError::unsupported_version;
         const auto global = counter();
 
         if (!global)
@@ -517,6 +612,8 @@ namespace logweaver::impl {
 
     CollectionRepair RingBuffers::repair(Sizes fallback) noexcept
     {
+        if (unsupported_counter(buffer_))
+            return {.error = RingError::unsupported_version};
         CollectionRepair result;
         Config copies[2]{};
         bool valid[2]{};
@@ -531,25 +628,34 @@ namespace logweaver::impl {
                           valid_table(buffer_, copies[copy], copy);
         }
 
+        if (!valid[0] && !valid[1] && fallback.empty())
+            return {.error = RingError::configuration_lost};
+
+        Metadata info;
+        std::size_t stale{};
+        const auto status = select_metadata(buffer_, info, stale);
+        if (status != RingError::none && status != RingError::recovery_required)
+            return {.error = status};
+
+        // The independent identity block binds the original partition even
+        // when both descriptor tables and their headers have been destroyed.
+        for (std::size_t i = 0; i < 2; ++i)
+            valid[i] = valid[i] && copies[i].crc == info.config_crc &&
+                       copies[i].generation == info.config_generation;
+
         if (!valid[0] && !valid[1]) {
             if (fallback.empty())
                 return {.error = RingError::configuration_lost};
-
             const auto required = required_size(fallback);
 
             if (!required || *required > buffer_.size() ||
                 overlaps(buffer_, std::as_bytes(fallback)))
                 return {.error = RingError::invalid_configuration};
 
-            for (std::size_t copy = 0; copy < 2; ++copy) {
-                Config surviving;
-
-                if (read_config(buffer_, copy, surviving) == RingError::none &&
-                    !matches(surviving, fallback))
-                    return {.error = RingError::invalid_configuration};
-            }
-
-            configure(buffer_, fallback);
+            const auto original = make_config(buffer_.size(), fallback, info.config_generation);
+            if (original.crc != info.config_crc)
+                return {.error = RingError::invalid_configuration};
+            configure(buffer_, fallback, original);
             result.configuration_restored = true;
         } else if (!valid[0] || !valid[1]) {
             const std::size_t good = valid[0] ? 0 : 1;
@@ -558,8 +664,7 @@ namespace logweaver::impl {
             const auto source = table(buffer_, count, good);
 
             store_bytes(table(buffer_, count, bad).data(), source.data(), source.size());
-            store_bytes(buffer_.data() + bad * config_size,
-                        buffer_.data() + good * config_size, config_size);
+            store_bytes(config_bytes(buffer_, bad).data(), config_bytes(buffer_, good).data(), config_size);
             result.configuration_restored = true;
         }
 
@@ -567,6 +672,11 @@ namespace logweaver::impl {
 
         if (configuration(buffer_, config) != RingError::none)
             return {.error = RingError::configuration_lost};
+
+        if (status == RingError::recovery_required) {
+            publish(metadata_bytes(buffer_, stale), info);
+            result.metadata_restored = true;
+        }
 
         const auto first = watermark(buffer_, 0);
         const auto second = watermark(buffer_, 1);
@@ -591,8 +701,8 @@ namespace logweaver::impl {
                 if (watermark(buffer_, copy) == result.counter)
                     continue;
 
-                publish(states(buffer_).subspan(copy * state_size),
-                        Global{state_signature, result.counter, result.counter});
+                publish(state_bytes(buffer_, copy),
+                        Global{Global::magic, result.counter, result.counter});
                 result.state_reconstructed = true;
             }
         };
@@ -602,8 +712,8 @@ namespace logweaver::impl {
         if (result.counter > std::max(first.value_or(0), second.value_or(0))) {
             const auto target = first.value_or(0) > second.value_or(0) ? 1u : 0u;
 
-            publish(states(buffer_).subspan(target * state_size),
-                    Global{state_signature, result.counter, result.counter});
+            publish(state_bytes(buffer_, target),
+                    Global{Global::magic, result.counter, result.counter});
             result.state_reconstructed = true;
         }
 
@@ -626,17 +736,6 @@ namespace logweaver::impl {
             if (!state || state->pending()) {
                 result.error = RingError::recovery_failed;
                 return result;
-            }
-
-            const auto pending = ring.read_state(1);
-
-            if (!pending || pending->counter > state->counter) {
-                auto backup = *state;
-                if (!state->generation)
-                    return {.error = RingError::invalid_state};
-
-                backup.generation = state->generation - 1;
-                ring.write_state(backup);
             }
 
             ++result.buffers;

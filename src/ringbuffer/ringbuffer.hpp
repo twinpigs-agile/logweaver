@@ -12,9 +12,9 @@ namespace logweaver::impl {
 
     struct RingState {
 
-        // "LGWRING" + version 3
-        static constexpr std::uint64_t signature_v3 =
-            0x03474E495257474CULL;
+        // "LGWRING" + version 4
+        static constexpr std::uint64_t signature_v4 =
+            0x04474E495257474CULL;
 
         std::uint64_t signature{};
 
@@ -64,10 +64,16 @@ namespace logweaver::impl {
 
     struct RingHeader {
 
+        // Total overhead, split into one state at each end of the ring.
         static constexpr std::size_t state_count = 2;
 
         static constexpr std::size_t serialized_size =
             RingState::serialized_size * state_count;
+
+        static constexpr std::size_t offset(std::size_t size, std::size_t index) noexcept
+        {
+            return index ? size - RingState::serialized_size : 0;
+        }
     };
 
 
@@ -94,6 +100,7 @@ namespace logweaver::impl {
         recovery_failed,
         invalid_configuration,
         configuration_lost,
+        metadata_lost,
         unsupported_version,
         invalid_index
     };
@@ -212,12 +219,6 @@ namespace logweaver::impl {
         [[nodiscard]]
         std::optional<RecordPosition> find_after(
             counter_t counter
-        ) const noexcept;
-
-
-        [[nodiscard]]
-        std::optional<RecordPosition> find_after_time(
-            timestamp_t sort_time
         ) const noexcept;
 
 

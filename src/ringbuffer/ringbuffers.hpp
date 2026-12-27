@@ -111,7 +111,7 @@ namespace logweaver::impl {
 
             MutableBlob memory_{};
             Blob current_{}; // Exact checked extent, empty at end.
-            std::uint64_t index_{}; // Chronological ordinal, oldest is zero.
+            std::uint64_t index_{}; // Zero-based position in increasing counter order.
             RingError error_{};
             // Index of the checked serialized state, or state_count for a fresh end.
             std::uint8_t state_slot_{RingHeader::state_count};
@@ -158,7 +158,7 @@ namespace logweaver::impl {
         [[nodiscard]]
         std::ranges::subrange<iterator> after(counter_t counter) const noexcept;
 
-        // Copy the oldest complete records newer than counter. The caller
+        // Copy complete records with greater counters in increasing order. The caller
         // excludes writes for this call and supplies separate storage.
         // bytes and records describe the copied prefix, even on corruption.
         // last_counter is zero for an empty prefix. more indicates a space
@@ -215,12 +215,6 @@ namespace logweaver::impl {
         }
 
         [[nodiscard]]
-        std::optional<RecordPosition> find_after_time(timestamp_t time) const noexcept
-        {
-            return ring_.find_after_time(time);
-        }
-
-        [[nodiscard]]
         std::optional<RecordPosition> from_end(std::uint64_t index) const noexcept
         {
             return ring_.from_end(index);
@@ -250,6 +244,30 @@ namespace logweaver::impl {
     static_assert(std::ranges::common_range<decltype(std::declval<RingReader>().newest_first())>);
 
 
+    struct Uuid {
+        std::uint64_t high{};
+        std::uint64_t low{};
+        bool operator==(const Uuid&) const = default;
+    };
+
+    // The caller supplies all clock values. The signed correction (in ns)
+    // is anchored at correction_monotonic_ns within this boot. The storage
+    // layer neither samples clocks nor applies corrections to records.
+    struct ClockMetadata {
+        Uuid boot_id{};
+        timestamp_t time_base{};
+        std::uint64_t timer_frequency{}; // ticks per second
+        std::int64_t correction_ns{};
+        timestamp_t correction_monotonic_ns{};
+        bool operator==(const ClockMetadata&) const = default;
+    };
+
+    struct StorageMetadata {
+        Uuid storage_uuid{};
+        ClockMetadata clock{};
+        bool operator==(const StorageMetadata&) const = default;
+    };
+
     struct CollectionRepair {
 
         RingError error{};
@@ -259,6 +277,7 @@ namespace logweaver::impl {
         counter_t counter{};
         bool state_reconstructed{};
         bool configuration_restored{};
+        bool metadata_restored{};
         bool discarded_known{true};
 
         [[nodiscard]]
@@ -277,13 +296,20 @@ namespace logweaver::impl {
 
         explicit RingBuffers(MutableBlob buffer) noexcept : buffer_(buffer) {}
 
-        // Sizes include each individual RingHeader. Extra trailing bytes
-        // are unused but included in the stored total memory size.
+        // Sizes include both ends of each ring. Any unused space precedes
+        // the final global table and headers at the end of the supplied span.
         [[nodiscard]]
         static std::optional<std::size_t> required_size(Sizes sizes) noexcept;
 
         [[nodiscard]]
-        RingError initialize(Sizes sizes) noexcept;
+        RingError initialize(Sizes sizes, StorageMetadata metadata) noexcept;
+
+        [[nodiscard]]
+        std::optional<StorageMetadata> metadata() const noexcept;
+
+        // Publish a new clock generation without changing the UUID or counter.
+        [[nodiscard]]
+        RingError update_clock(ClockMetadata clock) noexcept;
 
         [[nodiscard]]
         std::optional<std::size_t> size() const noexcept;
@@ -304,6 +330,7 @@ namespace logweaver::impl {
         RingError validate() const noexcept;
 
         // Fallback must be the original partition, never a guessed layout.
+        // Repair requires a surviving storage identity and cannot generate one.
         // If every copy of a watermark and its records is destroyed,
         // that watermark cannot be inferred from surviving bytes.
         [[nodiscard]]
@@ -315,7 +342,7 @@ namespace logweaver::impl {
 
         MutableBlob buffer_;
 
-        static void reserve(MutableBlob states, counter_t counter) noexcept;
+        static void reserve(MutableBlob memory, counter_t counter) noexcept;
     };
 
 

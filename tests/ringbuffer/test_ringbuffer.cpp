@@ -1,6 +1,8 @@
 // File: tests/ringbuffer/test_ringbuffer.cpp
 #include <gtest/gtest.h>
 
+#include "storage_fixture.hpp"
+
 #include "../../src/ringbuffer/ringbuffer.hpp"
 
 #include <algorithm>
@@ -47,8 +49,8 @@ namespace logweaver::impl {
             {
                 return ring.write(
                     LogEntry{
-                        .utc_time = time,
-                        .sort_time = time,
+                        .time_base = time,
+                        .monotonic_ns = time,
                         .message = message
                     }
                 );
@@ -108,8 +110,8 @@ namespace logweaver::impl {
 
         const auto make_entry = [](counter_t counter) {
             return LogEntry{
-                .utc_time = 100 + counter,
-                .sort_time = 200 + counter,
+                .time_base = 100 - counter / 2,
+                .monotonic_ns = 200 - counter,
                 .pid = 300 + counter,
                 .tid = 400 + counter,
                 .hostname = counter % 2 ? "pc1" : "pc2",
@@ -136,8 +138,8 @@ namespace logweaver::impl {
                     const auto& entry = position->record;
 
                     EXPECT_EQ(position->record.counter(), counter);
-                    EXPECT_EQ(entry.utc_time(), expected.utc_time);
-                    EXPECT_EQ(entry.sort_time(), expected.sort_time);
+                    EXPECT_EQ(entry.time_base(), expected.time_base);
+                    EXPECT_EQ(entry.monotonic_ns(), expected.monotonic_ns);
                     EXPECT_EQ(entry.pid(), expected.pid);
                     EXPECT_EQ(entry.tid(), expected.tid);
                     EXPECT_EQ(entry.hostname(), expected.hostname);
@@ -150,7 +152,7 @@ namespace logweaver::impl {
 
         verify();
 
-        std::fill_n(memory.begin(), header_size, std::byte{0xFF});
+        fixture::erase_states(memory, std::byte{0xFF});
         const auto result = ring.repair();
         ASSERT_TRUE(result);
         EXPECT_TRUE(result.state_lost);
@@ -236,11 +238,11 @@ namespace logweaver::impl {
     }
 
 
-    TEST_F(RingBufferTest, FindAfter)
+    TEST_F(RingBufferTest, FindAfterIgnoresRepeatedAndDecreasingTimestamps)
     {
-        ASSERT_TRUE(write("A", 100));
-        ASSERT_TRUE(write("B", 200));
-        ASSERT_TRUE(write("C", 300));
+        ASSERT_TRUE(write("A", 300));
+        ASSERT_TRUE(write("B", 100));
+        ASSERT_TRUE(write("C", 100));
 
         const auto record = ring.find_after(1);
 
@@ -248,13 +250,11 @@ namespace logweaver::impl {
 
         EXPECT_EQ(record->record.message(), "B");
 
+        const auto last = ring.find_after(2);
+        ASSERT_TRUE(last);
+        EXPECT_EQ(last->record.message(), "C");
         EXPECT_FALSE(ring.find_after(3));
-
-        const auto by_time = ring.find_after_time(200);
-
-        ASSERT_TRUE(by_time);
-
-        EXPECT_EQ(by_time->record.message(), "C");
+        EXPECT_EQ(ring.validate(), RingError::none);
     }
 
 
@@ -433,7 +433,7 @@ namespace logweaver::impl {
         ASSERT_TRUE(write("C"));
 
         memory[
-            header_size + b.offset + record_size
+            RingState::serialized_size + b.offset + record_size
         ] ^= std::byte{1};
 
         EXPECT_EQ(
@@ -475,7 +475,7 @@ namespace logweaver::impl {
 
         using H = RecordHeader;
 
-        const auto base = header_size + b.offset;
+        const auto base = RingState::serialized_size + b.offset;
 
         memory[
             base + H::Layout::offset<&H::prev>()
@@ -511,7 +511,7 @@ namespace logweaver::impl {
         ASSERT_TRUE(c);
 
         memory[
-            header_size + b.offset + record_size
+            RingState::serialized_size + b.offset + record_size
         ] ^= std::byte{1};
 
         ASSERT_TRUE(ring.repair());
@@ -539,11 +539,7 @@ namespace logweaver::impl {
         ASSERT_TRUE(write("B"));
         ASSERT_TRUE(write("C"));
 
-        std::fill_n(
-            memory.begin(),
-            header_size,
-            std::byte{0xFF}
-        );
+        fixture::erase_states(memory, std::byte{0xFF});
 
         EXPECT_FALSE(ring.state());
 
@@ -576,7 +572,7 @@ namespace logweaver::impl {
         const auto index = state->generation % 2;
 
         memory[
-            index * RingState::serialized_size
+            RingHeader::offset(memory.size(), index)
         ] ^= std::byte{1};
 
         const auto remaining = ring.state();
@@ -607,7 +603,7 @@ namespace logweaver::impl {
         ASSERT_TRUE(c);
 
         memory[
-            header_size + c.offset
+            RingState::serialized_size + c.offset
         ] ^= std::byte{1};
 
         const auto result = ring.repair();
@@ -650,7 +646,7 @@ namespace logweaver::impl {
         ASSERT_TRUE(write("C"));
 
         memory[
-            header_size + b.offset + record_size
+            RingState::serialized_size + b.offset + record_size
         ] ^= std::byte{1};
 
         ASSERT_TRUE(ring.repair());
@@ -671,11 +667,7 @@ namespace logweaver::impl {
 
         ASSERT_EQ(ring.initialize(), RingError::none);
 
-        std::fill_n(
-            memory.begin(),
-            header_size,
-            std::byte{}
-        );
+        fixture::erase_states(memory, std::byte{});
 
         const auto result = ring.repair();
 
@@ -706,11 +698,7 @@ namespace logweaver::impl {
 
         ASSERT_TRUE(write("Second"));
 
-        std::fill_n(
-            memory.begin(),
-            header_size,
-            std::byte{}
-        );
+        fixture::erase_states(memory, std::byte{});
 
         const auto result = ring.repair();
 
@@ -742,7 +730,7 @@ namespace logweaver::impl {
 
         for (auto i : {1u, 3u, 6u, 8u})
             memory[
-                header_size + offsets[i] + record_size
+                RingState::serialized_size + offsets[i] + record_size
             ] ^= std::byte{1};
 
         const auto result = ring.repair();

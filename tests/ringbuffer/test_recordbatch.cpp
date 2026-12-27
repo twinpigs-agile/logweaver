@@ -1,6 +1,8 @@
 // File: tests/ringbuffer/test_recordbatch.cpp
 #include <gtest/gtest.h>
 
+#include "storage_fixture.hpp"
+
 #include "../../src/ringbuffer/ringbuffers.hpp"
 
 #include <algorithm>
@@ -51,7 +53,7 @@ namespace logweaver::impl {
 
             void SetUp() override
             {
-                ASSERT_EQ(rings.initialize(sizes), RingError::none);
+                ASSERT_EQ(rings.initialize(sizes, fixture::metadata), RingError::none);
             }
 
             Blob batch_bytes(const CopyResult& result) const
@@ -85,6 +87,25 @@ namespace logweaver::impl {
             EXPECT_EQ(done.bytes, 0u);
         }
         EXPECT_EQ(output, Memory(output.size(), guard));
+    }
+
+
+    TEST_F(BatchTest, CopyAndValidateByCounterWhenTimestampsMoveBackwards)
+    {
+        ASSERT_TRUE(rings.write(1, {.time_base = maximum, .monotonic_ns = maximum}));
+        ASSERT_TRUE(rings.write(1, {.time_base = 42, .monotonic_ns = 7}));
+        ASSERT_TRUE(rings.write(0, {}));
+        ASSERT_TRUE(rings.write(1, {.time_base = 0, .monotonic_ns = 7}));
+        ASSERT_TRUE(rings.write(1, {.time_base = 0, .monotonic_ns = 1}));
+
+        const auto result = rings.buffer(1)->copy_after(1, output);
+        ASSERT_TRUE(result);
+        EXPECT_EQ(result.last_counter, 5u);
+        const RecordBatch batch{batch_bytes(result)};
+        ASSERT_EQ(batch.validate(), RingError::none);
+        EXPECT_EQ(counters(batch), (Counters{2, 4, 5}));
+        EXPECT_TRUE(std::ranges::equal(batch, std::array{42u, 0u, 0u}, {}, &Record::time_base));
+        EXPECT_TRUE(std::ranges::equal(batch, std::array{7u, 7u, 1u}, {}, &Record::monotonic_ns));
     }
 
 
@@ -187,7 +208,7 @@ namespace logweaver::impl {
         EXPECT_TRUE(std::ranges::equal((*it).raw(), reader.last()->record.raw()));
         EXPECT_EQ(++it, batch.end());
         EXPECT_EQ(it.error(), RingError::none);
-        ASSERT_EQ(rings.initialize(sizes), RingError::none);
+        ASSERT_EQ(rings.initialize(sizes, fixture::metadata), RingError::none);
         EXPECT_EQ(batch.validate(), RingError::none);
         EXPECT_EQ(saved.message(), "abc");
         EXPECT_EQ(saved.tag(), "net");
@@ -201,11 +222,12 @@ namespace logweaver::impl {
     TEST_F(BatchTest, RejectsAliasingBeforeAnyWrite)
     {
         ASSERT_TRUE(rings.write(1, {}));
-        auto region = MutableBlob{memory}.last(sizes[1]);
+        auto region = fixture::ring(MutableBlob{memory}, sizes, 1);
         const auto reader = *rings.buffer(1);
         const auto original = memory;
-        for (auto destination : {region.first(header), region.subspan(header), region.last(length),
-                                 MutableBlob{memory}.first(memory.size() - sizes[1] + 1)}) {
+        for (auto destination : {region.first(RingState::serialized_size), fixture::records(region),
+                                 region.last(RingState::serialized_size),
+                                 MutableBlob{memory}.first(fixture::start(sizes, 1) + 1)}) {
             const auto result = reader.copy_after(0, destination);
             EXPECT_EQ(result.error, RingError::overlapping_source);
             EXPECT_EQ(result.records, 0u);
@@ -220,7 +242,7 @@ namespace logweaver::impl {
         for (int i = 0; i < 5; ++i)
             ASSERT_TRUE(rings.write(1, {.message = "x"}));
         const auto reader = *rings.buffer(1);
-        auto data = MutableBlob{memory}.last(reader.capacity());
+        auto data = fixture::records(fixture::ring(MutableBlob{memory}, sizes, 1));
         data[length + 1 + length] ^= std::byte{1};
         const auto before = memory;
         const auto result = reader.copy_after(0, output);
@@ -246,7 +268,7 @@ namespace logweaver::impl {
         for (int i = 0; i < 5; ++i)
             ASSERT_TRUE(rings.write(1, {}));
         const auto reader = *rings.buffer(1);
-        auto data = MutableBlob{memory}.last(reader.capacity());
+        auto data = fixture::records(fixture::ring(MutableBlob{memory}, sizes, 1));
         ASSERT_TRUE(update_prev(data.subspan(2 * length), invalid_offset));
         const auto damaged = memory;
         const auto page = reader.copy_after(0, MutableBlob{output}.first(2 * length));
@@ -306,15 +328,15 @@ namespace logweaver::impl {
         ASSERT_TRUE(rings.write(1, {}));
         ASSERT_TRUE(rings.write(1, {}));
         const auto reader = *rings.buffer(1);
-        auto region = MutableBlob{memory}.last(sizes[1]);
-        auto data = region.subspan(header);
+        auto region = fixture::ring(MutableBlob{memory}, sizes, 1);
+        auto data = fixture::records(region);
         write_at(data, RecordHeader::Layout::offset<&RecordHeader::message_size>(),
                  std::numeric_limits<message_size_t>::max());
         EXPECT_EQ(reader.copy_after(0, output).error, RingError::corrupted_record);
         EXPECT_EQ(reader.copy_after(1, output).error, RingError::corrupted_record);
         region.front() ^= std::byte{1};
         EXPECT_EQ(reader.copy_after(0, output).error, RingError::recovery_required);
-        region[RingState::serialized_size] ^= std::byte{1};
+        region.last(RingState::serialized_size).front() ^= std::byte{1};
         EXPECT_EQ(reader.copy_after(1, output).error, RingError::invalid_state);
         EXPECT_EQ(output, Memory(output.size(), guard));
     }
@@ -322,12 +344,7 @@ namespace logweaver::impl {
 
     TEST_F(BatchTest, SingleRecordAndMaximumCounter)
     {
-        for (auto offset : {64, 92}) {
-            auto bytes = MutableBlob{memory}.subspan(offset, 28);
-            write_at(bytes, 8, maximum - 1);
-            write_at(bytes, 16, maximum - 1);
-            write_at(bytes, 24, crc32(bytes.first(24)));
-        }
+        fixture::counter(memory, maximum - 1);
         ASSERT_EQ(rings.write(0, {}).counter, maximum);
         const auto reader = *rings.buffer(0);
         EXPECT_EQ(reader.copy_after(maximum - 1, {}).error, RingError::buffer_too_small);

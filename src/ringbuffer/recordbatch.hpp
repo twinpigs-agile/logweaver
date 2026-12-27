@@ -91,7 +91,7 @@ namespace logweaver::impl {
         iterator end() const noexcept { return iterator{bytes_.last(0)}; }
 
         // Iteration stops at malformed framing. Explicit validation also
-        // checks the CRC of each record and chronological counter order.
+        // checks the CRC of each record and strictly increasing counters.
         [[nodiscard]]
         RingError validate() const noexcept
         {

@@ -28,6 +28,18 @@ namespace logweaver::impl {
             state_crc_offset + sizeof(State::crc) == state_size
         );
 
+        bool unsupported_state(Blob memory) noexcept
+        {
+            for (auto bytes : {memory.first(state_size), memory.last(state_size)}) {
+                const auto signature = read_at<std::uint64_t>(bytes, 0);
+                if (signature != State::signature_v4 &&
+                    (signature << 8) == (State::signature_v4 << 8) &&
+                    read_at<std::uint32_t>(bytes, state_crc_offset) == crc32(bytes.first(state_crc_offset)))
+                    return true;
+            }
+            return false;
+        }
+
 
         [[nodiscard]]
         offset_t distance(
@@ -96,7 +108,7 @@ namespace logweaver::impl {
         if (buffer_.size() < header_size)
             return {};
 
-        return buffer_.subspan(header_size);
+        return buffer_.subspan(state_size, buffer_.size() - header_size);
     }
 
 
@@ -105,7 +117,7 @@ namespace logweaver::impl {
         if (buffer_.size() < header_size)
             return {};
 
-        return buffer_.subspan(header_size);
+        return buffer_.subspan(state_size, buffer_.size() - header_size);
     }
 
 
@@ -137,7 +149,7 @@ namespace logweaver::impl {
             return std::nullopt;
 
         const auto bytes = Blob{buffer_}.subspan(
-            index * state_size,
+            RingHeader::offset(buffer_.size(), index),
             state_size
         );
 
@@ -145,7 +157,7 @@ namespace logweaver::impl {
 
         read_header(bytes, result);
 
-        if (result.signature != State::signature_v3 ||
+        if (result.signature != State::signature_v4 ||
             result.capacity != capacity())
             return std::nullopt;
 
@@ -197,7 +209,7 @@ namespace logweaver::impl {
         );
 
         store_bytes(
-            buffer_.data() + index * state_size,
+            buffer_.data() + RingHeader::offset(buffer_.size(), index),
             bytes.data(),
             state_size
         );
@@ -237,7 +249,7 @@ namespace logweaver::impl {
         }
 
         State initial{
-            .signature = State::signature_v3,
+            .signature = State::signature_v4,
             .capacity = capacity(),
             .generation = 1
         };
@@ -461,36 +473,6 @@ namespace logweaver::impl {
         }
 
         return result;
-    }
-
-
-    std::optional<RecordPosition> RingBuffer::find_after_time(
-        timestamp_t sort_time
-    ) const noexcept
-    {
-        const auto current = state();
-
-        if (!current || current->pending() || current->empty())
-            return std::nullopt;
-
-        auto position = read(current->first);
-        counter_t previous{};
-
-        for (std::uint64_t i = 0; i < current->count; ++i) {
-            if (!position || position->record.counter() <= previous ||
-                position->record.counter() > current->counter ||
-                (position->offset == current->last) != (i + 1 == current->count))
-                return std::nullopt;
-
-            if (position->record.sort_time() > sort_time)
-                return position;
-
-            previous = position->record.counter();
-            if (i + 1 < current->count)
-                position = next(*position);
-        }
-
-        return std::nullopt;
     }
 
 
@@ -719,6 +701,9 @@ namespace logweaver::impl {
         if (buffer_.size() < minimum_size)
             return RingError::buffer_too_small;
 
+        if (unsupported_state(buffer_))
+            return RingError::unsupported_version;
+
         const auto current = state();
 
         if (!current)
@@ -726,6 +711,11 @@ namespace logweaver::impl {
 
         if (current->pending())
             return RingError::recovery_required;
+
+        const auto backup = read_state(1);
+        if (!backup || backup->generation + 1 != current->generation ||
+            backup->counter != current->counter)
+            return RingError::invalid_state;
 
         if (current->empty())
             return RingError::none;
@@ -815,6 +805,9 @@ namespace logweaver::impl {
         if (buffer_.size() < minimum_size)
             return {.error = RingError::buffer_too_small};
 
+        if (unsupported_state(buffer_))
+            return {.error = RingError::unsupported_version};
+
         const auto original = state();
 
         if (original && !original->pending() &&
@@ -826,7 +819,7 @@ namespace logweaver::impl {
         const auto memory = data();
 
         State recovered{
-            .signature = State::signature_v3,
+            .signature = State::signature_v4,
             .capacity = cap
         };
 
@@ -843,6 +836,9 @@ namespace logweaver::impl {
         std::size_t newest_size{};
 
         counter_t maximum{};
+        counter_t first_counter{};
+        counter_t previous{};
+        bool wrapped{};
 
         ScanBudget budget{cap};
 
@@ -875,8 +871,21 @@ namespace logweaver::impl {
                 continue;
             }
 
-            if (candidate->counter() > maximum) {
-                maximum = candidate->counter();
+            // Surviving records must form one strictly increasing sequence
+            // after rotation. Reject ambiguity before touching any links.
+            const auto counter = candidate->counter();
+            if (!first_counter)
+                first_counter = counter;
+            if (counter == previous || (wrapped && counter < previous))
+                return {.error = RingError::corrupted_record};
+            if (counter < previous)
+                wrapped = true;
+            if (wrapped && counter >= first_counter)
+                return {.error = RingError::corrupted_record};
+            previous = counter;
+
+            if (counter > maximum) {
+                maximum = counter;
                 newest = offset;
                 newest_size = size;
             }
@@ -889,10 +898,12 @@ namespace logweaver::impl {
             maximum
         );
 
-        if (!recovered.pending())
+        // Never overwrite the only valid pending reservation during a
+        // retry. Its watermark may exceed every surviving record counter.
+        if (!recovered.pending()) {
             ++recovered.generation;
-
-        write_state(recovered);
+            write_state(recovered);
+        }
 
         if (newest != invalid_offset) {
             counter_t previous_counter{};
@@ -938,11 +949,12 @@ namespace logweaver::impl {
 
                     const auto counter = record->counter();
 
-                    if (counter <= previous_counter ||
-                        counter >= maximum) {
-                        position += size;
+                    if (!counter) {
+                        ++position;
                         continue;
                     }
+                    if (counter <= previous_counter || counter >= maximum)
+                        return false;
 
                     if (recovered.empty()) {
                         recovered.first = position;
@@ -993,6 +1005,15 @@ namespace logweaver::impl {
         ++recovered.generation;
 
         write_state(recovered);
+
+        // The committed side now protects any higher watermark discovered
+        // during the physical scan. Refresh a stale reservation last.
+        const auto backup = read_state(1);
+        if (!backup || backup->counter != recovered.counter) {
+            auto reservation = recovered;
+            --reservation.generation;
+            write_state(reservation);
+        }
 
         if (validate() != RingError::none)
             return {.error = RingError::recovery_failed};

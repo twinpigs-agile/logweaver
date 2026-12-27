@@ -38,8 +38,8 @@ namespace logweaver::impl {
             static constexpr offset_t prev = 100;
             static constexpr offset_t next = 500;
 
-            static constexpr timestamp_t utc_time = 1234567890123ULL;
-            static constexpr timestamp_t sort_time = 1234567890456ULL;
+            static constexpr timestamp_t time_base = 1234567890123ULL;
+            static constexpr timestamp_t monotonic_ns = 1234567890456ULL;
 
             std::array<std::byte, 8> blob{
                 std::byte{0x00},
@@ -53,8 +53,8 @@ namespace logweaver::impl {
             };
 
             LogEntry entry{
-                .utc_time = utc_time,
-                .sort_time = sort_time,
+                .time_base = time_base,
+                .monotonic_ns = monotonic_ns,
                 .pid = 1234,
                 .tid = 5678,
                 .hostname = "station",
@@ -91,8 +91,8 @@ namespace logweaver::impl {
 
         void expect_equal(const Record& a, const LogEntry& b)
         {
-            EXPECT_EQ(a.utc_time(), b.utc_time);
-            EXPECT_EQ(a.sort_time(), b.sort_time);
+            EXPECT_EQ(a.time_base(), b.time_base);
+            EXPECT_EQ(a.monotonic_ns(), b.monotonic_ns);
             EXPECT_EQ(a.pid(), b.pid);
             EXPECT_EQ(a.tid(), b.tid);
             EXPECT_EQ(a.hostname(), b.hostname);
@@ -122,8 +122,8 @@ namespace logweaver::impl {
         EXPECT_EQ(Layout::offset<&Header::next_inv>() * CHAR_BIT, 256u);
         EXPECT_EQ(Layout::offset<&Header::crc>() * CHAR_BIT, 320u);
         EXPECT_EQ(Layout::offset<&Header::counter>() * CHAR_BIT, 352u);
-        EXPECT_EQ(Layout::offset<&Header::utc_time>() * CHAR_BIT, 416u);
-        EXPECT_EQ(Layout::offset<&Header::sort_time>() * CHAR_BIT, 480u);
+        EXPECT_EQ(Layout::offset<&Header::time_base>() * CHAR_BIT, 416u);
+        EXPECT_EQ(Layout::offset<&Header::monotonic_ns>() * CHAR_BIT, 480u);
         EXPECT_EQ(Layout::offset<&Header::pid>() * CHAR_BIT, 544u);
         EXPECT_EQ(Layout::offset<&Header::tid>() * CHAR_BIT, 608u);
         EXPECT_EQ(Layout::offset<&Header::message_size>() * CHAR_BIT, 672u);
@@ -156,8 +156,8 @@ namespace logweaver::impl {
         EXPECT_EQ(h.next_inv, 5u);
         EXPECT_EQ(h.crc, 6u);
         EXPECT_EQ(h.counter, 7u);
-        EXPECT_EQ(h.utc_time, 8u);
-        EXPECT_EQ(h.sort_time, 9u);
+        EXPECT_EQ(h.time_base, 8u);
+        EXPECT_EQ(h.monotonic_ns, 9u);
         EXPECT_EQ(h.pid, 10u);
         EXPECT_EQ(h.tid, 11u);
         EXPECT_EQ(h.message_size, 12u);
@@ -195,14 +195,14 @@ namespace logweaver::impl {
 
         ASSERT_TRUE(record);
 
-        EXPECT_EQ(record->signature(), Header::signature_v3);
+        EXPECT_EQ(record->signature(), Header::signature_v4);
         EXPECT_EQ(record->prev(), prev);
         EXPECT_EQ(record->prev_inv(), ~prev);
         EXPECT_EQ(record->next(), next);
         EXPECT_EQ(record->next_inv(), ~next);
         EXPECT_EQ(record->counter(), counter);
-        EXPECT_EQ(record->utc_time(), utc_time);
-        EXPECT_EQ(record->sort_time(), sort_time);
+        EXPECT_EQ(record->time_base(), time_base);
+        EXPECT_EQ(record->monotonic_ns(), monotonic_ns);
         EXPECT_EQ(record->pid(), entry.pid);
         EXPECT_EQ(record->tid(), entry.tid);
         EXPECT_EQ(record->hostname_size(), entry.hostname.size());
@@ -289,8 +289,8 @@ namespace logweaver::impl {
         constexpr auto maximum =
             std::numeric_limits<std::uint64_t>::max();
 
-        entry.utc_time = maximum;
-        entry.sort_time = maximum;
+        entry.time_base = maximum;
+        entry.monotonic_ns = maximum;
         entry.pid = maximum;
         entry.tid = maximum;
 
@@ -604,7 +604,7 @@ namespace logweaver::impl {
     {
         ASSERT_TRUE(write());
         for (auto offset : {Layout::offset<&Header::pid>(), Layout::offset<&Header::tid>(),
-                            Layout::offset<&Header::utc_time>(), Layout::offset<&Header::sort_time>()}) {
+                            Layout::offset<&Header::time_base>(), Layout::offset<&Header::monotonic_ns>()}) {
             auto copy = buffer;
             copy[offset] ^= std::byte{1};
             const auto changed = read_record(copy);
