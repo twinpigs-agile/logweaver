@@ -2,6 +2,7 @@
 #include "namedmutex.hpp"
 #include "mutexname.hpp"
 
+#include <atomic>
 #include <cerrno>
 #include <fcntl.h>
 #include <pthread.h>
@@ -15,14 +16,17 @@ namespace logweaver::impl {
     namespace {
 
         struct Shared {
+            std::uint32_t dirty;
+            std::uint32_t format;
             pthread_mutex_t mutex;
-            bool recovery_pending;
         };
 
-        struct File {
-            int fd;
-            ~File() { if (fd >= 0) close(fd); }
-        };
+        // Reject incompatible live pthread layouts on shared container volumes.
+#ifdef __GLIBC__
+        constexpr std::uint32_t format = 0x4C570201;
+#else
+        constexpr std::uint32_t format = 0x4C570202;
+#endif
 
         void check(int error, const char* operation)
         {
@@ -41,7 +45,7 @@ namespace logweaver::impl {
                 error = pthread_mutex_init(&state.mutex, &attr);
             pthread_mutexattr_destroy(&attr);
             check(error, "initialize robust mutex");
-            state.recovery_pending = false;
+            state.format = format;
         }
 
     } // namespace
@@ -49,67 +53,85 @@ namespace logweaver::impl {
 
     std::filesystem::path detail::mutex_path(std::string_view name)
     {
-        return "/dev/shm/logweaver-" + std::to_string(geteuid()) + "-" + mutex_filename(name);
+        return "/tmp/logweaver-" + mutex_filename(name);
     }
 
     struct NamedMutex::Impl {
+        int fd{-1};
         Shared* state{};
 
-        void map(int fd)
+        // Byte 0 serializes openers. A shared lock on byte 1 pins the native
+        // object until the last mapping is gone, including across processes.
+        int range_lock(off_t byte, short type, bool wait = true) const noexcept
         {
-            void* address = mmap(nullptr, sizeof(Shared), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-            if (address == MAP_FAILED)
-                check(errno, "map named mutex");
-            state = static_cast<Shared*>(address);
+            struct flock lock{};
+            lock.l_type = type;
+            lock.l_whence = SEEK_SET;
+            lock.l_start = byte;
+            lock.l_len = 1;
+            while (fcntl(fd, wait ? F_OFD_SETLKW : F_OFD_SETLK, &lock) < 0) {
+                if (errno != EINTR)
+                    return errno;
+            }
+            return 0;
         }
 
         ~Impl()
         {
-            // Other processes can still be using the published mutex.
             if (state)
                 munmap(state, sizeof(Shared));
+            if (fd >= 0)
+                close(fd);
         }
     };
 
-    NamedMutex::NamedMutex(std::string_view name) : impl_(std::make_unique<Impl>())
-    {
-        const auto path = detail::mutex_path(name);
-        constexpr int flags = O_RDWR | O_CLOEXEC | O_NOFOLLOW;
-        File file{open(path.c_str(), flags)};
-        if (file.fd < 0 && errno == ENOENT) {
-            // Never expose a half-initialized pthread object. Death before
-            // linkat discards the private inode, death after it leaves a
-            // fully usable mutex. Concurrent creators publish exactly one.
-            File candidate{open("/dev/shm", O_TMPFILE | O_RDWR | O_CLOEXEC, 0600)};
-            if (candidate.fd < 0)
-                check(errno, "create named mutex");
-            if (ftruncate(candidate.fd, sizeof(Shared)) < 0)
-                check(errno, "size named mutex");
+    NamedMutex::NamedMutex(std::string_view name)
+        : NamedMutex(File{detail::mutex_path(name)})
+    {}
 
-            Impl temporary;
-            temporary.map(candidate.fd);
-            initialize(*temporary.state);
-#ifdef LOGWEAVER_FAULT_INJECTION
+    NamedMutex::NamedMutex(const File& file) : impl_(std::make_unique<Impl>())
+    {
+        auto& local = *impl_;
+        local.fd = open(file.path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0666);
+        if (local.fd < 0)
+            check(errno, "open mutex file");
+        check(local.range_lock(0, F_WRLCK), "serialize mutex initialization");
+
+        struct stat info{};
+        if (fstat(local.fd, &info) < 0)
+            check(errno, "inspect mutex file");
+        if (!S_ISREG(info.st_mode) || info.st_nlink != 1 ||
+            (info.st_size && info.st_size != sizeof(Shared)))
+            check(EINVAL, "invalid mutex file");
+
+        const int pin = local.range_lock(1, F_WRLCK, false);
+        if (pin && pin != EAGAIN && pin != EACCES)
+            check(pin, "check mutex users");
+        if (!info.st_size && (pin || ftruncate(local.fd, sizeof(Shared)) < 0))
+            check(pin ? EINVAL : errno, "size mutex file");
+
+        void* address = mmap(nullptr, sizeof(Shared), PROT_READ | PROT_WRITE, MAP_SHARED, local.fd, 0);
+        if (address == MAP_FAILED)
+            check(errno, "map mutex file");
+        local.state = static_cast<Shared*>(address);
+        if (local.state->format && local.state->format != format)
+            check(EINVAL, "incompatible mutex format");
+
+        if (!pin) {
+            // No process can still reference the native bytes. Preserve the
+            // dirty marker, but never reuse a futex left by an earlier boot.
+            local.state->format = 0;
+            local.state->mutex = {};
+#ifdef LOGWEAVER_STORAGE_TESTING
             detail::interrupt_mutex_initialization();
 #endif
-            // Using /proc also supports unprivileged linkat on older kernels.
-            const auto source = "/proc/self/fd/" + std::to_string(candidate.fd);
-            if (linkat(AT_FDCWD, source.c_str(), AT_FDCWD, path.c_str(), AT_SYMLINK_FOLLOW) == 0) {
-                std::swap(impl_->state, temporary.state);
-                return;
-            }
-            if (errno != EEXIST)
-                check(errno, "publish named mutex");
-            file.fd = open(path.c_str(), flags);
+            initialize(*local.state);
+        } else if (local.state->format != format) {
+            check(EINVAL, "incomplete mutex initialization");
         }
-        if (file.fd < 0)
-            check(errno, "open named mutex");
-        struct stat info{};
-        if (fstat(file.fd, &info) < 0)
-            check(errno, "inspect named mutex");
-        if (!S_ISREG(info.st_mode) || info.st_uid != geteuid() || info.st_size != sizeof(Shared))
-            check(EINVAL, "invalid named mutex");
-        impl_->map(file.fd);
+
+        check(local.range_lock(1, F_RDLCK), "pin mutex file");
+        check(local.range_lock(0, F_UNLCK), "finish mutex initialization");
     }
 
     NamedMutex::~NamedMutex() = default;
@@ -122,20 +144,21 @@ namespace logweaver::impl {
             // Restore the native lock immediately. Unlocking an inconsistent
             // robust mutex would permanently poison it. Application recovery
             // is independent and remains pending across unsuccessful retries.
-            state.recovery_pending = true;
             if (pthread_mutex_consistent(&state.mutex) != 0)
                 std::terminate();
         } else if (result != 0) {
             error = {result, std::system_category()};
             return Acquisition::failed;
         }
-        return state.recovery_pending ? Acquisition::abandoned : Acquisition::normal;
+        const auto previous = std::atomic_ref(state.dirty).exchange(1, std::memory_order_relaxed);
+        return result == EOWNERDEAD || previous ? Acquisition::abandoned : Acquisition::normal;
     }
 
     void NamedMutex::release(bool recovery_pending) noexcept
     {
         auto& state = *impl_->state;
-        state.recovery_pending = recovery_pending;
+        if (!recovery_pending)
+            std::atomic_ref(state.dirty).store(0, std::memory_order_relaxed);
         if (pthread_mutex_unlock(&state.mutex) != 0)
             std::terminate();
     }

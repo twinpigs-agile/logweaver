@@ -1,6 +1,7 @@
 // File: src/ringbuffer/ringbuffers.hpp
 #pragma once
 
+#include "../clockmetadata.hpp"
 #include "ringbuffer.hpp"
 #include "recordbatch.hpp"
 
@@ -244,24 +245,6 @@ namespace logweaver::impl {
     static_assert(std::ranges::common_range<decltype(std::declval<RingReader>().newest_first())>);
 
 
-    struct Uuid {
-        std::uint64_t high{};
-        std::uint64_t low{};
-        bool operator==(const Uuid&) const = default;
-    };
-
-    // The caller supplies all clock values. The signed correction (in ns)
-    // is anchored at correction_monotonic_ns within this boot. The storage
-    // layer neither samples clocks nor applies corrections to records.
-    struct ClockMetadata {
-        Uuid boot_id{};
-        timestamp_t time_base{};
-        std::uint64_t timer_frequency{}; // ticks per second
-        std::int64_t correction_ns{};
-        timestamp_t correction_monotonic_ns{};
-        bool operator==(const ClockMetadata&) const = default;
-    };
-
     struct StorageMetadata {
         Uuid storage_uuid{};
         ClockMetadata clock{};
@@ -302,7 +285,12 @@ namespace logweaver::impl {
         static std::optional<std::size_t> required_size(Sizes sizes) noexcept;
 
         [[nodiscard]]
-        RingError initialize(Sizes sizes, StorageMetadata metadata) noexcept;
+        RingError initialize(Sizes sizes, StorageMetadata metadata, SeverityMapping mapping = {}) noexcept;
+
+        // Indexed by the persistent Severity values. The default routes all
+        // levels to ring zero. The mapping is immutable until reformat.
+        [[nodiscard]]
+        std::optional<SeverityMapping> severity_mapping() const noexcept;
 
         [[nodiscard]]
         std::optional<StorageMetadata> metadata() const noexcept;
@@ -323,6 +311,15 @@ namespace logweaver::impl {
         [[nodiscard]]
         std::optional<counter_t> counter() const noexcept;
 
+        // Route application events through the stored mapping. The dedicated
+        // diagnostics path is the only routed path that can emit system.
+        [[nodiscard]]
+        WriteResult write(const LogEntry& entry) noexcept;
+
+        [[nodiscard]]
+        WriteResult write_system(LogEntry entry) noexcept;
+
+        // Explicit physical access bypasses routing and preserves severity.
         [[nodiscard]]
         WriteResult write(std::size_t index, const LogEntry& entry) noexcept;
 
@@ -334,7 +331,8 @@ namespace logweaver::impl {
         // If every copy of a watermark and its records is destroyed,
         // that watermark cannot be inferred from surviving bytes.
         [[nodiscard]]
-        CollectionRepair repair(Sizes fallback = {}) noexcept;
+        CollectionRepair repair(Sizes fallback = {},
+                                std::optional<SeverityMapping> mapping = std::nullopt) noexcept;
 
     private:
 
@@ -342,6 +340,7 @@ namespace logweaver::impl {
 
         MutableBlob buffer_;
 
+        WriteResult write_impl(std::optional<std::size_t> index, const LogEntry& entry) noexcept;
         static void reserve(MutableBlob memory, counter_t counter) noexcept;
     };
 

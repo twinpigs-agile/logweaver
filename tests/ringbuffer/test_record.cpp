@@ -53,6 +53,7 @@ namespace logweaver::impl {
             };
 
             LogEntry entry{
+                .severity = Severity::warning,
                 .time_base = time_base,
                 .monotonic_ns = monotonic_ns,
                 .pid = 1234,
@@ -91,6 +92,7 @@ namespace logweaver::impl {
 
         void expect_equal(const Record& a, const LogEntry& b)
         {
+            EXPECT_EQ(a.severity(), b.severity);
             EXPECT_EQ(a.time_base(), b.time_base);
             EXPECT_EQ(a.monotonic_ns(), b.monotonic_ns);
             EXPECT_EQ(a.pid(), b.pid);
@@ -109,7 +111,7 @@ namespace logweaver::impl {
 
     TEST(RecordLayoutTest, SerializedSize)
     {
-        EXPECT_EQ(header_size * CHAR_BIT, 800u);
+        EXPECT_EQ(header_size * CHAR_BIT, 808u);
     }
 
 
@@ -132,6 +134,7 @@ namespace logweaver::impl {
         EXPECT_EQ(Layout::offset<&Header::process_size>() * CHAR_BIT, 752u);
         EXPECT_EQ(Layout::offset<&Header::tag_size>() * CHAR_BIT, 768u);
         EXPECT_EQ(Layout::offset<&Header::format_size>() * CHAR_BIT, 784u);
+        EXPECT_EQ(Layout::offset<&Header::severity>() * CHAR_BIT, 800u);
     }
 
 
@@ -147,7 +150,7 @@ namespace logweaver::impl {
             field = static_cast<T>(++value);
         });
 
-        EXPECT_EQ(value, 17u);
+        EXPECT_EQ(value, 18u);
 
         EXPECT_EQ(h.signature, 1u);
         EXPECT_EQ(h.prev, 2u);
@@ -166,6 +169,7 @@ namespace logweaver::impl {
         EXPECT_EQ(h.process_size, 15u);
         EXPECT_EQ(h.tag_size, 16u);
         EXPECT_EQ(h.format_size, 17u);
+        EXPECT_EQ(h.severity, 18u);
     }
 
 
@@ -187,6 +191,44 @@ namespace logweaver::impl {
     }
 
 
+    TEST_F(RecordTest, SeverityEncodingAndInvalidValues)
+    {
+        constexpr std::array levels{Severity::system, Severity::fatal, Severity::critical,
+                                    Severity::error, Severity::warning, Severity::info,
+                                    Severity::debug, Severity::trace};
+        constexpr auto offset = Layout::offset<&Header::severity>();
+        static_assert(levels.size() == severity_count);
+        EXPECT_EQ(LogEntry{}.severity, Severity::info);
+
+        for (std::size_t i = 0; i < levels.size(); ++i) {
+            entry.severity = levels[i];
+            ASSERT_TRUE(write());
+            EXPECT_EQ(buffer[offset], static_cast<std::byte>(i));
+            const auto record = read();
+            ASSERT_TRUE(record);
+            expect_equal(*record, entry);
+            EXPECT_TRUE(check_integrity(*record));
+        }
+
+        const auto saved = buffer;
+        const auto length = encoded_size(entry);
+        ASSERT_TRUE(length);
+        for (auto value : {8, 255}) {
+            buffer = saved;
+            entry.severity = static_cast<Severity>(value);
+            EXPECT_FALSE(encoded_size(entry));
+            EXPECT_FALSE(write());
+            EXPECT_EQ(buffer, saved);
+
+            // An unknown level is invalid even with a matching checksum.
+            buffer[offset] = static_cast<std::byte>(value);
+            write_at(buffer, Layout::offset<&Header::crc>(),
+                     crc32(Blob{buffer}.first(*length).subspan(Layout::offset<&Header::counter>())));
+            EXPECT_FALSE(read());
+        }
+    }
+
+
     TEST_F(RecordTest, RoundTrip)
     {
         ASSERT_TRUE(write());
@@ -195,7 +237,7 @@ namespace logweaver::impl {
 
         ASSERT_TRUE(record);
 
-        EXPECT_EQ(record->signature(), Header::signature_v4);
+        EXPECT_EQ(record->signature(), Header::signature_v5);
         EXPECT_EQ(record->prev(), prev);
         EXPECT_EQ(record->prev_inv(), ~prev);
         EXPECT_EQ(record->next(), next);
@@ -618,7 +660,7 @@ namespace logweaver::impl {
     {
         ASSERT_TRUE(write());
 
-        for (auto offset : {544u, 608u, 736u, 752u, 800u, 856u}) {
+        for (auto offset : {544u, 608u, 736u, 752u, 800u, 808u, 864u}) {
             SCOPED_TRACE(offset);
             buffer[offset / CHAR_BIT] ^= std::byte{1};
             const auto record = read();

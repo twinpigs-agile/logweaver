@@ -30,8 +30,9 @@ namespace logweaver::impl {
 
         using namespace fault;
 
+        constexpr auto capacity = 2 * RecordHeader::serialized_size + 10;
         constexpr std::array<std::uint64_t, 2> sizes{
-            RingHeader::serialized_size + 210, RingBuffer::minimum_size + 4
+            RingHeader::serialized_size + capacity, RingBuffer::minimum_size + 4
         };
 
 
@@ -158,7 +159,7 @@ namespace logweaver::impl {
         EXPECT_TRUE(first && reader->next(*first));
         EXPECT_TRUE(last && reader->prev(*last));
         EXPECT_EQ((*reader->rbegin()).message(), "last");
-        std::array<std::byte, 210> output{};
+        std::array<std::byte, capacity> output{};
         const auto copied = reader->copy_after(0, output);
         EXPECT_TRUE(copied);
         EXPECT_EQ(copied.records, 2u);
@@ -420,9 +421,11 @@ namespace logweaver::impl {
 
     TEST_F(CollectionCrashTest, TornRepairOfWholeFrontEdge)
     {
-        ASSERT_TRUE(rings.write(0, {.message = "one"}));
-        ASSERT_TRUE(rings.write(1, {.message = "safe"}));
-        ASSERT_TRUE(rings.write(0, {.message = "two"}));
+        constexpr SeverityMapping mapping{1, 1, 1, 0, 0, 0, 0, 0};
+        ASSERT_EQ(rings.initialize(sizes, fixture::metadata, mapping), RingError::none);
+        ASSERT_TRUE(rings.write({.severity = Severity::error, .message = "one"}));
+        ASSERT_TRUE(rings.write_system({.message = "safe"}));
+        ASSERT_TRUE(rings.write({.severity = Severity::warning, .message = "two"}));
         std::fill_n(memory.begin(), storage::data_offset(sizes.size()) + RingState::serialized_size,
                     std::byte{0xCC});
         const auto damaged = memory;
@@ -439,7 +442,13 @@ namespace logweaver::impl {
             EXPECT_EQ(restored.buffer(0)->first()->record.message(), "one");
             EXPECT_EQ(restored.buffer(0)->last()->record.message(), "two");
             EXPECT_EQ(restored.buffer(1)->last()->record.message(), "safe");
+            EXPECT_EQ(restored.severity_mapping(), mapping);
+            EXPECT_EQ(restored.buffer(0)->first()->record.severity(), Severity::error);
+            EXPECT_EQ(restored.buffer(0)->last()->record.severity(), Severity::warning);
+            EXPECT_EQ(restored.buffer(1)->last()->record.severity(), Severity::system);
             EXPECT_EQ(restored.write(0, {}).counter, 4u);
+            ASSERT_EQ(restored.write({.severity = Severity::fatal}).counter, 5u);
+            EXPECT_EQ(restored.buffer(1)->last()->record.severity(), Severity::fatal);
         });
     }
 

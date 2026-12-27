@@ -35,7 +35,7 @@ namespace logweaver::impl {
         constexpr auto covered_offset =
             Layout::offset<&Header::counter>();
 
-        static_assert(header_size * CHAR_BIT == 800);
+        static_assert(header_size * CHAR_BIT == 808);
 
         static_assert(signature_offset == 0);
 
@@ -44,6 +44,7 @@ namespace logweaver::impl {
         static_assert(next_offset < covered_offset);
         static_assert(next_inv_offset < covered_offset);
         static_assert(crc_offset < covered_offset);
+        static_assert(Layout::offset<&Header::severity>() >= covered_offset);
 
     } // namespace
 
@@ -52,7 +53,8 @@ namespace logweaver::impl {
         const LogEntry& entry
     ) noexcept
     {
-        if (entry.hostname.size() >
+        if (!valid_severity(entry.severity) ||
+            entry.hostname.size() >
                 std::numeric_limits<string_size_t>::max() ||
             entry.process.size() >
                 std::numeric_limits<string_size_t>::max() ||
@@ -88,7 +90,7 @@ namespace logweaver::impl {
         return read_at<std::uint64_t>(
             source,
             signature_offset
-        ) == Header::signature_v4;
+        ) == Header::signature_v5;
     }
 
 
@@ -112,9 +114,12 @@ namespace logweaver::impl {
         if (source.size() < header_size || !has_signature(source))
             return std::nullopt;
 
-        // The v3 length fields (two u32 and four u16) fit in a u64 sum,
+        // The length fields (two u32 and four u16) fit in a u64 sum,
         // including on platforms where size_t is narrower.
         const Record record{source};
+        if (!valid_severity(record.severity()))
+            return std::nullopt;
+
         const std::uint64_t length = std::uint64_t{header_size} +
             record.hostname_size() + record.process_size() + record.tag_size() +
             record.message_size() + record.format_size() + record.blob_size();
@@ -220,7 +225,8 @@ namespace logweaver::impl {
             .tag_size =
                 static_cast<string_size_t>(entry.tag.size()),
             .format_size =
-                static_cast<string_size_t>(entry.format.size())
+                static_cast<string_size_t>(entry.format.size()),
+            .severity = static_cast<std::uint8_t>(entry.severity)
         };
 
         write_header(record, header);
@@ -247,7 +253,7 @@ namespace logweaver::impl {
         write_at(
             record,
             signature_offset,
-            Header::signature_v4
+            Header::signature_v5
         );
 
         return true;
@@ -296,7 +302,8 @@ namespace logweaver::impl {
 
     bool check_payload(const Record& record) noexcept
     {
-        return record.signature() == Header::signature_v4 &&
+        return record.signature() == Header::signature_v5 &&
+               valid_severity(record.severity()) &&
                record.crc() == crc32(record.raw().subspan(covered_offset));
     }
 

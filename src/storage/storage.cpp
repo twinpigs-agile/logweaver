@@ -1,0 +1,270 @@
+// File: src/storage/storage.cpp
+#include "storage.hpp"
+#include "../platform/clock.hpp"
+#include "../ringbuffer/storageformat.hpp"
+
+#include <array>
+#include <fstream>
+#include <limits>
+#include <stdexcept>
+#include <string_view>
+
+
+namespace logweaver::impl {
+
+#ifdef LOGWEAVER_STORAGE_TESTING
+    namespace fault {
+        void storage_checkpoint(const char* stage, MutableBlob bytes);
+    }
+#endif
+
+    namespace {
+
+        namespace fs = std::filesystem;
+        using NativeView = std::basic_string_view<fs::path::value_type>;
+        constexpr auto staging_suffix = ".lw-init-";
+
+        fs::path lock_path(fs::path path)
+        {
+            path += ".lw-lock";
+            return path;
+        }
+
+        // Accept only the two canonical decimal halves emitted by new_uuid().
+        // Work with native characters so unrelated filenames need no conversion.
+        bool staging_id(NativeView text, Uuid& id)
+        {
+            const auto number = [&](std::uint64_t& value) {
+                if (text.empty() || text.front() < '1' || text.front() > '9')
+                    return false;
+                while (!text.empty() && text.front() >= '0' && text.front() <= '9') {
+                    const auto digit = text.front() - '0';
+                    if (value > (std::numeric_limits<std::uint64_t>::max() - digit) / 10)
+                        return false;
+                    value = value * 10 + digit;
+                    text.remove_prefix(1);
+                }
+                return true;
+            };
+
+            if (!number(id.high) || text.empty() || text.front() != '-')
+                return false;
+            text.remove_prefix(1);
+            return number(id.low) && text.empty() &&
+                   (id.high & 0xF000) == 0x4000 && (id.low >> 62) == 2;
+        }
+
+        // An interrupted exclusive create can leave an empty file, a newly
+        // sized file or a partly published header. Once the identity has
+        // been published, it must agree with the UUID in the filename.
+        bool staging_contents(const fs::directory_entry& entry, Uuid id)
+        {
+            std::error_code error;
+            const auto size = entry.file_size(error);
+            if (error)
+                return false;
+            if (!size)
+                return true;
+            if (size < 2 * storage::data_offset(1) + RingBuffer::minimum_size)
+                return false;
+
+            std::array<std::byte, storage::fixed_size> header{};
+            std::ifstream input(entry.path(), std::ios::binary);
+            if (!input.read(reinterpret_cast<char*>(header.data()), header.size()))
+                return false;
+            const auto signature = read_at<std::uint64_t>(header, 0);
+            if (signature != storage::Config::magic) {
+                // Before publication each byte is either zero or its final value.
+                const auto magic = storage::Config::magic;
+                for (std::size_t i = 0; i < sizeof(magic); ++i)
+                    if (header[i] != std::byte{} && header[i] != static_cast<std::byte>(magic >> (8 * i)))
+                        return false;
+            }
+            storage::Metadata metadata;
+            read_header(storage::metadata_bytes(Blob{header}, 0), metadata);
+            return metadata.signature != storage::Metadata::magic ||
+                   (metadata.uuid_high == id.high && metadata.uuid_low == id.low);
+        }
+
+        // The storage mutex excludes live creators of this file. Cleanup is
+        // best effort so lack of directory listing or delete rights cannot
+        // block an otherwise valid open. Never follow links or recurse.
+        void cleanup_staging(const fs::path& path)
+        {
+            auto prefix = path.filename();
+            prefix += staging_suffix;
+            std::error_code error;
+            for (fs::directory_iterator it(path.parent_path(), error), end;
+                 !error && it != end; it.increment(error)) {
+                const auto& candidate = it->path();
+                const auto filename = candidate.filename();
+                const NativeView name{filename.native()};
+                Uuid id{};
+                if (!name.starts_with(prefix.native()) || !staging_id(name.substr(prefix.native().size()), id))
+                    continue;
+
+                std::error_code status;
+                if (!fs::is_regular_file(it->symlink_status(status)) || it->hard_link_count(status) != 1)
+                    continue;
+                // A separately opened storage may itself have a staging-like name.
+                if (fs::symlink_status(lock_path(candidate), status).type() == fs::file_type::not_found &&
+                    staging_contents(*it, id))
+                    fs::remove(candidate, status);
+            }
+        }
+
+        fs::path canonical_path(const fs::path& path)
+        {
+            if (path.empty() || path.native().find(fs::path::value_type{}) != fs::path::string_type::npos)
+                throw std::invalid_argument("Invalid storage path");
+            auto full = fs::weakly_canonical(fs::absolute(path));
+            if (full.filename().empty() || full.extension() == ".lw-lock")
+                throw std::invalid_argument("Reserved storage path");
+            return full;
+        }
+
+        void check(RingError error)
+        {
+            if (error != RingError::none)
+                throw StorageError(error);
+        }
+
+        void check_lock(const NamedMutex::Guard& guard)
+        {
+            if (!guard.owns_lock())
+                throw std::system_error(guard.error(), "lock storage");
+        }
+
+        void create(const fs::path& path, RingBuffers::Sizes sizes, const ClockMetadata& clock,
+                    const SeverityMapping& mapping)
+        {
+            const auto length = RingBuffers::required_size(sizes);
+            if (!length)
+                throw std::invalid_argument("A valid partition is required for new storage");
+
+            const auto id = platform::new_uuid();
+            auto temporary = path;
+            temporary += staging_suffix + std::to_string(id.high) + "-" + std::to_string(id.low);
+            MappedFile staging;
+            if (!staging.open(temporary, *length))
+                throw std::runtime_error("Cannot create storage staging file");
+
+            try {
+#ifdef LOGWEAVER_STORAGE_TESTING
+                fault::storage_checkpoint("creating", staging.bytes());
+#endif
+                RingBuffers fresh{staging.bytes()};
+                check(fresh.initialize(sizes, {id, clock}, mapping));
+                check(fresh.validate());
+                staging.flush();
+#ifdef LOGWEAVER_STORAGE_TESTING
+                fault::storage_checkpoint("publishing", staging.bytes());
+#endif
+                staging.close();
+                MappedFile::publish(temporary, path);
+            } catch (...) {
+                staging.close();
+                std::error_code ignored;
+                fs::remove(temporary, ignored);
+                throw;
+            }
+        }
+
+    } // namespace
+
+    Storage::Storage(const fs::path& path, RingBuffers::Sizes sizes, std::optional<SeverityMapping> mapping)
+        : Storage(CanonicalPath{canonical_path(path)}, sizes, mapping)
+    {}
+
+    Storage::Storage(CanonicalPath path, RingBuffers::Sizes sizes, std::optional<SeverityMapping> mapping)
+        : mutex_(NamedMutex::File{lock_path(path.value)}),
+          sizes_(sizes.begin(), sizes.end()), mapping_(mapping)
+    {
+        if (!sizes_.empty() && mapping_ && !valid_mapping(*mapping_, sizes_.size()))
+            throw std::invalid_argument("Invalid severity mapping");
+        auto guard = mutex_.lock();
+        check_lock(guard);
+        cleanup_staging(path.value);
+        const auto clock = platform::sample_clock();
+        if (!file_.open(path.value)) {
+            if (sizes_.empty())
+                throw std::system_error(std::make_error_code(std::errc::no_such_file_or_directory),
+                                        "open storage");
+            create(path.value, sizes_, clock, mapping_.value_or(SeverityMapping{}));
+            if (!file_.open(path.value))
+                throw std::runtime_error("Published storage disappeared");
+        }
+
+        buffers_ = RingBuffers{file_.bytes()};
+        guard.require_recovery();
+        recover();
+
+        // Validation or repair succeeded. A caller supplying a different
+        // configuration does not make the file inconsistent.
+        const auto mismatch = [&] {
+            guard.complete_recovery();
+            throw std::invalid_argument("Storage configuration mismatch");
+        };
+
+        // Retain the original configuration for later owner-death recovery.
+        const auto count = buffers_.size();
+        if (!count)
+            throw StorageError(RingError::invalid_configuration);
+        if (!sizes_.empty() && sizes_.size() != *count)
+            mismatch();
+        const bool discover = sizes_.empty();
+        sizes_.reserve(*count);
+        for (std::size_t i = 0; i < *count; ++i) {
+            const auto reader = buffers_.buffer(i);
+            if (!reader)
+                throw std::runtime_error("Invalid storage partition");
+            const auto size = reader->capacity() + RingHeader::serialized_size;
+            if (discover)
+                sizes_.push_back(size);
+            else if (sizes_[i] != size)
+                mismatch();
+        }
+
+        const auto stored = buffers_.severity_mapping();
+        if (!stored)
+            throw StorageError(RingError::invalid_configuration);
+        if (mapping_ && mapping_ != stored)
+            mismatch();
+        mapping_ = stored;
+
+        const auto previous = buffers_.metadata();
+        if (!previous)
+            throw std::runtime_error("Missing storage identity");
+        if (previous->clock.boot_id != clock.boot_id)
+            check(buffers_.update_clock(clock));
+        guard.complete_recovery();
+    }
+
+    void Storage::recover()
+    {
+        const auto error = buffers_.validate();
+        if (error == RingError::none)
+            return;
+        if (error == RingError::unsupported_version)
+            check(error);
+#ifdef LOGWEAVER_STORAGE_TESTING
+        fault::storage_checkpoint("recovering", file_.bytes());
+#endif
+        // RingBuffers::repair finishes with full validation.
+        check(buffers_.repair(sizes_, mapping_).error);
+    }
+
+    Storage::Access::Access(Storage& storage)
+        : guard_(storage.mutex_.lock()), buffers_(storage.buffers_)
+    {
+        check_lock(guard_);
+        if (was_abandoned()) {
+            storage.recover();
+            guard_.complete_recovery();
+        }
+#ifdef LOGWEAVER_STORAGE_TESTING
+        fault::storage_checkpoint("locked", storage.file_.bytes());
+#endif
+    }
+
+} // namespace logweaver::impl

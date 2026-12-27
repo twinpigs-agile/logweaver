@@ -7,6 +7,7 @@
 
 #include <array>
 #include <chrono>
+#include <new>
 #include <thread>
 
 
@@ -222,6 +223,13 @@ namespace logweaver::impl {
         void* abandon_thread(void* argument)
 #endif
         {
+#ifdef __APPLE__
+            // Leave the guard outside automatic destruction so pthread_exit
+            // exercises the Darwin owner-exit hook even on unwinding runtimes.
+            alignas(NamedMutex::Guard) std::byte bytes[sizeof(NamedMutex::Guard)];
+            ::new (bytes) NamedMutex::Guard(static_cast<NamedMutex*>(argument)->lock());
+            pthread_exit(nullptr);
+#else
             auto guard = static_cast<NamedMutex*>(argument)->lock();
             if (guard.status() != Acquisition::normal)
                 return {};
@@ -231,6 +239,7 @@ namespace logweaver::impl {
             // pthread_exit would unwind C++ guards. Exit this thread only.
             syscall(SYS_exit, 0);
             std::abort();
+#endif
 #endif
         }
 
@@ -265,8 +274,12 @@ namespace logweaver::impl {
 
 } // namespace logweaver::impl
 
+int storage_child(const std::string& action, const std::string& name);
+
 int main(int argc, char** argv)
 {
+    if (argc == 4 && std::string_view(argv[1]) == "--child" && std::string_view(argv[2]).starts_with("storage"))
+        return storage_child(argv[2], argv[3]);
     if (argc == 4 && std::string_view(argv[1]) == "--child")
         return logweaver::impl::child_main(argv[2], argv[3]);
     ::testing::InitGoogleTest(&argc, argv);

@@ -27,7 +27,7 @@ namespace logweaver::impl::detail {
 
     std::filesystem::path mutex_path(std::string_view name);
 
-#ifdef LOGWEAVER_FAULT_INJECTION
+#ifdef LOGWEAVER_STORAGE_TESTING
     void interrupt_mutex_initialization();
 #endif
 

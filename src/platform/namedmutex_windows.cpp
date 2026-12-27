@@ -5,6 +5,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <shlobj.h>
+#include <sddl.h>
 
 
 namespace logweaver::impl {
@@ -31,10 +32,12 @@ namespace logweaver::impl {
     {
         const auto filename = mutex_filename(name);
         wchar_t folder[MAX_PATH];
-        const auto result = SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, folder);
+        const auto result = SHGetFolderPathW(nullptr, CSIDL_COMMON_APPDATA, nullptr, 0, folder);
         if (FAILED(result))
-            throw std::system_error(result, std::system_category(), "locate local application data");
-        return std::filesystem::path(folder) / L"LogWeaver" / filename;
+            throw std::system_error(result, std::system_category(), "locate common application data");
+        const auto directory = std::filesystem::path(folder) / L"LogWeaver";
+        std::filesystem::create_directories(directory);
+        return directory / filename;
     }
 
     struct NamedMutex::Impl {
@@ -48,27 +51,41 @@ namespace logweaver::impl {
         }
     };
 
-    NamedMutex::NamedMutex(std::string_view name) : impl_(std::make_unique<Impl>())
+    NamedMutex::NamedMutex(std::string_view name)
+        : NamedMutex(File{detail::mutex_path(name)})
+    {}
+
+    NamedMutex::NamedMutex(const File& backing) : impl_(std::make_unique<Impl>())
     {
-        const auto path = detail::mutex_path(name);
-        std::filesystem::create_directories(path.parent_path());
-        Handle file{CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
+        Handle file{CreateFileW(backing.path.c_str(), GENERIC_READ | GENERIC_WRITE,
                                 FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
-                                FILE_ATTRIBUTE_NORMAL, nullptr)};
+                                FILE_FLAG_OPEN_REPARSE_POINT, nullptr)};
         if (file.value == INVALID_HANDLE_VALUE)
             fail("open mutex marker");
 
-        // Tie the global kernel name to the same per-user file across sessions.
+        // Tie the global kernel name to the shared file across sessions.
         BY_HANDLE_FILE_INFORMATION info;
         if (!GetFileInformationByHandle(file.value, &info))
             fail("identify mutex marker");
-        const auto key = L"Global\\LogWeaver-v1-" + std::to_wstring(info.dwVolumeSerialNumber)
+        if (info.nNumberOfLinks != 1 || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT ||
+            info.nFileSizeHigh || (info.nFileSizeLow && info.nFileSizeLow != sizeof(LONG)))
+            throw std::invalid_argument("Invalid mutex file");
+        const auto key = L"Global\\LogWeaver-v2-" + std::to_wstring(info.dwVolumeSerialNumber)
                          + L"-" + std::to_wstring(info.nFileIndexHigh)
                          + L"-" + std::to_wstring(info.nFileIndexLow);
-        impl_->mutex.value = CreateMutexW(nullptr, FALSE, key.c_str());
+        // File ACLs control access to the data. Sessions and services only
+        // need permission to wait on and release this kernel object.
+        PSECURITY_DESCRIPTOR descriptor{};
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                L"D:(A;;0x00100001;;;AU)(A;;0x00100001;;;SY)", SDDL_REVISION_1, &descriptor, nullptr))
+            fail("create mutex access descriptor");
+        SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), descriptor, FALSE};
+        impl_->mutex.value = CreateMutexExW(&security, key.c_str(), 0, SYNCHRONIZE | MUTEX_MODIFY_STATE);
+        const auto error = GetLastError();
+        LocalFree(descriptor);
         if (!impl_->mutex.value)
-            fail("create named mutex");
-#ifdef LOGWEAVER_FAULT_INJECTION
+            throw std::system_error(error, std::system_category(), "create named mutex");
+#ifdef LOGWEAVER_STORAGE_TESTING
         detail::interrupt_mutex_initialization();
 #endif
         // The mapping extends an empty file, including one left behind by

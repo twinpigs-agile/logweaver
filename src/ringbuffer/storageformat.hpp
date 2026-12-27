@@ -6,21 +6,22 @@
 
 namespace logweaver::impl::storage {
 
-    // v4, from either edge towards the centre:
+    // v5, from either edge towards the centre:
     // Config | Global | Metadata | Descriptor[count] | rings (and optional slack).
     // Each block is little-endian, including the blocks at the far end.
     struct Config {
-        static constexpr std::uint64_t magic = 0x045445535657474CULL;
+        static constexpr std::uint64_t magic = 0x055445535657474CULL;
         std::uint64_t signature{magic};
         std::uint64_t total{};
         std::uint64_t count{};
         std::uint64_t generation{};
         std::uint32_t table_crc{};
+        SeverityMapping mapping{};
         std::uint32_t crc{};
 
         using Layout = HeaderLayout<
             Config, &Config::signature, &Config::total, &Config::count,
-            &Config::generation, &Config::table_crc, &Config::crc
+            &Config::generation, &Config::table_crc, &Config::mapping, &Config::crc
         >;
 
         bool operator==(const Config&) const = default;
@@ -39,7 +40,7 @@ namespace logweaver::impl::storage {
     };
 
     struct Global {
-        static constexpr std::uint64_t magic = 0x04544E435657474CULL;
+        static constexpr std::uint64_t magic = 0x05544E435657474CULL;
         std::uint64_t signature{magic};
         std::uint64_t generation{};
         counter_t counter{};
@@ -51,7 +52,7 @@ namespace logweaver::impl::storage {
     };
 
     struct Metadata {
-        static constexpr std::uint64_t magic = 0x0441544D5657474CULL;
+        static constexpr std::uint64_t magic = 0x0541544D5657474CULL;
         std::uint64_t signature{magic};
         std::uint64_t generation{};
         std::uint64_t uuid_high{}, uuid_low{};
@@ -76,6 +77,7 @@ namespace logweaver::impl::storage {
     };
 
     inline constexpr auto config_size = Config::Layout::size;
+    static_assert(config_size == 40 + severity_count * sizeof(std::uint64_t));
     inline constexpr auto state_size = Global::Layout::size;
     inline constexpr auto metadata_size = Metadata::Layout::size;
     inline constexpr auto descriptor_size = Descriptor::Layout::size;

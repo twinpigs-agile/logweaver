@@ -32,8 +32,8 @@ namespace logweaver::impl {
         {
             for (auto bytes : {memory.first(state_size), memory.last(state_size)}) {
                 const auto signature = read_at<std::uint64_t>(bytes, 0);
-                if (signature != State::signature_v4 &&
-                    (signature << 8) == (State::signature_v4 << 8) &&
+                if (signature != State::signature_v5 &&
+                    (signature << 8) == (State::signature_v5 << 8) &&
                     read_at<std::uint32_t>(bytes, state_crc_offset) == crc32(bytes.first(state_crc_offset)))
                     return true;
             }
@@ -157,7 +157,7 @@ namespace logweaver::impl {
 
         read_header(bytes, result);
 
-        if (result.signature != State::signature_v4 ||
+        if (result.signature != State::signature_v5 ||
             result.capacity != capacity())
             return std::nullopt;
 
@@ -249,7 +249,7 @@ namespace logweaver::impl {
         }
 
         State initial{
-            .signature = State::signature_v4,
+            .signature = State::signature_v5,
             .capacity = capacity(),
             .generation = 1
         };
@@ -819,7 +819,7 @@ namespace logweaver::impl {
         const auto memory = data();
 
         State recovered{
-            .signature = State::signature_v4,
+            .signature = State::signature_v5,
             .capacity = cap
         };
 

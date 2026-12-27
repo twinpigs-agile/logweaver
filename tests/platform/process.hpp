@@ -11,7 +11,11 @@
 #else
 #include <cerrno>
 #include <pthread.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#else
 #include <sys/syscall.h>
+#endif
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -42,11 +46,19 @@ namespace logweaver::impl::test {
             CloseHandle(process.hThread);
             handle_ = process.hProcess;
 #else
+#ifdef __APPLE__
+            char executable[4096];
+            std::uint32_t length = sizeof(executable);
+            if (_NSGetExecutablePath(executable, &length))
+                throw std::runtime_error("Test executable path too long");
+#else
+            const char* executable = "/proc/self/exe";
+#endif
             pid_ = fork();
             if (pid_ < 0)
                 throw std::system_error(errno, std::system_category());
             if (pid_ == 0) {
-                execl("/proc/self/exe", "logweaver_mutex_tests", "--child",
+                execl(executable, "logweaver_mutex_tests", "--child",
                       action.c_str(), name.c_str(), nullptr);
                 _exit(127);
             }

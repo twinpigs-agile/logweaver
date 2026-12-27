@@ -169,8 +169,12 @@ namespace logweaver::impl {
         const Header& header
     ) noexcept
     {
-        Header::Layout::visit(header, [&](auto value) noexcept {
-            write_integer(destination, value);
+        Header::Layout::visit(header, [&](const auto& value) noexcept {
+            if constexpr (strict_uint<std::remove_cvref_t<decltype(value)>>)
+                write_integer(destination, value);
+            else
+                for (auto element : value)
+                    write_integer(destination, element);
         });
     }
 
@@ -182,7 +186,11 @@ namespace logweaver::impl {
     ) noexcept
     {
         Header::Layout::visit(header, [&](auto& value) noexcept {
-            read_integer(source, value);
+            if constexpr (strict_uint<std::remove_cvref_t<decltype(value)>>)
+                read_integer(source, value);
+            else
+                for (auto& element : value)
+                    read_integer(source, element);
         });
     }
 

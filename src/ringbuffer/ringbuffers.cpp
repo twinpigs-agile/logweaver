@@ -145,6 +145,11 @@ namespace logweaver::impl {
                 read_at<std::uint32_t>(memory, 28) == crc32(memory.first(28)))
                 return RingError::unsupported_version;
 
+            const auto v4 = block(memory, copy, 0, 40);
+            if (read_at<std::uint64_t>(v4, 0) == 0x045445535657474CULL &&
+                read_at<std::uint32_t>(v4, 36) == crc32(v4.first(36)))
+                return RingError::unsupported_version;
+
             if (!decode(config_bytes(memory, copy), config))
                 return RingError::configuration_lost;
 
@@ -155,7 +160,8 @@ namespace logweaver::impl {
                 return RingError::configuration_lost;
             }
 
-            if (!config.generation || config.total != memory.size() || !fits(memory.size(), config.count))
+            if (!config.generation || config.total != memory.size() || !fits(memory.size(), config.count) ||
+                !valid_mapping(config.mapping, config.count))
                 return RingError::configuration_lost;
 
             return RingError::none;
@@ -286,7 +292,8 @@ namespace logweaver::impl {
         }
 
 
-        Config make_config(std::size_t total, Sizes sizes, std::uint64_t generation) noexcept
+        Config make_config(std::size_t total, Sizes sizes, std::uint64_t generation,
+                           const SeverityMapping& mapping) noexcept
         {
             Crc32 crc;
             auto offset = data_offset(sizes.size());
@@ -298,7 +305,7 @@ namespace logweaver::impl {
                 offset += size;
             }
 
-            Config config{Config::magic, total, sizes.size(), generation, crc.value()};
+            Config config{Config::magic, total, sizes.size(), generation, crc.value(), mapping};
             std::array<std::byte, config_size> bytes{};
             write_header(bytes, config);
             config.crc = crc32(Blob{bytes}.first(Config::Layout::offset<&Config::crc>()));
@@ -375,11 +382,11 @@ namespace logweaver::impl {
     }
 
 
-    RingError RingBuffers::initialize(Sizes sizes, StorageMetadata metadata) noexcept
+    RingError RingBuffers::initialize(Sizes sizes, StorageMetadata metadata, SeverityMapping mapping) noexcept
     {
         const auto required = required_size(sizes);
 
-        if (!required || overlaps(buffer_, std::as_bytes(sizes)) ||
+        if (!required || !valid_mapping(mapping, sizes.size()) || overlaps(buffer_, std::as_bytes(sizes)) ||
             metadata.storage_uuid == Uuid{} || !metadata.clock.timer_frequency)
             return RingError::invalid_configuration;
 
@@ -402,7 +409,7 @@ namespace logweaver::impl {
         // to either the old or the new identity.
         for (auto side : {0, 1})
             write_at(metadata_bytes(buffer_, side), 0, std::uint64_t{});
-        const auto config = make_config(buffer_.size(), sizes, generation + 1);
+        const auto config = make_config(buffer_.size(), sizes, generation + 1, mapping);
         configure(buffer_, sizes, config);
         reserve(buffer_, 0);
 
@@ -422,6 +429,17 @@ namespace logweaver::impl {
         for (auto side : {0, 1})
             publish(metadata_bytes(buffer_, side), info);
         return RingError::none;
+    }
+
+
+    std::optional<SeverityMapping> RingBuffers::severity_mapping() const noexcept
+    {
+        Config config;
+        Metadata info;
+        if (configuration(buffer_, config) != RingError::none ||
+            checked_metadata(buffer_, config, info) != RingError::none)
+            return std::nullopt;
+        return config.mapping;
     }
 
 
@@ -527,17 +545,40 @@ namespace logweaver::impl {
     }
 
 
-    WriteResult RingBuffers::write(
-        std::size_t index,
-        const LogEntry& entry
-    ) noexcept
+    WriteResult RingBuffers::write(const LogEntry& entry) noexcept
     {
+        if (entry.severity == Severity::system)
+            return {.error = RingError::invalid_entry};
+        return write_impl(std::nullopt, entry);
+    }
+
+
+    WriteResult RingBuffers::write_system(LogEntry entry) noexcept
+    {
+        entry.severity = Severity::system;
+        return write_impl(std::nullopt, entry);
+    }
+
+
+    WriteResult RingBuffers::write(std::size_t index, const LogEntry& entry) noexcept
+    {
+        return write_impl(index, entry);
+    }
+
+
+    WriteResult RingBuffers::write_impl(std::optional<std::size_t> requested, const LogEntry& entry) noexcept
+    {
+        if (!valid_severity(entry.severity))
+            return {.error = RingError::invalid_entry};
+
         Config config;
         const auto error = configuration(buffer_, config);
 
         if (error != RingError::none)
             return {.error = error};
 
+        const auto index = requested ? *requested :
+            static_cast<std::size_t>(config.mapping[static_cast<std::size_t>(entry.severity)]);
         if (index >= config.count)
             return {.error = RingError::invalid_index};
 
@@ -610,7 +651,7 @@ namespace logweaver::impl {
     }
 
 
-    CollectionRepair RingBuffers::repair(Sizes fallback) noexcept
+    CollectionRepair RingBuffers::repair(Sizes fallback, std::optional<SeverityMapping> mapping) noexcept
     {
         if (unsupported_counter(buffer_))
             return {.error = RingError::unsupported_version};
@@ -652,7 +693,21 @@ namespace logweaver::impl {
                 overlaps(buffer_, std::as_bytes(fallback)))
                 return {.error = RingError::invalid_configuration};
 
-            const auto original = make_config(buffer_.size(), fallback, info.config_generation);
+            // A damaged descriptor table can still have a fully intact
+            // configuration header. Use its mapping if none was supplied.
+            if (!mapping) {
+                for (std::size_t i = 0; i < 2; ++i) {
+                    if (read_config(buffer_, i, copies[i]) == RingError::none &&
+                        copies[i].crc == info.config_crc && copies[i].generation == info.config_generation) {
+                        mapping = copies[i].mapping;
+                        break;
+                    }
+                }
+            }
+            const auto routes = mapping.value_or(SeverityMapping{});
+            if (!valid_mapping(routes, fallback.size()))
+                return {.error = RingError::invalid_configuration};
+            const auto original = make_config(buffer_.size(), fallback, info.config_generation, routes);
             if (original.crc != info.config_crc)
                 return {.error = RingError::invalid_configuration};
             configure(buffer_, fallback, original);

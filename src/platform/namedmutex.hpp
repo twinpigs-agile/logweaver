@@ -1,6 +1,7 @@
 // File: src/platform/namedmutex.hpp
 #pragma once
 
+#include <filesystem>
 #include <memory>
 #include <string_view>
 #include <system_error>
@@ -8,8 +9,8 @@
 
 namespace logweaver::impl {
 
-    // Non-recursive. All participants must use the same user account and
-    // local namespace. Names are case-sensitive byte strings (1..80 bytes).
+    // Non-recursive. Participants must share the same backing file and OS.
+    // Short names are case-sensitive byte strings (1..80 bytes).
     // Use stable names. The small backing objects outlive the last opener
     // and must never be removed or replaced while in use.
     class NamedMutex {
@@ -46,6 +47,7 @@ namespace logweaver::impl {
             // without completing recovery passes the obligation to the next
             // owner. Completion never releases the lock or changes status().
             void complete_recovery() noexcept { recovery_pending_ = false; }
+            void require_recovery() noexcept { recovery_pending_ = true; }
 
         private:
 
@@ -64,6 +66,9 @@ namespace logweaver::impl {
 
         // Opens or creates the named mutex. Throws on invalid name or OS error.
         explicit NamedMutex(std::string_view name);
+        // An explicit file avoids per-user and container-local namespaces.
+        struct File { std::filesystem::path path; };
+        explicit NamedMutex(const File& file);
         ~NamedMutex();
 
         NamedMutex(const NamedMutex&) = delete;

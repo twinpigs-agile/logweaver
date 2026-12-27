@@ -1,6 +1,7 @@
 // File: src/ringbuffer/record.hpp
 #pragma once
 
+#include "../severity.hpp"
 #include "binary.hpp"
 
 #include <array>
@@ -28,6 +29,8 @@ namespace logweaver::impl {
 
 
     struct LogEntry {
+
+        Severity severity{Severity::info};
 
         // Both timestamps are opaque metadata. Only the counter orders records.
         timestamp_t time_base{};
@@ -63,9 +66,9 @@ namespace logweaver::impl {
 
     struct RecordHeader {
 
-        // "LGWVREC" + version 4
-        static constexpr std::uint64_t signature_v4 =
-            0x044345525657474CULL;
+        // "LGWVREC" + version 5
+        static constexpr std::uint64_t signature_v5 =
+            0x054345525657474CULL;
 
         std::uint64_t signature{};
 
@@ -91,6 +94,7 @@ namespace logweaver::impl {
         string_size_t process_size{};
         string_size_t tag_size{};
         string_size_t format_size{};
+        std::uint8_t severity{static_cast<std::uint8_t>(Severity::info)};
 
 
         using Layout = HeaderLayout<
@@ -111,7 +115,8 @@ namespace logweaver::impl {
             &RecordHeader::hostname_size,
             &RecordHeader::process_size,
             &RecordHeader::tag_size,
-            &RecordHeader::format_size
+            &RecordHeader::format_size,
+            &RecordHeader::severity
         >;
 
         static constexpr std::size_t serialized_size =
@@ -119,7 +124,7 @@ namespace logweaver::impl {
     };
 
 
-    // read_record() checks the signature and all lengths, then binds exactly
+    // read_record() checks the signature, severity and lengths, then binds exactly
     // one record. The caller owns the bytes and must keep them stable for the
     // lifetime of the Record and every returned string_view or span. A write,
     // repair, reinitialization or relocation of its ring invalidates them.
@@ -137,6 +142,7 @@ namespace logweaver::impl {
 
         [[nodiscard]] std::uint64_t signature() const noexcept { return field<&RecordHeader::signature>(); }
         [[nodiscard]] counter_t counter() const noexcept { return field<&RecordHeader::counter>(); }
+        [[nodiscard]] Severity severity() const noexcept { return static_cast<Severity>(field<&RecordHeader::severity>()); }
         [[nodiscard]] timestamp_t time_base() const noexcept { return field<&RecordHeader::time_base>(); }
         [[nodiscard]] timestamp_t monotonic_ns() const noexcept { return field<&RecordHeader::monotonic_ns>(); }
         [[nodiscard]] std::uint64_t pid() const noexcept { return field<&RecordHeader::pid>(); }
