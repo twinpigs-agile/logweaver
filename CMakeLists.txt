@@ -152,9 +152,11 @@ if(BUILD_TESTING)
     add_executable(logweaver_mutex_tests
             ${LOGWEAVER_CORE_SOURCES}
             ${LOGWEAVER_PLATFORM_SOURCES}
+            src/logger.cpp
             tests/platform/test_namedmutex.cpp
             tests/storage/test_storage.cpp
     )
+    target_include_directories(logweaver_mutex_tests PRIVATE include)
     target_compile_definitions(logweaver_mutex_tests PRIVATE LOGWEAVER_STORAGE_TESTING LOGWEAVER_FAULT_INJECTION)
     target_link_libraries(logweaver_mutex_tests PRIVATE GTest::gtest ${LOGWEAVER_PLATFORM_LIBRARIES})
     gtest_discover_tests(logweaver_mutex_tests PROPERTIES TIMEOUT 60)

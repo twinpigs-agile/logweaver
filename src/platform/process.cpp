@@ -23,6 +23,8 @@ namespace logweaver::impl::platform {
     ProcessInfo process_info()
     {
 #ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
         wchar_t host[256];
         DWORD length = 256;
         if (!GetComputerNameExW(ComputerNameDnsHostname, host, &length))
@@ -31,13 +33,17 @@ namespace logweaver::impl::platform {
             const auto text = path.u8string();
             return std::string(reinterpret_cast<const char*>(text.data()), text.size());
         };
-        return {GetCurrentProcessId(), utf8(host), utf8(executable_path().filename())};
+        return {GetCurrentProcessId(), utf8(host), utf8(executable_path().filename()), info.dwPageSize};
 #else
+        const auto page_size = sysconf(_SC_PAGESIZE);
+        if (page_size <= 0)
+            throw std::system_error(errno ? errno : EINVAL, std::system_category(), "read page size");
         char host[256]{};
         if (gethostname(host, sizeof(host)) != 0)
             throw std::system_error(errno, std::system_category(), "read hostname");
         host[sizeof(host) - 1] = '\0';
-        return {static_cast<std::uint64_t>(getpid()), host, executable_path().filename().native()};
+        return {static_cast<std::uint64_t>(getpid()), host, executable_path().filename().native(),
+                static_cast<std::size_t>(page_size)};
 #endif
     }
 

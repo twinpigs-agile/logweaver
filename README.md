@@ -47,6 +47,10 @@ deployment](src/storage/README.md) for paths, permissions and recovery.
 - Text and attachment lengths are byte counts. Embedded zeros are preserved.
   Keep each buffer readable until the call returns. C callers can pass
   `NULL, 0` for an empty field. Each record must fit its selected ring.
+- Before locking storage for a write, the client reads one byte at each
+  page-size interval and the last byte of each input range. This can move
+  page faults outside the critical section. It cannot validate pointers
+  or guarantee that pages stay resident.
 - The client records the process ID, native thread ID, host, executable
   name, current storage time base and boot-relative monotonic nanoseconds.
   The shared event counter orders records.

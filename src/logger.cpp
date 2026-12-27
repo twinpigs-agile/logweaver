@@ -53,6 +53,11 @@ namespace logweaver::impl {
         {
             auto& instance = client();
             const auto& process = instance.process;
+            touch_memory(as_blob(tag), process.page_size);
+            touch_memory(as_blob(message), process.page_size);
+            touch_memory(as_blob(attachment.format), process.page_size);
+            touch_memory(attachment.blob, process.page_size);
+
             LogEntry entry{
                 .severity = severity,
                 .monotonic_ns = platform::monotonic_ns(),

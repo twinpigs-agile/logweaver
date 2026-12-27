@@ -2,6 +2,7 @@
 #include "../platform/process.hpp"
 #include "../../src/storage/storage.hpp"
 #include "../../src/platform/paths.hpp"
+#include "../../src/platform/process.hpp"
 #include "../../src/ringbuffer/storageformat.hpp"
 
 #include <gtest/gtest.h>
@@ -10,7 +11,11 @@
 #include <array>
 #include <chrono>
 #include <fstream>
+#include <initializer_list>
+#include <limits>
+#include <string>
 #include <thread>
+#include <vector>
 
 #ifdef __linux__
 #include <grp.h>
@@ -38,6 +43,20 @@ namespace logweaver::impl {
 
         std::string_view interrupt_at;
         std::byte* interrupt_store{};
+
+        struct TouchTrace {
+            std::array<unsigned, 16> values{};
+            std::size_t count{};
+            std::size_t at_lock{};
+
+            bool matches(std::initializer_list<unsigned> expected) const
+            {
+                return count == expected.size() && count <= values.size() &&
+                       std::equal(expected.begin(), expected.end(), values.begin());
+            }
+        };
+
+        thread_local TouchTrace touches;
 
         fs::path root(const std::string& name)
         {
@@ -115,6 +134,26 @@ namespace logweaver::impl {
 
         int run_child(const std::string& action, const std::string& name)
         {
+            if (action == "storageTouch") {
+                set_paths(root(name), "0");
+                if (logweaver::initialize() != Status::ok)
+                    return 30;
+                const auto page = platform::process_info().page_size;
+                std::string message(page + 2, 'm');
+                message[page] = 'M';
+                message.back() = '!';
+                std::vector<std::byte> payload(2 * page + 1, std::byte{1});
+                payload[page] = std::byte{2};
+                payload.back() = std::byte{3};
+
+                touches = {};
+                if (logweaver::write(Severity::info, "tag", message, {"fmt", payload}) != Status::ok)
+                    return 31;
+                if (touches.at_lock != touches.count ||
+                    !touches.matches({'t', 'g', 'm', 'M', '!', 'f', 't', 1, 2, 3}))
+                    return 32;
+                return 0;
+            }
             if (action.starts_with("storagePaths"))
                 return check_paths(action, root(name));
             if (action.starts_with("storageConfig")) {
@@ -228,6 +267,57 @@ namespace logweaver::impl {
         };
 
     } // namespace
+
+    TEST(TouchMemoryTest, EmptySingleByteAndExtremeStrides)
+    {
+        static_assert(noexcept(touch_memory({}, 1)));
+        touches = {};
+        touch_memory({}, 4096);
+        touch_memory(as_blob("abc"), 0);
+        EXPECT_TRUE(touches.matches({}));
+        touch_memory(as_blob("x"), 4096);
+        EXPECT_TRUE(touches.matches({'x'}));
+
+        touches = {};
+        touch_memory(as_blob("abc"), std::numeric_limits<std::size_t>::max());
+        EXPECT_TRUE(touches.matches({'a', 'c'}));
+        touches = {};
+        touch_memory(as_blob("abc"), 1);
+        EXPECT_TRUE(touches.matches({'a', 'b', 'c'}));
+    }
+
+    TEST(TouchMemoryTest, AlignedUnalignedAndMultiplePages)
+    {
+        constexpr std::size_t page = 16;
+        alignas(page) std::array<std::byte, 4 * page> data{};
+        for (std::size_t i = 0; i < data.size(); ++i)
+            data[i] = static_cast<std::byte>(i);
+        const auto original = data;
+        const auto check = [&](Blob range, std::initializer_list<unsigned> expected) {
+            touches = {};
+            touch_memory(range, page);
+            EXPECT_TRUE(touches.matches(expected));
+        };
+        const Blob bytes{data};
+        check(bytes.first(page), {0, 15});
+        check(bytes.first(page + 1), {0, 16});
+        check(bytes.subspan(page - 1, 2), {15, 16});
+        check(bytes.subspan(3, page), {3, 18});
+        check(bytes, {0, 16, 32, 48, 63});
+        check(bytes.subspan(5, 45), {5, 21, 37, 49});
+        EXPECT_EQ(data, original);
+    }
+
+    TEST_F(StorageTest, LoggerTouchesAllCallerFieldsBeforeLocking)
+    {
+        const auto page = platform::process_info().page_size;
+        ASSERT_GT(page, 3u);
+        Storage data(data_file, std::array<std::uint64_t, 1>{4 * page + 4096});
+        ASSERT_EQ(Child("storageTouch", name).wait(), 0);
+        auto access = data.lock();
+        EXPECT_EQ(access->validate(), RingError::none);
+        EXPECT_EQ(access->counter(), 1u);
+    }
 
     TEST_F(StorageTest, PortableFilesFollowExecutableAcrossWorkingDirectories)
     {
@@ -775,8 +865,17 @@ namespace logweaver::impl {
 
         void observe_crc(Blob) noexcept {}
 
+        void observe_touch(std::byte value) noexcept
+        {
+            if (touches.count < touches.values.size())
+                touches.values[touches.count] = std::to_integer<unsigned>(value);
+            ++touches.count;
+        }
+
         void storage_checkpoint(const char* stage, MutableBlob bytes)
         {
+            if (std::string_view{stage} == "locked")
+                touches.at_lock = touches.count;
             if (interrupt_at != stage)
                 return;
             if (interrupt_at == "creating" || interrupt_at == "publishing")

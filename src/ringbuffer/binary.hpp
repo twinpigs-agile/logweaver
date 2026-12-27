@@ -100,6 +100,7 @@ namespace logweaver::impl {
 
     namespace fault {
         void observe_crc(Blob bytes) noexcept;
+        void observe_touch(std::byte value) noexcept;
     }
 
 #else
@@ -230,6 +231,29 @@ namespace logweaver::impl {
     inline Blob as_blob(std::string_view value) noexcept
     {
         return std::as_bytes(std::span{value});
+    }
+
+
+    // Bring each page into use before entering a critical section. This
+    // neither validates pointers nor keeps the pages resident.
+    inline void touch_memory(Blob bytes, std::size_t page_size) noexcept
+    {
+        if (bytes.empty() || !page_size)
+            return;
+
+        const volatile std::byte* data = bytes.data();
+        const auto last = bytes.size() - 1;
+        std::size_t offset{};
+        for (;;) {
+            [[maybe_unused]] const auto value = data[offset];
+#ifdef LOGWEAVER_FAULT_INJECTION
+            fault::observe_touch(value);
+#endif
+            if (offset == last)
+                break;
+            // An unaligned range can end on a page beyond the last stride.
+            offset = page_size < last - offset ? offset + page_size : last;
+        }
     }
 
 
