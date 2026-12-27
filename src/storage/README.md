@@ -42,6 +42,67 @@ borrow mapped bytes and must stay inside the guard. For longer processing,
 use `copy_after` under the guard and inspect the caller-owned batch afterwards.
 Do not reinitialize a live collection through the guard.
 
+## Opening the default storage
+
+`Storage::open_default()` opens `events.lw` in the selected data directory.
+When the file is missing, the process holding the storage mutex reads
+`logweaver.conf` from the configuration directory and creates the storage.
+If the configuration file is absent, the example's six rings are used.
+They contain 1, 4, 8, 16, 32 and 64 MiB respectively. System diagnostics
+have their own ring. Fatal and critical share ring 1, error uses ring 2,
+warning uses ring 3, info uses ring 4, and debug and trace share ring 5.
+An invalid or unreadable file stops creation. No INI file is generated.
+
+Once published, the storage owns its partition and routing. Opening or
+repairing it through `open_default()` does not read the INI file, even if
+the file has changed. To recover after losing both configuration replicas,
+use the explicit constructor with the original settings.
+
+- `Storage::open_existing()` opens the default file only if it already exists.
+- `Storage::open_default(sizes, mapping)` uses explicit settings at the
+  default location and checks them against existing storage.
+- `Storage(path)` and `Storage(path, sizes, mapping)` use the supplied path
+  directly. Neither reads the INI file.
+
+## Configuration syntax
+
+See the [example logweaver.conf](../../examples/logweaver.conf). The two
+sections may appear in either order. Both are required exactly once.
+
+- In `[buffers]`, assign a size to each consecutive index starting at 0.
+  Entries may be listed out of order. Unsuffixed sizes are decimal bytes.
+  Uppercase `K`, `M` and `G` mean 1024, 1024² and 1024³ bytes respectively.
+  Each size includes the ring headers and must fit at least one empty record.
+- In `[routing]`, assign each of the eight lowercase severity names exactly
+  once to a defined buffer index. Several names may share an index.
+- Use `key = value` with optional spaces or tabs around the equals sign.
+  Blank lines and comments starting with `#` or `;` are allowed. The parser
+  accepts LF, CRLF and an optional UTF-8 BOM.
+- Duplicate entries, unknown names, missing routes, invalid numbers and
+  arithmetic overflow cause `std::invalid_argument`.
+
+## File locations
+
+`platform::resolve_paths()` returns `config_dir` and `data_dir`. The resolver
+in `src/platform/paths.hpp` selects the directories in this order.
+
+1. A nonempty `LOGWEAVER_HOME` supplies both directories directly. Use an
+   absolute path for consistent results across working directories.
+2. With `LOGWEAVER_PORTABLE=1`, both directories are `logweaver/` beside
+   the running executable. The working directory, library location and
+   build type have no effect. Only the exact value `1` enables this mode.
+3. Otherwise the following machine-wide defaults apply.
+
+| System | Configuration | Data |
+| --- | --- | --- |
+| Windows | Common application data (ProgramData)\LogWeaver | Same |
+| Linux | `/etc/logweaver` | `/var/lib/logweaver` |
+| macOS | `/Library/Application Support/LogWeaver` | Same |
+
+The resolver creates the selected home or portable directory if missing.
+An error creating it stops the operation. The explicit `Storage(path, sizes)`
+constructor always uses the supplied path.
+
 ## Deployment
 
 - Share the **directory** containing the data file and its `.lw-lock` file.

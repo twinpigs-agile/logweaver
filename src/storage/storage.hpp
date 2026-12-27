@@ -41,6 +41,19 @@ namespace logweaver::impl {
         explicit Storage(const std::filesystem::path& path, RingBuffers::Sizes sizes = {},
                          std::optional<SeverityMapping> mapping = std::nullopt);
 
+        // Open events.lw. Only creation reads logweaver.conf or uses defaults.
+        [[nodiscard]]
+        static Storage open_default();
+
+        // Explicit settings bypass logweaver.conf and must match an existing file.
+        [[nodiscard]]
+        static Storage open_default(RingBuffers::Sizes sizes,
+                                    std::optional<SeverityMapping> mapping = std::nullopt);
+
+        // Resolve the same location but never create events.lw.
+        [[nodiscard]]
+        static Storage open_existing();
+
         class Access {
         public:
             Access(const Access&) = delete;
@@ -70,7 +83,10 @@ namespace logweaver::impl {
         Access lock() { return Access(*this); }
 
     private:
-        struct CanonicalPath { std::filesystem::path value; };
+        struct CanonicalPath {
+            std::filesystem::path value;
+            std::filesystem::path config_file{};
+        };
         Storage(CanonicalPath path, RingBuffers::Sizes sizes, std::optional<SeverityMapping> mapping);
         void recover();
 

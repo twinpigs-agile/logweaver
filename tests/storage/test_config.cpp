@@ -1,0 +1,119 @@
+// File: tests/storage/test_config.cpp
+#include <gtest/gtest.h>
+
+#include "../../src/storage/config.hpp"
+#include "../../src/ringbuffer/ringbuffer.hpp"
+
+#include <sstream>
+#include <stdexcept>
+#include <string>
+
+
+namespace logweaver::impl {
+
+    namespace {
+
+        const std::string routes =
+            "[routing]\nsystem=0\nfatal=0\ncritical=0\nerror=0\nwarning=0\ninfo=0\ndebug=0\ntrace=0\n";
+        const std::string buffers = "[buffers]\n0=1K\n";
+
+        StorageConfig parse(const std::string& text)
+        {
+            std::istringstream input(text);
+            return StorageConfig::parse(input);
+        }
+
+    } // namespace
+
+    TEST(StorageConfigTest, ExampleConfiguration)
+    {
+        const auto root = std::filesystem::path{__FILE__}.parent_path().parent_path().parent_path();
+        const auto config = StorageConfig::load(root / "examples" / "logweaver.conf");
+        EXPECT_EQ(config.sizes, (std::vector<std::uint64_t>{1 << 20, 4 << 20, 8 << 20,
+                                                           16 << 20, 32 << 20, 64 << 20}));
+        EXPECT_EQ(config.mapping, (SeverityMapping{0, 1, 1, 2, 3, 4, 5, 5}));
+    }
+
+    TEST(StorageConfigTest, BinaryUnitsCommentsWhitespaceAndArbitraryOrder)
+    {
+        const auto config = parse(
+            "\xEF\xBB\xBF  # UTF-8\r\n\t[routing] ; levels\r\n\r\n"
+            "trace = 1\r\ninfo=2\ndebug=0\nsystem=3\nfatal=1\nerror=2\ncritical=3\nwarning=0\n"
+            "[buffers]\n 2 = 3M  # middle\n0\t=\t1025\n3 = 2G\n1=17K");
+        EXPECT_EQ(config.sizes, (std::vector<std::uint64_t>{1025, 17 * 1024, 3 << 20, 2ULL << 30}));
+        EXPECT_EQ(config.mapping, (SeverityMapping{3, 1, 3, 2, 0, 2, 0, 1}));
+    }
+
+    TEST(StorageConfigTest, ExactMinimumAndSharedRoutes)
+    {
+        const auto config = parse("[buffers]\n0=" + std::to_string(RingBuffer::minimum_size) + "\n" + routes);
+        EXPECT_EQ(config.sizes, (std::vector<std::uint64_t>{RingBuffer::minimum_size}));
+        EXPECT_EQ(config.mapping, SeverityMapping{});
+    }
+
+    TEST(StorageConfigTest, RejectMalformedOrRepeatedSectionsAndEntries)
+    {
+        const auto valid = buffers + routes;
+        for (const auto* line : {"[other]", "[buffers]", "[routing]", "[buffers] extra", "info",
+                                 "fatal=0", "SYSTEM=0", "unknown=0", "=1", "x=", "trace==0"}) {
+            SCOPED_TRACE(line);
+            EXPECT_THROW(parse(valid + line), std::invalid_argument);
+        }
+        EXPECT_THROW(parse(""), std::invalid_argument);
+        EXPECT_THROW(parse("; no entries\n"), std::invalid_argument);
+        EXPECT_THROW(parse("0=1K\n" + valid), std::invalid_argument);
+        EXPECT_THROW(parse(routes), std::invalid_argument);
+        EXPECT_THROW(parse(buffers), std::invalid_argument);
+        EXPECT_THROW(parse(valid + std::string(1, '\0')), std::invalid_argument);
+        EXPECT_THROW(parse(buffers + "0=2K\n" + routes), std::invalid_argument);
+        EXPECT_THROW(parse(buffers + "00=2K\n" + routes), std::invalid_argument);
+    }
+
+    TEST(StorageConfigTest, RejectInvalidSizesIndicesAndOverflow)
+    {
+        for (const auto* size : {"", "0", "0K", "1", "K", "-1M", "+1K", "1.5M", "0x1000",
+                                 "2k", "4KB", "2 M", "1T", "1Kx", "1K=2", "18446744073709551616",
+                                 "18014398509481984K", "17592186044416M", "17179869184G",
+                                 "9223372036854775807", "18446744073709551615"}) {
+            SCOPED_TRACE(size);
+            EXPECT_THROW(parse(std::string{"[buffers]\n0="} + size + "\n" + routes), std::invalid_argument);
+        }
+        EXPECT_THROW(parse("[buffers]\n0=" + std::to_string(RingBuffer::minimum_size - 1) + "\n" + routes),
+                     std::invalid_argument);
+        EXPECT_THROW(parse("[buffers]\n0=8589934592G\n1=8589934592G\n" + routes), std::invalid_argument);
+        for (const auto* index : {"", "1", "-1", "+0", "2K", "abc", "18446744073709551615"}) {
+            SCOPED_TRACE(index);
+            EXPECT_THROW(parse(std::string{"[buffers]\n"} + index + "=1K\n" + routes), std::invalid_argument);
+        }
+        EXPECT_THROW(parse(buffers + "2=1M\n" + routes), std::invalid_argument);
+    }
+
+    TEST(StorageConfigTest, RejectMissingDuplicateAndInvalidRoutes)
+    {
+        for (const auto* key : {"system", "fatal", "critical", "error", "warning", "info", "debug", "trace"}) {
+            SCOPED_TRACE(key);
+            auto partial = routes;
+            const auto start = partial.find(key);
+            ASSERT_NE(start, partial.npos);
+            partial.erase(start, partial.find('\n', start) - start + 1);
+            EXPECT_THROW(parse(buffers + partial), std::invalid_argument);
+            EXPECT_THROW(parse(buffers + routes + key + "=0"), std::invalid_argument);
+            for (const auto* value : {"", "1", "-1", "0K", "1.0", "0=0", "18446744073709551616"})
+                EXPECT_THROW(parse(buffers + partial + key + "=" + value), std::invalid_argument);
+        }
+    }
+
+    TEST(StorageConfigTest, ReportSyntaxLocationAndReadFailure)
+    {
+        try {
+            parse("[buffers]\n0=1K\n1=2MB\n" + routes);
+            FAIL() << "Invalid size accepted";
+        } catch (const std::invalid_argument& error) {
+            EXPECT_NE(std::string_view{error.what()}.find("logweaver.conf:3:"), std::string_view::npos);
+        }
+        std::istringstream input(buffers + routes);
+        input.setstate(std::ios::badbit);
+        EXPECT_THROW(static_cast<void>(StorageConfig::parse(input)), std::ios_base::failure);
+    }
+
+} // namespace logweaver::impl

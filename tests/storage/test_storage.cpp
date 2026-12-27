@@ -1,6 +1,7 @@
 // File: tests/storage/test_storage.cpp
 #include "../platform/process.hpp"
 #include "../../src/storage/storage.hpp"
+#include "../../src/platform/paths.hpp"
 #include "../../src/ringbuffer/storageformat.hpp"
 
 #include <gtest/gtest.h>
@@ -28,6 +29,12 @@ namespace logweaver::impl {
             RingHeader::serialized_size + 256 * length, RingHeader::serialized_size + 4 * length
         };
         constexpr int interrupted = 73;
+        constexpr int missing = 26;
+        constexpr int invalid_config = 27;
+        constexpr auto configured =
+            "[buffers]\n0=4K\n1=8K\n"
+            "[routing]\nsystem=0\nfatal=0\ncritical=0\nerror=0\nwarning=1\ninfo=1\ndebug=1\ntrace=1\n";
+        constexpr SeverityMapping configured_routes{0, 0, 0, 0, 1, 1, 1, 1};
 
         std::string_view interrupt_at;
         std::byte* interrupt_store{};
@@ -47,8 +54,83 @@ namespace logweaver::impl {
                         RingState::serialized_size, std::byte{0xBE});
         }
 
+        // Only change the environment and working directory of a private child.
+        void set_paths(const fs::path& home, const char* portable)
+        {
+#ifdef _WIN32
+            if (!SetEnvironmentVariableW(L"LOGWEAVER_HOME", home.c_str()) ||
+                !SetEnvironmentVariableA("LOGWEAVER_PORTABLE", portable))
+                throw std::system_error(GetLastError(), std::system_category());
+#else
+            if (setenv("LOGWEAVER_HOME", home.c_str(), 1) || setenv("LOGWEAVER_PORTABLE", portable, 1))
+                throw std::system_error(errno, std::system_category());
+#endif
+        }
+
+        int check_paths(const std::string& action, const fs::path& directory)
+        {
+            fs::current_path(directory / "work");
+            if (action == "storagePathsSystem") {
+                const auto system = platform::system_paths();
+                for (auto value : {"", "0", "01", "true", "1 "}) {
+                    set_paths({}, value);
+                    const auto paths = platform::resolve_paths();
+                    if (paths.config_dir != system.config_dir || paths.data_dir != system.data_dir ||
+                        !paths.config_dir.is_absolute() || !paths.data_dir.is_absolute())
+                        return 20;
+                }
+                return 0;
+            }
+
+            const bool use_home = action == "storagePathsHome";
+            const auto home = directory / u8"custom \u03bb home";
+            set_paths(use_home ? home : fs::path{}, "1");
+            if (action == "storagePathsBlocked") {
+                try {
+                    static_cast<void>(platform::resolve_paths());
+                } catch (const fs::filesystem_error&) {
+                    return 0;
+                }
+                return 21;
+            }
+
+            const auto expected = use_home ? home : directory / "app folder" / "logweaver";
+            const auto paths = platform::resolve_paths();
+            if (!fs::is_directory(expected) || !fs::equivalent(paths.config_dir, expected) ||
+                !fs::equivalent(paths.data_dir, expected))
+                return 22;
+            if (!(std::ofstream(paths.config_dir / "logweaver.conf") << configured))
+                return 23;
+            {
+                auto data = use_home ? Storage::open_default(sizes) : Storage::open_default();
+                auto access = data.lock();
+                if (access->severity_mapping() != (use_home ? SeverityMapping{} : configured_routes))
+                    return 28;
+                if (!access->write({.message = "portable"}))
+                    return 24;
+            }
+            auto reopened = Storage::open_default();
+            return reopened.lock()->counter() == 1 ? 0 : 25;
+        }
+
         int run_child(const std::string& action, const std::string& name)
         {
+            if (action.starts_with("storagePaths"))
+                return check_paths(action, root(name));
+            if (action.starts_with("storageConfig")) {
+                set_paths(root(name), "0");
+                try {
+                    auto data = action == "storageConfigExisting" ?
+                        Storage::open_existing() : Storage::open_default();
+                    return data.lock()->write({.message = "configured"}) ? 0 : 29;
+                } catch (const std::invalid_argument&) {
+                    return invalid_config;
+                } catch (const std::system_error& error) {
+                    if (error.code() == std::errc::no_such_file_or_directory)
+                        return missing;
+                    throw;
+                }
+            }
             const auto path = root(name) / "events";
 #ifdef __linux__
             if (action == "storageUser") {
@@ -106,7 +188,24 @@ namespace logweaver::impl {
                 + ::testing::UnitTest::GetInstance()->current_test_info()->name();
             const fs::path directory = root(name);
             const fs::path path = directory / "events";
+            const fs::path data_file = directory / "events.lw";
+            const fs::path config_file = directory / "logweaver.conf";
             bool created{};
+
+            fs::path copy_application() const
+            {
+                const auto app = directory / "app folder" / "test.exe";
+                fs::create_directory(app.parent_path());
+                fs::create_directory(directory / "work");
+                fs::copy_file(platform::executable_path(), app);
+#ifdef _WIN32
+                return app;
+#else
+                const auto alias = directory / "launcher";
+                fs::create_symlink(app, alias);
+                return alias;
+#endif
+            }
 
             auto staging_count() const
             {
@@ -129,6 +228,147 @@ namespace logweaver::impl {
         };
 
     } // namespace
+
+    TEST_F(StorageTest, PortableFilesFollowExecutableAcrossWorkingDirectories)
+    {
+        const auto app = copy_application();
+        const auto portable = directory / "app folder" / "logweaver";
+        ASSERT_FALSE(fs::exists(portable));
+        ASSERT_EQ(Child("storagePathsPortable", name, app).wait(), 0);
+        EXPECT_TRUE(fs::is_regular_file(portable / "logweaver.conf"));
+        EXPECT_TRUE(fs::is_regular_file(portable / "events.lw"));
+        EXPECT_TRUE(fs::is_regular_file(portable / "events.lw.lw-lock"));
+        EXPECT_TRUE(fs::is_empty(directory / "work"));
+        EXPECT_FALSE(fs::exists(directory / "logweaver"));
+    }
+
+    TEST_F(StorageTest, HomeTakesPriorityOverPortable)
+    {
+        ASSERT_EQ(Child("storagePathsHome", name, copy_application()).wait(), 0);
+        const auto home = directory / u8"custom \u03bb home";
+        EXPECT_TRUE(fs::is_regular_file(home / "logweaver.conf"));
+        EXPECT_TRUE(fs::is_regular_file(home / "events.lw"));
+        EXPECT_FALSE(fs::exists(directory / "app folder" / "logweaver"));
+    }
+
+    TEST_F(StorageTest, OnlyExactPortableFlagOverridesSystemPaths)
+    {
+        ASSERT_EQ(Child("storagePathsSystem", name, copy_application()).wait(), 0);
+        EXPECT_FALSE(fs::exists(directory / "app folder" / "logweaver"));
+        EXPECT_TRUE(fs::is_empty(directory / "work"));
+    }
+
+    TEST_F(StorageTest, PortableDirectoryCollisionIsReported)
+    {
+        const auto app = copy_application();
+        const auto file = directory / "app folder" / "logweaver";
+        ASSERT_TRUE(std::ofstream(file) << "existing");
+        ASSERT_EQ(Child("storagePathsBlocked", name, app).wait(), 0);
+        EXPECT_EQ(fs::file_size(file), 8u);
+        EXPECT_TRUE(fs::is_empty(directory / "work"));
+    }
+
+    TEST_F(StorageTest, MissingConfigUsesDefaultsOnlyWhenCreating)
+    {
+        ASSERT_EQ(Child("storageConfigExisting", name).wait(), missing);
+        EXPECT_FALSE(fs::exists(data_file));
+        ASSERT_EQ(Child("storageConfig", name).wait(), 0);
+        EXPECT_FALSE(fs::exists(config_file));
+        EXPECT_FALSE(fs::exists(path));
+        ASSERT_EQ(Child("storageConfigExisting", name).wait(), 0);
+        Storage data(data_file);
+        auto access = data.lock();
+        constexpr std::array mib{1u, 4u, 8u, 16u, 32u, 64u};
+        ASSERT_EQ(access->size(), mib.size());
+        for (std::size_t i = 0; i < mib.size(); ++i) {
+            ASSERT_TRUE(access->buffer(i));
+            EXPECT_EQ(access->buffer(i)->capacity() + RingHeader::serialized_size, mib[i] * 1024 * 1024);
+            EXPECT_EQ(access->buffer(i)->count(), i == 4 ? 2u : 0u);
+        }
+        EXPECT_EQ(access->severity_mapping(), (SeverityMapping{0, 1, 1, 2, 3, 4, 5, 5}));
+        EXPECT_EQ(access->counter(), 2u);
+    }
+
+    TEST_F(StorageTest, InvalidConfigNeverPublishesStorageAndCanBeCorrected)
+    {
+        ASSERT_TRUE(std::ofstream(config_file) << "[buffers]\n0=4K\n");
+        EXPECT_EQ(Child("storageConfigExisting", name).wait(), missing);
+        EXPECT_EQ(Child("storageConfig", name).wait(), invalid_config);
+        EXPECT_FALSE(fs::exists(data_file));
+        ASSERT_TRUE(fs::remove(config_file));
+        ASSERT_TRUE(fs::create_directory(config_file));
+        EXPECT_EQ(Child("storageConfig", name).wait(), invalid_config);
+        EXPECT_FALSE(fs::exists(data_file));
+        ASSERT_TRUE(fs::remove(config_file));
+        ASSERT_TRUE(std::ofstream(config_file) << configured);
+        ASSERT_EQ(Child("storageConfig", name).wait(), 0);
+        Storage data(data_file);
+        auto access = data.lock();
+        EXPECT_FALSE(access.was_abandoned());
+        EXPECT_EQ(access->severity_mapping(), configured_routes);
+        EXPECT_EQ(access->buffer(1)->count(), 1u);
+    }
+
+    TEST_F(StorageTest, PublishedStorageOverridesChangedOrBrokenConfig)
+    {
+        ASSERT_TRUE(std::ofstream(config_file) << configured);
+        ASSERT_EQ(Child("storageConfig", name).wait(), 0);
+        Uuid id;
+        {
+            Storage original(data_file);
+            id = original.lock()->metadata()->storage_uuid;
+        }
+        ASSERT_TRUE(std::ofstream(config_file) <<
+                    "[buffers]\n0=32K\n[routing]\nsystem=0\nfatal=0\ncritical=0\nerror=0\n"
+                    "warning=0\ninfo=0\ndebug=0\ntrace=0\n");
+        ASSERT_EQ(Child("storageConfig", name).wait(), 0);
+        ASSERT_TRUE(std::ofstream(config_file) << "bad data");
+        ASSERT_EQ(Child("storageConfig", name).wait(), 0);
+        ASSERT_TRUE(fs::remove(config_file));
+        ASSERT_TRUE(fs::create_directory(config_file));
+        damage(data_file);
+        ASSERT_EQ(Child("storageConfig", name).wait(), 0);
+        ASSERT_EQ(Child("storageConfigExisting", name).wait(), 0);
+        Storage reopened(data_file);
+        auto access = reopened.lock();
+        EXPECT_EQ(access->metadata()->storage_uuid, id);
+        ASSERT_EQ(access->size(), 2u);
+        EXPECT_EQ(access->buffer(0)->capacity() + RingHeader::serialized_size, 4096u);
+        EXPECT_EQ(access->buffer(1)->capacity() + RingHeader::serialized_size, 8192u);
+        EXPECT_EQ(access->severity_mapping(), configured_routes);
+        EXPECT_EQ(access->buffer(0)->count(), 0u);
+        EXPECT_EQ(access->buffer(1)->count(), 5u);
+        EXPECT_EQ(access->counter(), 5u);
+        EXPECT_EQ(access->validate(), RingError::none);
+    }
+
+    TEST_F(StorageTest, DefaultOpenNeverReformatsDamagedExistingFile)
+    {
+        ASSERT_TRUE(std::ofstream(config_file) << configured);
+        ASSERT_TRUE(std::ofstream(data_file) << "damaged");
+        EXPECT_NE(Child("storageConfig", name).wait(), 0);
+        std::ifstream input(data_file);
+        std::string content;
+        ASSERT_TRUE(input >> content);
+        EXPECT_EQ(content, "damaged");
+        EXPECT_EQ(fs::file_size(data_file), 7u);
+    }
+
+    TEST_F(StorageTest, ConcurrentDefaultCreationUsesOnePartition)
+    {
+        ASSERT_TRUE(std::ofstream(config_file) << configured);
+        std::array<std::unique_ptr<Child>, 4> workers;
+        for (auto& worker : workers)
+            worker = std::make_unique<Child>("storageConfig", name);
+        for (const auto& worker : workers)
+            EXPECT_EQ(worker->wait(), 0);
+        Storage data(data_file);
+        auto access = data.lock();
+        ASSERT_EQ(access->validate(), RingError::none);
+        EXPECT_EQ(access->counter(), workers.size());
+        EXPECT_EQ(access->severity_mapping(), configured_routes);
+        EXPECT_EQ(access->buffer(1)->count(), workers.size());
+    }
 
     TEST_F(StorageTest, ReopenAcrossProcessesAndPreserveClockCorrections)
     {

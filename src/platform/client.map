@@ -1,0 +1,6 @@
+{
+    global:
+        logweaver_initialize;
+        logweaver_write;
+    local: *;
+};

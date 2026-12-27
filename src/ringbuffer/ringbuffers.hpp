@@ -316,6 +316,11 @@ namespace logweaver::impl {
         [[nodiscard]]
         WriteResult write(const LogEntry& entry) noexcept;
 
+        // Fill entry.time_base from the same checked metadata used to
+        // route the write. The caller supplies the monotonic sample.
+        [[nodiscard]]
+        WriteResult write_current(LogEntry& entry) noexcept;
+
         [[nodiscard]]
         WriteResult write_system(LogEntry entry) noexcept;
 
@@ -340,7 +345,8 @@ namespace logweaver::impl {
 
         MutableBlob buffer_;
 
-        WriteResult write_impl(std::optional<std::size_t> index, const LogEntry& entry) noexcept;
+        WriteResult write_impl(std::optional<std::size_t> index, const LogEntry& entry,
+                               timestamp_t* current_base = nullptr) noexcept;
         static void reserve(MutableBlob memory, counter_t counter) noexcept;
     };
 

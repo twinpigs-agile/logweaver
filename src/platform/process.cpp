@@ -1,0 +1,58 @@
+// File: src/platform/process.cpp
+#include "process.hpp"
+#include "paths.hpp"
+
+#include <cerrno>
+#include <system_error>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <unistd.h>
+#ifdef __APPLE__
+#include <pthread.h>
+#else
+#include <sys/syscall.h>
+#endif
+#endif
+
+
+namespace logweaver::impl::platform {
+
+    ProcessInfo process_info()
+    {
+#ifdef _WIN32
+        wchar_t host[256];
+        DWORD length = 256;
+        if (!GetComputerNameExW(ComputerNameDnsHostname, host, &length))
+            throw std::system_error(GetLastError(), std::system_category(), "read hostname");
+        const auto utf8 = [](const std::filesystem::path& path) {
+            const auto text = path.u8string();
+            return std::string(reinterpret_cast<const char*>(text.data()), text.size());
+        };
+        return {GetCurrentProcessId(), utf8(host), utf8(executable_path().filename())};
+#else
+        char host[256]{};
+        if (gethostname(host, sizeof(host)) != 0)
+            throw std::system_error(errno, std::system_category(), "read hostname");
+        host[sizeof(host) - 1] = '\0';
+        return {static_cast<std::uint64_t>(getpid()), host, executable_path().filename().native()};
+#endif
+    }
+
+    std::uint64_t thread_id()
+    {
+#ifdef _WIN32
+        return GetCurrentThreadId();
+#elif defined(__APPLE__)
+        std::uint64_t tid{};
+        if (const auto error = pthread_threadid_np(nullptr, &tid))
+            throw std::system_error(error, std::system_category(), "read thread id");
+        return tid;
+#else
+        return static_cast<std::uint64_t>(syscall(SYS_gettid));
+#endif
+    }
+
+} // namespace logweaver::impl::platform

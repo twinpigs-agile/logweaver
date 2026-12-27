@@ -553,6 +553,14 @@ namespace logweaver::impl {
     }
 
 
+    WriteResult RingBuffers::write_current(LogEntry& entry) noexcept
+    {
+        if (entry.severity == Severity::system)
+            return {.error = RingError::invalid_entry};
+        return write_impl(std::nullopt, entry, &entry.time_base);
+    }
+
+
     WriteResult RingBuffers::write_system(LogEntry entry) noexcept
     {
         entry.severity = Severity::system;
@@ -566,7 +574,8 @@ namespace logweaver::impl {
     }
 
 
-    WriteResult RingBuffers::write_impl(std::optional<std::size_t> requested, const LogEntry& entry) noexcept
+    WriteResult RingBuffers::write_impl(std::optional<std::size_t> requested, const LogEntry& entry,
+                                        timestamp_t* current_base) noexcept
     {
         if (!valid_severity(entry.severity))
             return {.error = RingError::invalid_entry};
@@ -599,6 +608,8 @@ namespace logweaver::impl {
             if (overlaps(buffer_.first(fixed_size), field) || overlaps(buffer_.last(fixed_size), field))
                 return {.error = RingError::overlapping_source};
 
+        if (current_base)
+            *current_base = info.time_base;
         return RingBuffer{memory}.write_impl(entry, *current + 1, buffer_);
     }
 

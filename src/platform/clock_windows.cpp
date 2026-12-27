@@ -20,6 +20,27 @@ namespace logweaver::impl::platform {
         return id;
     }
 
+    static std::uint64_t timer_frequency()
+    {
+        static const auto frequency = [] {
+            LARGE_INTEGER rate{};
+            if (!QueryPerformanceFrequency(&rate) || rate.QuadPart <= 0)
+                throw std::runtime_error("Cannot read performance frequency");
+            return static_cast<std::uint64_t>(rate.QuadPart);
+        }();
+        return frequency;
+    }
+
+    std::uint64_t monotonic_ns()
+    {
+        const auto frequency = timer_frequency();
+        LARGE_INTEGER ticks{};
+        if (!QueryPerformanceCounter(&ticks))
+            throw std::runtime_error("Cannot read performance counter");
+        return ticks.QuadPart / frequency * 1000000000ULL +
+               ticks.QuadPart % frequency * 1000000000ULL / frequency;
+    }
+
     ClockMetadata sample_clock()
     {
         // SystemBootEnvironmentInformation begins with the boot session GUID.
@@ -35,17 +56,12 @@ namespace logweaver::impl::platform {
         if (!query || query(90, &boot, sizeof(boot), nullptr) < 0 || boot.identifier == Uuid{})
             throw std::runtime_error("Cannot read Windows boot identifier");
 
-        LARGE_INTEGER ticks{}, rate{};
+        const auto elapsed = monotonic_ns();
         FILETIME utc{};
-        if (!QueryPerformanceFrequency(&rate) || rate.QuadPart <= 0 || !QueryPerformanceCounter(&ticks))
-            throw std::runtime_error("Cannot read performance counter");
         GetSystemTimePreciseAsFileTime(&utc);
         const auto intervals = (std::uint64_t{utc.dwHighDateTime} << 32) | utc.dwLowDateTime;
         const auto unix_ns = (intervals - 116444736000000000ULL) * 100;
-        const auto frequency = static_cast<std::uint64_t>(rate.QuadPart);
-        const auto elapsed = ticks.QuadPart / frequency * 1000000000ULL +
-                             ticks.QuadPart % frequency * 1000000000ULL / frequency;
-        return {boot.identifier, unix_ns - elapsed, frequency, 0, elapsed};
+        return {boot.identifier, unix_ns - elapsed, timer_frequency(), 0, elapsed};
     }
 
 } // namespace logweaver::impl::platform

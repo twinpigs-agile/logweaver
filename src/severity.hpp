@@ -1,6 +1,8 @@
 // File: src/severity.hpp
 #pragma once
 
+#include "../include/logweaver/logger.hpp"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -8,17 +10,7 @@
 
 namespace logweaver::impl {
 
-    // Persistent values and indices in the storage configuration.
-    enum class Severity : std::uint8_t {
-        system = 0, // Reserved for LogWeaver diagnostics.
-        fatal = 1,
-        critical = 2,
-        error = 3,
-        warning = 4,
-        info = 5,
-        debug = 6,
-        trace = 7
-    };
+    using ::logweaver::Severity;
 
     inline constexpr std::size_t severity_count = 8;
 

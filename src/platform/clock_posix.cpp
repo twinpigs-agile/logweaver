@@ -85,20 +85,40 @@ namespace logweaver::impl::platform {
         return id;
     }
 
+#ifdef __APPLE__
+    static mach_timebase_info_data_t time_scale()
+    {
+        static const auto scale = [] {
+            mach_timebase_info_data_t value{};
+            if (mach_timebase_info(&value) != KERN_SUCCESS || !value.denom || !value.numer)
+                throw std::runtime_error("Cannot read Mach clock scale");
+            return value;
+        }();
+        return scale;
+    }
+#endif
+
+    std::uint64_t monotonic_ns()
+    {
+#ifdef __APPLE__
+        const auto scale = time_scale();
+        const auto ticks = mach_continuous_time();
+        return ticks / scale.denom * scale.numer + ticks % scale.denom * scale.numer / scale.denom;
+#else
+        return nanoseconds(CLOCK_BOOTTIME);
+#endif
+    }
+
     ClockMetadata sample_clock()
     {
         const auto boot = boot_id();
 #ifdef __APPLE__
-        mach_timebase_info_data_t scale{};
-        if (mach_timebase_info(&scale) != KERN_SUCCESS || !scale.denom || !scale.numer)
-            throw std::runtime_error("Cannot read Mach clock scale");
+        const auto scale = time_scale();
         const auto frequency = billion * scale.denom / scale.numer;
-        const auto ticks = mach_continuous_time();
-        const auto elapsed = ticks / scale.denom * scale.numer + ticks % scale.denom * scale.numer / scale.denom;
 #else
         const auto frequency = billion;
-        const auto elapsed = nanoseconds(CLOCK_BOOTTIME);
 #endif
+        const auto elapsed = monotonic_ns();
         return {boot, nanoseconds(CLOCK_REALTIME) - elapsed, frequency, 0, elapsed};
     }
 

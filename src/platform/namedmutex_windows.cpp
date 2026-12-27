@@ -1,10 +1,10 @@
 // File: src/platform/namedmutex_windows.cpp
 #include "namedmutex.hpp"
 #include "mutexname.hpp"
+#include "paths.hpp"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#include <shlobj.h>
 #include <sddl.h>
 
 
@@ -31,11 +31,7 @@ namespace logweaver::impl {
     std::filesystem::path detail::mutex_path(std::string_view name)
     {
         const auto filename = mutex_filename(name);
-        wchar_t folder[MAX_PATH];
-        const auto result = SHGetFolderPathW(nullptr, CSIDL_COMMON_APPDATA, nullptr, 0, folder);
-        if (FAILED(result))
-            throw std::system_error(result, std::system_category(), "locate common application data");
-        const auto directory = std::filesystem::path(folder) / L"LogWeaver";
+        const auto directory = platform::system_paths().data_dir;
         std::filesystem::create_directories(directory);
         return directory / filename;
     }

@@ -32,6 +32,12 @@ set(LOGWEAVER_PLATFORM_SOURCES
         src/platform/mappedfile.hpp
         src/platform/namedmutex.hpp
         src/platform/mutexname.hpp
+        src/platform/paths.hpp
+        src/platform/paths.cpp
+        src/platform/process.hpp
+        src/platform/process.cpp
+        src/storage/config.hpp
+        src/storage/config.cpp
         src/storage/storage.hpp
         src/storage/storage.cpp
 )
@@ -57,14 +63,60 @@ else()
     message(FATAL_ERROR "Storage requires Windows, Linux or macOS")
 endif()
 
-add_library(logweaver_core STATIC
+add_library(logweaver_objects OBJECT
         ${LOGWEAVER_CORE_SOURCES}
         ${LOGWEAVER_PLATFORM_SOURCES}
 )
+set_target_properties(logweaver_objects PROPERTIES
+        POSITION_INDEPENDENT_CODE ON CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+target_link_libraries(logweaver_objects PRIVATE ${LOGWEAVER_PLATFORM_LIBRARIES})
 
+add_library(logweaver_core STATIC $<TARGET_OBJECTS:logweaver_objects>)
 target_link_libraries(logweaver_core PRIVATE ${LOGWEAVER_PLATFORM_LIBRARIES})
 
+include(GNUInstallDirs)
+add_library(logweaver_client
+        src/logger.cpp
+        $<TARGET_OBJECTS:logweaver_objects>
+)
+add_library(logweaver::client ALIAS logweaver_client)
+set_target_properties(logweaver_client PROPERTIES
+        OUTPUT_NAME logweaver EXPORT_NAME client
+        CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+target_include_directories(logweaver_client PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+target_compile_features(logweaver_client PUBLIC cxx_std_20)
+target_link_libraries(logweaver_client PRIVATE ${LOGWEAVER_PLATFORM_LIBRARIES})
+if(BUILD_SHARED_LIBS)
+    target_compile_definitions(logweaver_client PUBLIC LOGWEAVER_SHARED PRIVATE LOGWEAVER_BUILDING_CLIENT)
+    if(APPLE)
+        target_link_options(logweaver_client PRIVATE "LINKER:-exported_symbol,_logweaver_initialize"
+                "LINKER:-exported_symbol,_logweaver_write")
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        set(exports "${CMAKE_CURRENT_SOURCE_DIR}/src/platform/client.map")
+        target_link_options(logweaver_client PRIVATE "LINKER:--version-script=${exports}")
+        set_property(TARGET logweaver_client APPEND PROPERTY LINK_DEPENDS "${exports}")
+    endif()
+endif()
+
+install(TARGETS logweaver_client EXPORT logweaverTargets)
+install(DIRECTORY include/logweaver DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(EXPORT logweaverTargets NAMESPACE logweaver:: DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/logweaver)
+install(FILES cmake/logweaverConfig.cmake DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/logweaver)
+
 include(CTest)
+option(LOGWEAVER_BUILD_EXAMPLES "Build the C and C++ client examples" ${BUILD_TESTING})
+if(LOGWEAVER_BUILD_EXAMPLES OR BUILD_TESTING)
+    enable_language(C)
+endif()
+
+if(LOGWEAVER_BUILD_EXAMPLES)
+    add_executable(logweaver_example_c examples/logger.c)
+    target_link_libraries(logweaver_example_c PRIVATE logweaver::client)
+    add_executable(logweaver_example_cpp examples/logger.cpp)
+    target_link_libraries(logweaver_example_cpp PRIVATE logweaver::client)
+endif()
 
 if(BUILD_TESTING)
 
@@ -82,6 +134,7 @@ if(BUILD_TESTING)
             tests/ringbuffer/test_ringbuffer.cpp
             tests/ringbuffer/test_ringbuffers.cpp
             tests/ringbuffer/test_recordbatch.cpp
+            tests/storage/test_config.cpp
     )
 
     target_link_libraries(logweaver_tests PRIVATE
@@ -90,6 +143,10 @@ if(BUILD_TESTING)
     )
 
     gtest_discover_tests(logweaver_tests)
+
+    add_executable(logweaver_client_tests tests/client/test_logger.cpp tests/client/c_client.c)
+    target_link_libraries(logweaver_client_tests PRIVATE logweaver::client logweaver_core GTest::gtest)
+    gtest_discover_tests(logweaver_client_tests)
 
     # A custom main also runs the child processes used by these tests.
     add_executable(logweaver_mutex_tests

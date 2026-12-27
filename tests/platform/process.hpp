@@ -1,6 +1,8 @@
 // File: tests/platform/process.hpp
 #pragma once
 
+#include "../../src/platform/paths.hpp"
+
 #include <cstdlib>
 #include <string>
 #include <system_error>
@@ -11,9 +13,7 @@
 #else
 #include <cerrno>
 #include <pthread.h>
-#ifdef __APPLE__
-#include <mach-o/dyld.h>
-#else
+#ifdef __linux__
 #include <sys/syscall.h>
 #endif
 #include <sys/wait.h>
@@ -29,31 +29,22 @@ namespace logweaver::impl::test {
 
     public:
 
-        Child(const std::string& action, const std::string& name)
+        Child(const std::string& action, const std::string& name,
+              const std::filesystem::path& image = platform::executable_path())
         {
 #ifdef _WIN32
-            wchar_t path[32768];
-            if (!GetModuleFileNameW(nullptr, path, 32768))
-                throw std::system_error(GetLastError(), std::system_category());
             const auto args = " --child " + action + " " + name;
-            auto command = L"\"" + std::wstring(path) + L"\"" + std::wstring(args.begin(), args.end());
+            auto command = L"\"" + image.native() + L"\"" + std::wstring(args.begin(), args.end());
             STARTUPINFOW startup{};
             startup.cb = sizeof(startup);
             PROCESS_INFORMATION process{};
-            if (!CreateProcessW(path, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+            if (!CreateProcessW(image.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
                                 nullptr, nullptr, &startup, &process))
                 throw std::system_error(GetLastError(), std::system_category());
             CloseHandle(process.hThread);
             handle_ = process.hProcess;
 #else
-#ifdef __APPLE__
-            char executable[4096];
-            std::uint32_t length = sizeof(executable);
-            if (_NSGetExecutablePath(executable, &length))
-                throw std::runtime_error("Test executable path too long");
-#else
-            const char* executable = "/proc/self/exe";
-#endif
+            const auto executable = image.c_str();
             pid_ = fork();
             if (pid_ < 0)
                 throw std::system_error(errno, std::system_category());

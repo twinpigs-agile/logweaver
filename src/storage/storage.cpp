@@ -1,6 +1,8 @@
 // File: src/storage/storage.cpp
 #include "storage.hpp"
+#include "config.hpp"
 #include "../platform/clock.hpp"
+#include "../platform/paths.hpp"
 #include "../ringbuffer/storageformat.hpp"
 
 #include <array>
@@ -8,6 +10,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
 
 
 namespace logweaver::impl {
@@ -23,6 +26,7 @@ namespace logweaver::impl {
         namespace fs = std::filesystem;
         using NativeView = std::basic_string_view<fs::path::value_type>;
         constexpr auto staging_suffix = ".lw-init-";
+        constexpr auto data_filename = "events.lw";
 
         fs::path lock_path(fs::path path)
         {
@@ -172,6 +176,27 @@ namespace logweaver::impl {
 
     } // namespace
 
+    Storage Storage::open_default()
+    {
+        const auto paths = platform::resolve_paths();
+        fs::create_directories(paths.data_dir);
+        return Storage{CanonicalPath{canonical_path(paths.data_dir / data_filename),
+                                     paths.config_dir / "logweaver.conf"}, {}, std::nullopt};
+    }
+
+    Storage Storage::open_default(RingBuffers::Sizes sizes, std::optional<SeverityMapping> mapping)
+    {
+        const auto paths = platform::resolve_paths();
+        if (!sizes.empty())
+            fs::create_directories(paths.data_dir);
+        return Storage{paths.data_dir / data_filename, sizes, mapping};
+    }
+
+    Storage Storage::open_existing()
+    {
+        return Storage{platform::resolve_paths().data_dir / data_filename};
+    }
+
     Storage::Storage(const fs::path& path, RingBuffers::Sizes sizes, std::optional<SeverityMapping> mapping)
         : Storage(CanonicalPath{canonical_path(path)}, sizes, mapping)
     {}
@@ -187,6 +212,13 @@ namespace logweaver::impl {
         cleanup_staging(path.value);
         const auto clock = platform::sample_clock();
         if (!file_.open(path.value)) {
+            // Only the creator reads external settings. A concurrent opener
+            // sees the published partition under the same storage mutex.
+            if (!path.config_file.empty()) {
+                auto config = StorageConfig::load(path.config_file);
+                sizes_ = std::move(config.sizes);
+                mapping_ = config.mapping;
+            }
             if (sizes_.empty())
                 throw std::system_error(std::make_error_code(std::errc::no_such_file_or_directory),
                                         "open storage");
