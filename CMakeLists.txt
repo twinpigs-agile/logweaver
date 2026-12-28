@@ -105,6 +105,38 @@ install(DIRECTORY include/logweaver DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 install(EXPORT logweaverTargets NAMESPACE logweaver:: DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/logweaver)
 install(FILES cmake/logweaverConfig.cmake DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/logweaver)
 
+if(WIN32)
+    set(LOGWEAVER_HOST src/daemon/host_windows.cpp)
+else()
+    set(LOGWEAVER_HOST src/daemon/host_posix.cpp)
+endif()
+add_executable(logweaverd
+        src/daemon/main.cpp
+        src/daemon/application.cpp
+        src/daemon/host.hpp
+        ${LOGWEAVER_HOST})
+target_compile_definitions(logweaverd PRIVATE LOGWEAVER_VERSION="${PROJECT_VERSION}")
+target_link_libraries(logweaverd PRIVATE logweaver_core)
+if(APPLE)
+    # Older libc++ releases gate C++20 stop tokens behind this flag.
+    include(CheckCXXSourceCompiles)
+    check_cxx_source_compiles("#include <stop_token>
+        int main() { std::stop_source stop; stop.request_stop(); }" LOGWEAVER_HAS_STOP_TOKEN)
+    if(NOT LOGWEAVER_HAS_STOP_TOKEN)
+        target_compile_options(logweaverd PRIVATE -fexperimental-library)
+    endif()
+endif()
+install(TARGETS logweaverd RUNTIME_DEPENDENCY_SET daemon_runtime COMPONENT daemon EXCLUDE_FROM_ALL)
+if(MINGW)
+    # A Windows service cannot rely on the developer's PATH.
+    get_filename_component(LOGWEAVER_TOOLCHAIN_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    install(RUNTIME_DEPENDENCY_SET daemon_runtime
+            DIRECTORIES "${LOGWEAVER_TOOLCHAIN_BIN}"
+            PRE_INCLUDE_REGEXES "^lib(gcc_s_|stdc[+][+]|winpthread-)"
+            PRE_EXCLUDE_REGEXES ".*"
+            RUNTIME COMPONENT daemon EXCLUDE_FROM_ALL)
+endif()
+
 include(CTest)
 option(LOGWEAVER_BUILD_EXAMPLES "Build the C and C++ client examples" ${BUILD_TESTING})
 if(LOGWEAVER_BUILD_EXAMPLES OR BUILD_TESTING)
@@ -152,6 +184,18 @@ if(BUILD_TESTING)
         target_link_options(logweaver_client_tests PRIVATE "LINKER:--wrap=pthread_atfork")
     endif()
     gtest_discover_tests(logweaver_client_tests)
+
+    add_executable(logweaver_daemon_tests tests/daemon/test_daemon.cpp)
+    target_link_libraries(logweaver_daemon_tests PRIVATE logweaver_core GTest::gtest_main)
+    add_dependencies(logweaver_daemon_tests logweaverd)
+    if(WIN32)
+        add_executable(logweaver_noisy_host
+                src/daemon/main.cpp src/daemon/host_windows.cpp tests/daemon/noisy_application.cpp)
+        target_compile_definitions(logweaver_noisy_host PRIVATE LOGWEAVER_VERSION="${PROJECT_VERSION}")
+        target_link_libraries(logweaver_noisy_host PRIVATE logweaver_core)
+        add_dependencies(logweaver_daemon_tests logweaver_noisy_host)
+    endif()
+    gtest_discover_tests(logweaver_daemon_tests PROPERTIES TIMEOUT 30)
 
     # A custom main also runs the child processes used by these tests.
     add_executable(logweaver_mutex_tests

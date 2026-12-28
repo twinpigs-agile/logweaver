@@ -80,6 +80,65 @@ Only use regular `fork()` for prefork logging. Calls that bypass the
 registered handlers, such as `_Fork()` or a raw system call, cannot refresh
 the cached PID.
 
+## Running logweaverd
+
+The daemon runs one instance per storage. Opening storage must succeed.
+Lifecycle and failure diagnostics use system severity. If a diagnostic
+cannot be recorded, startup and graceful shutdown can still succeed.
+The daemon has no collector or network listener. Build and install the
+executable separately from the SDK.
+
+```sh
+cmake --build build/Debug --target logweaverd
+cmake --install build/Debug --component daemon --prefix build/daemon
+```
+
+Use the same [storage settings](src/storage/README.md) for every command.
+`LOGWEAVER_HOME` takes precedence over `LOGWEAVER_PORTABLE=1`, followed by
+system defaults. In portable mode, executables share a storage when they
+are in the same directory. Use an absolute home for services.
+
+| Command | Behavior |
+| --- | --- |
+| `logweaverd --foreground` | Run until stopped. Use this under systemd, launchd or a container supervisor. |
+| `logweaverd --daemon` | Launch in the background and wait for successful startup or failure. |
+| `logweaverd --status` | Check whether the selected instance is ready for control. |
+| `logweaverd --stop` | Request shutdown. A successful return means the request was sent. |
+| `logweaverd --help`, `logweaverd --version` | Print usage or version without opening storage. |
+
+Exit codes are 0 for success, 1 for startup or runtime failure, 2 for
+invalid arguments, 3 for no running instance and 4 for a duplicate launch.
+Without arguments the default is foreground, except when Windows starts
+the process as a service.
+
+On Linux and macOS, the background launcher detaches before opening storage.
+SIGINT, SIGTERM and the owner-only control FIFO request the same graceful
+shutdown. The system releases the instance lock on process death. Keep
+`events.lw.lw-daemon` and `events.lw.lw-daemon.stop` reserved beside the
+storage. The directory must support local file locks and FIFOs. Use the
+daemon account for control commands and protect the directory against
+replacement by untrusted users.
+
+Windows standalone mode supports Ctrl+C and Ctrl+Break. The background
+process runs without a console window and reports readiness or startup
+failure over a dedicated pipe. Standard output and error are redirected
+to NUL in the background process. The stop event uses the instance
+file's identity across sessions and the launching account's default ACL.
+For native service hosting, run these commands in an elevated Command
+Prompt, adjusting the absolute path. Register the executable without
+arguments so it can connect to the service controller.
+
+```bat
+sc.exe create LogWeaver binPath= "C:\LogWeaver\logweaverd.exe" start= demand
+sc.exe start LogWeaver
+sc.exe query LogWeaver
+sc.exe stop LogWeaver
+```
+
+The service account needs access to the selected data directory. The SCM
+service environment can differ from your interactive shell. For MinGW
+builds, deploy the compiler runtime DLLs installed alongside the executable.
+
 ## Build and install the client
 
 The client requires a C++20 compiler and native platform libraries. Tests
