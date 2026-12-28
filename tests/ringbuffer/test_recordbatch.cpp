@@ -90,6 +90,186 @@ namespace logweaver::impl {
     }
 
 
+    TEST_F(BatchTest, CursorOffsetsAndIndependentConsumersAcrossWrites)
+    {
+        const auto reader = *rings.buffer(1);
+        EXPECT_EQ(RingReader::iterator{}.offset(), invalid_offset);
+        EXPECT_EQ(reader.begin().offset(), invalid_offset);
+        EXPECT_EQ(reader.rend().offset(), invalid_offset);
+        EXPECT_EQ(reader.unread_count(ReadCursor{}), 0u);
+        EXPECT_EQ(reader.copy_after(ReadCursor{}, {}, 2).cursor, ReadCursor{});
+
+        const auto first = rings.write(1, {.message = "one"});
+        ASSERT_TRUE(first);
+        ASSERT_TRUE(rings.write(0, {}));
+        const auto second = rings.write(1, {.message = "three"});
+        ASSERT_TRUE(second);
+        const auto slow = reader.begin().cursor();
+        const auto fast = reader.rbegin().cursor();
+        EXPECT_EQ(slow, (ReadCursor{1, first.offset}));
+        EXPECT_EQ(fast, (ReadCursor{3, second.offset}));
+        EXPECT_EQ((++reader.begin()).offset(), reader.rbegin().offset());
+        EXPECT_EQ((++reader.rbegin()).offset(), reader.begin().offset());
+        EXPECT_EQ(reader.end().cursor(), ReadCursor{});
+        EXPECT_EQ(reader.unread_count(fast), 0u);
+        EXPECT_EQ(reader.copy_after(fast, output).cursor, fast);
+
+        ASSERT_TRUE(rings.write(0, {}));
+        ASSERT_TRUE(rings.write(1, {}));
+        ASSERT_TRUE(rings.write(1, {}));
+        EXPECT_EQ(reader.unread_count(slow), 3u);
+        EXPECT_EQ(reader.unread_count(fast), 2u);
+        EXPECT_EQ(reader.unread_count(4), 2u);
+        const auto reverse = reader.after(fast) | std::views::reverse;
+        EXPECT_TRUE(std::ranges::equal(reverse, Counters{6, 5}, {}, &Record::counter));
+        const auto page = reader.copy_after(slow, output, 1);
+        ASSERT_TRUE(page);
+        EXPECT_EQ(page.cursor, fast);
+        EXPECT_TRUE(page.more);
+        EXPECT_EQ(counters(RecordBatch{batch_bytes(page)}), Counters{3});
+        const auto rest = reader.copy_after(fast, output, 2);
+        ASSERT_TRUE(rest);
+        EXPECT_FALSE(rest.more);
+        EXPECT_EQ(rest.cursor, reader.rbegin().cursor());
+        EXPECT_EQ(counters(RecordBatch{batch_bytes(rest)}), (Counters{5, 6}));
+        EXPECT_EQ(reader.unread_count(slow), 3u);
+    }
+
+
+    TEST_F(BatchTest, CursorSurvivesWrapThenFallsBackAfterEviction)
+    {
+        const auto reader = *rings.buffer(1);
+        for (int i = 0; i < 5; ++i)
+            ASSERT_TRUE(rings.write(1, {}));
+        const auto saved = reader.rbegin().cursor();
+        for (int i = 0; i < 3; ++i)
+            ASSERT_TRUE(rings.write(1, {}));
+        const auto before = memory;
+        for (const auto offset : {saved.offset, invalid_offset, maximum - 1, offset_t{1},
+                                  reader.begin().offset(), reader.rbegin().offset()}) {
+            SCOPED_TRACE(offset);
+            const ReadCursor cursor{saved.counter, offset};
+            ASSERT_EQ(reader.unread_count(cursor), 3u);
+            EXPECT_TRUE(std::ranges::equal(reader.after(cursor), Counters{6, 7, 8}, {}, &Record::counter));
+            const auto first = reader.copy_after(cursor, output, 2);
+            ASSERT_TRUE(first);
+            EXPECT_EQ(first.cursor, (ReadCursor{7, 0}));
+            EXPECT_TRUE(first.more);
+            EXPECT_EQ(counters(RecordBatch{batch_bytes(first)}), (Counters{6, 7}));
+            const auto second = reader.copy_after(first.cursor, output);
+            EXPECT_EQ(second.cursor, reader.rbegin().cursor());
+            EXPECT_FALSE(second.more);
+        }
+        EXPECT_EQ(memory, before);
+
+        for (int i = 0; i < 4; ++i)
+            ASSERT_TRUE(rings.write(1, {}));
+        EXPECT_EQ(reader.unread_count(saved), 6u);
+        EXPECT_TRUE(std::ranges::equal(reader.after(saved), reader, {}, &Record::counter, &Record::counter));
+        const auto resumed = reader.copy_after(saved, output, 2);
+        ASSERT_TRUE(resumed);
+        EXPECT_EQ(counters(RecordBatch{batch_bytes(resumed)}), (Counters{7, 8}));
+        EXPECT_EQ(resumed.cursor, (ReadCursor{8, length}));
+    }
+
+
+    TEST_F(BatchTest, RecordAndByteLimitsPreserveLastCompleteCursor)
+    {
+        const auto reader = *rings.buffer(1);
+        ASSERT_TRUE(rings.write(1, {}));
+        const auto saved = reader.begin().cursor();
+        ASSERT_TRUE(rings.write(1, {.message = "abc"}));
+        ASSERT_TRUE(rings.write(1, {.message = "longer"}));
+        const auto second = reader.after(saved).begin().cursor();
+        for (const auto cursor : {saved, ReadCursor{saved.counter}}) {
+            const auto zero = reader.copy_after(cursor, {}, 0);
+            EXPECT_TRUE(zero);
+            EXPECT_TRUE(zero.more);
+            EXPECT_EQ(zero.cursor, cursor);
+            EXPECT_EQ(zero.bytes, 0u);
+            EXPECT_EQ(zero.required_bytes, 0u);
+            const auto small = reader.copy_after(cursor, MutableBlob{output}.first(length + 2), 1);
+            EXPECT_EQ(small.error, RingError::buffer_too_small);
+            EXPECT_EQ(small.required_bytes, length + 3);
+            EXPECT_EQ(small.cursor, cursor);
+            EXPECT_EQ(small.last_counter, 0u);
+            EXPECT_TRUE(small.more);
+            const auto retry = reader.copy_after(small.cursor, MutableBlob{output}.first(small.required_bytes), 2);
+            ASSERT_TRUE(retry);
+            EXPECT_EQ(retry.bytes, length + 3);
+            EXPECT_EQ(retry.required_bytes, 0u);
+            EXPECT_EQ(retry.cursor, second);
+            EXPECT_TRUE(retry.more);
+            const auto overlap = reader.copy_after(cursor, memory, 2);
+            EXPECT_EQ(overlap.error, RingError::overlapping_source);
+            EXPECT_EQ(overlap.cursor, cursor);
+            const auto partial = reader.copy_after(cursor, MutableBlob{output}.first(2 * length + 8), 2);
+            EXPECT_TRUE(partial);
+            EXPECT_EQ(partial.bytes, length + 3);
+            EXPECT_EQ(partial.required_bytes, 0u);
+            EXPECT_EQ(partial.cursor, second);
+            EXPECT_TRUE(partial.more);
+            EXPECT_EQ(output[partial.bytes], guard);
+            const auto all = reader.copy_after(cursor, output, 2);
+            EXPECT_EQ(all.cursor, reader.rbegin().cursor());
+            EXPECT_EQ(all.records, 2u);
+            EXPECT_FALSE(all.more);
+            EXPECT_FALSE(reader.copy_after(all.cursor, {}, 0).more);
+            std::ranges::fill(output, guard);
+        }
+    }
+
+
+    TEST_F(BatchTest, RecoveryRemovesConsecutiveRecordsIncludingCachedPosition)
+    {
+        const auto reader = *rings.buffer(1);
+        for (int i = 0; i < 6; ++i)
+            ASSERT_TRUE(rings.write(1, {}));
+        const auto saved = std::ranges::next(reader.begin(), 2).cursor();
+        const auto live = reader.begin().cursor();
+        auto data = fixture::records(fixture::ring(MutableBlob{memory}, sizes, 1));
+        for (auto i : {1u, 2u, 3u})
+            data[i * length + RecordHeader::Layout::offset<&RecordHeader::crc>()] ^= std::byte{1};
+        ASSERT_TRUE(rings.repair());
+        ASSERT_EQ(reader.validate(), RingError::none);
+        for (const auto cursor : {saved, live}) {
+            EXPECT_EQ(reader.unread_count(cursor), 2u);
+            EXPECT_TRUE(std::ranges::equal(reader.after(cursor), Counters{5, 6}, {}, &Record::counter));
+            const auto page = reader.copy_after(cursor, output, 1);
+            ASSERT_TRUE(page);
+            EXPECT_EQ(page.cursor, (ReadCursor{5, 4 * length}));
+            EXPECT_TRUE(page.more);
+            EXPECT_EQ(RecordBatch{batch_bytes(page)}.validate(), RingError::none);
+        }
+    }
+
+
+    TEST_F(BatchTest, CorruptionAfterValidCursorReportsOnlyCopiedPrefix)
+    {
+        const auto reader = *rings.buffer(1);
+        for (int i = 0; i < 6; ++i)
+            ASSERT_TRUE(rings.write(1, {}));
+        const auto cursor = (++reader.begin()).cursor();
+        auto data = fixture::records(fixture::ring(MutableBlob{memory}, sizes, 1));
+        ASSERT_TRUE(update_prev(data.subspan(4 * length), invalid_offset));
+        const auto before = memory;
+        const auto page = reader.copy_after(cursor, output, 2);
+        ASSERT_TRUE(page);
+        EXPECT_TRUE(page.more);
+        EXPECT_EQ(page.cursor, (ReadCursor{4, 3 * length}));
+        const auto partial = reader.copy_after(cursor, output);
+        EXPECT_EQ(partial.error, RingError::corrupted_link);
+        EXPECT_EQ(partial.cursor, page.cursor);
+        EXPECT_EQ(partial.records, 2u);
+        EXPECT_EQ(counters(RecordBatch{batch_bytes(partial)}), (Counters{3, 4}));
+        const auto failed = reader.copy_after(page.cursor, output);
+        EXPECT_EQ(failed.error, RingError::corrupted_link);
+        EXPECT_EQ(failed.cursor, page.cursor);
+        EXPECT_FALSE(reader.unread_count(page.cursor));
+        EXPECT_EQ(before, memory);
+    }
+
+
     TEST_F(BatchTest, CopyAndValidateByCounterWhenTimestampsMoveBackwards)
     {
         ASSERT_TRUE(rings.write(1, {.time_base = maximum, .monotonic_ns = maximum}));
@@ -135,6 +315,7 @@ namespace logweaver::impl {
             const auto result = reader.copy_after(0, destination);
             const auto count = std::ranges::upper_bound(ends, size) - ends.begin() - 1;
             EXPECT_EQ(result.error, count ? RingError::none : RingError::buffer_too_small);
+            EXPECT_EQ(result.required_bytes, count ? 0u : ends[1]);
             EXPECT_EQ(result.records, count);
             ASSERT_EQ(result.bytes, ends[count]);
             EXPECT_EQ(result.last_counter, numbers[count]);
@@ -356,6 +537,65 @@ namespace logweaver::impl {
         EXPECT_FALSE(result.more);
         EXPECT_EQ(counters(RecordBatch{batch_bytes(result)}), Counters{maximum});
         EXPECT_EQ(reader.copy_after(maximum, output).records, 0u);
+        EXPECT_EQ(result.cursor, (ReadCursor{maximum, 0}));
+        EXPECT_EQ(reader.unread_count(result.cursor), 0u);
+        EXPECT_TRUE(reader.after(result.cursor).empty());
+        EXPECT_EQ(reader.copy_after(result.cursor, output, 1).cursor, result.cursor);
+    }
+
+
+    TEST_F(BatchTest, RandomizedIncrementalConsumersMatchSurvivingRecords)
+    {
+        constexpr std::uint32_t seed = 834973;
+        std::mt19937 random{seed};
+        const auto reader = *rings.buffer(1);
+        std::array<ReadCursor, 3> consumers{};
+        for (int i = 0; i < 3000; ++i) {
+            SCOPED_TRACE(::testing::Message() << "seed=" << seed << ", step=" << i);
+            if (random() % 4 == 0)
+                ASSERT_TRUE(rings.write(0, {}));
+            else {
+                const std::string text(random() % 70, 'x');
+                ASSERT_TRUE(rings.write(1, {.message = text}));
+            }
+            auto& cursor = consumers[random() % consumers.size()];
+            auto request = cursor;
+            if (random() % 5 == 0)
+                request.offset = random() % reader.capacity();
+            const auto limit = random() % 7;
+            const auto bytes = random() % output.size();
+            auto expected = request;
+            Memory packed;
+            Counters unread;
+            std::size_t copied{};
+            for (auto it = reader.begin(); it != reader.end(); ++it) {
+                const auto record = *it;
+                if (record.counter() <= request.counter)
+                    continue;
+                unread.push_back(record.counter());
+                if (copied + 1 != unread.size() || copied == limit || record.size() > bytes - packed.size())
+                    continue;
+                const auto raw = record.raw();
+                packed.insert(packed.end(), raw.begin(), raw.end());
+                expected = it.cursor();
+                ++copied;
+            }
+
+            ASSERT_EQ(reader.unread_count(request), unread.size());
+            ASSERT_TRUE(std::ranges::equal(reader.after(request), unread, {}, &Record::counter));
+            ASSERT_TRUE(std::ranges::equal(reader.after(request) | std::views::reverse,
+                                           unread | std::views::reverse, {}, &Record::counter));
+            const auto page = reader.copy_after(request, MutableBlob{output}.first(bytes), limit);
+            EXPECT_EQ(page.error, limit && !copied && !unread.empty()
+                                  ? RingError::buffer_too_small : RingError::none);
+            EXPECT_EQ(page.cursor, expected);
+            EXPECT_EQ(page.last_counter, copied ? expected.counter : 0);
+            EXPECT_EQ(page.more, copied < unread.size());
+            ASSERT_EQ(page.records, copied);
+            ASSERT_EQ(page.bytes, packed.size());
+            EXPECT_TRUE(std::ranges::equal(batch_bytes(page), packed));
+            cursor = page.cursor;
+        }
     }
 
 

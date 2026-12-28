@@ -29,7 +29,7 @@ namespace logweaver::impl {
 
     template<bool Reverse>
     void RingReader::BasicIterator<Reverse>::seek(
-        offset_t target, std::uint64_t index
+        offset_t target, std::int64_t index
     ) noexcept
     {
 #ifdef LOGWEAVER_FAULT_INJECTION
@@ -45,10 +45,27 @@ namespace logweaver::impl {
 
         const auto first = state_field<&RingState::first>();
         const auto last = state_field<&RingState::last>();
-        const auto count = state_field<&RingState::count>();
+        // The state limits count to capacity / RecordHeader::serialized_size.
+        const auto count = static_cast<std::int64_t>(state_field<&RingState::count>());
+
+        if (relative_) {
+            // An interior checkpoint has at least one record on each side.
+            // Bound movement in either direction without scanning for its
+            // ordinal. At a known endpoint the exact ordinal is available.
+            if (count < 3 || index < 2 - count || index > count - 2 ||
+                (target == first && index >= 0) || (target == last && index <= 0) ||
+                (index == 2 - count && target != first) || (index == count - 2 && target != last)) {
+                fail(RingError::corrupted_link);
+                return;
+            }
+            if (target == first || target == last) {
+                relative_ = false;
+                index = target == first ? 0 : count - 1;
+            }
+        }
 
         if (!ring.valid_links(target, *record) || (count > 1 && record->next() == target) ||
-            (target == first) != (index == 0) || (target == last) != (index + 1 == count) ||
+            (!relative_ && ((target == first) != (index == 0) || (target == last) != (index + 1 == count))) ||
             (target == first && record->prev() != last) ||
             (target == last && record->next() != first)) {
             fail(RingError::corrupted_link);
@@ -61,25 +78,32 @@ namespace logweaver::impl {
 
 
     template<bool Reverse>
-    template<bool Newest>
-    void RingReader::BasicIterator<Reverse>::open() noexcept
+    bool RingReader::BasicIterator<Reverse>::select_state() noexcept
     {
         if (state_slot_ == RingHeader::state_count) {
             const auto state = RingBuffer{memory_}.state();
             if (!state || state->pending()) {
                 fail(state ? RingError::recovery_required : RingError::invalid_state);
-                return;
+                return false;
             }
 
             state_slot_ = static_cast<std::uint8_t>(state->generation % RingHeader::state_count);
         }
 
-        const auto count = state_field<&RingState::count>();
-        if (count == 0)
+        return state_field<&RingState::count>() != 0;
+    }
+
+
+    template<bool Reverse>
+    template<bool Newest>
+    void RingReader::BasicIterator<Reverse>::open() noexcept
+    {
+        if (!select_state())
             return;
 
+        relative_ = false;
         if constexpr (Newest)
-            seek(state_field<&RingState::last>(), count - 1);
+            seek(state_field<&RingState::last>(), static_cast<std::int64_t>(state_field<&RingState::count>()) - 1);
         else
             seek(state_field<&RingState::first>(), 0);
     }
@@ -88,7 +112,16 @@ namespace logweaver::impl {
     template<bool Reverse>
     offset_t RingReader::BasicIterator<Reverse>::offset() const noexcept
     {
+        if (current_.empty())
+            return invalid_offset;
         return static_cast<offset_t>(current_.data() - RingBuffer{memory_}.data().data());
+    }
+
+
+    template<bool Reverse>
+    ReadCursor RingReader::BasicIterator<Reverse>::cursor() const noexcept
+    {
+        return current_.empty() ? ReadCursor{} : ReadCursor{Record{current_}.counter(), offset()};
     }
 
 
@@ -96,12 +129,12 @@ namespace logweaver::impl {
     template<bool Older>
     void RingReader::BasicIterator<Reverse>::step() noexcept
     {
-        if ((Older && index_ == 0) || (!Older && index_ + 1 == state_field<&RingState::count>())) {
+        const auto previous = offset();
+        if (previous == state_field<Older ? &RingState::first : &RingState::last>()) {
             current_ = {};
             return;
         }
 
-        const auto previous = offset();
         const Record record{current_};
         seek(Older ? record.prev() : record.next(), Older ? index_ - 1 : index_ + 1);
         if (current_.empty())
@@ -204,22 +237,145 @@ namespace logweaver::impl {
     }
 
 
+    std::optional<RingReader::iterator> RingReader::resume(ReadCursor cursor) const noexcept
+    {
+        if (!cursor.counter || cursor.offset == invalid_offset)
+            return std::nullopt;
+
+        auto it = end();
+        if (!it.select_state())
+            return it;
+
+        const auto first = it.state_field<&RingState::first>();
+        const auto last = it.state_field<&RingState::last>();
+        if (cursor.offset == last) {
+            it.open<true>();
+        } else {
+            // An evicted record's bytes can even reappear inside a new payload.
+            // Only consider interior positions in the live circular interval.
+            it.open<false>();
+            if (it.current_.empty())
+                return std::nullopt;
+            const auto oldest = Record{it.current_}.counter();
+            if (cursor.counter < oldest)
+                return it;
+            if (cursor.counter > oldest) {
+                const bool inside = first < last ? first < cursor.offset && cursor.offset < last
+                    : first < cursor.offset || cursor.offset < last;
+                if (!inside || first == last)
+                    return std::nullopt;
+                it.relative_ = true;
+                it.seek(cursor.offset, 0);
+            }
+        }
+
+        if (it.current_.empty() || Record{it.current_}.counter() != cursor.counter)
+            return std::nullopt;
+
+        // Recovery can leave a readable header in a hole. Verify that the
+        // successor still points back to this position before trusting it.
+        it.step<false>();
+        if (it.error() != RingError::none)
+            return std::nullopt;
+        return it;
+    }
+
+
+    std::ranges::subrange<RingReader::iterator> RingReader::after(ReadCursor cursor) const noexcept
+    {
+        if (const auto start = resume(cursor))
+            return {*start, end()};
+        return after(cursor.counter);
+    }
+
+
+    std::optional<std::uint64_t> RingReader::unread_count(ReadCursor cursor) const noexcept
+    {
+        if (!cursor.counter)
+            return count();
+
+        auto probe = end();
+        probe.open<true>();
+        if (probe.error() != RingError::none)
+            return std::nullopt;
+        if (probe.current_.empty() || Record{probe.current_}.counter() <= cursor.counter)
+            return 0;
+
+        // No ordinal is stored in a record. Count links, not global counter
+        // differences. Prefer the nearer end by physical distance when hinted.
+        const auto total = probe.state_field<&RingState::count>();
+        if (total == 1)
+            return 1;
+
+        // An evicted checkpoint can point anywhere, including near the
+        // tail after wraparound. Recognize an entirely unread ring in O(1).
+        auto head = probe;
+        head.open<false>();
+        if (!head.current_.empty() && Record{head.current_}.counter() > cursor.counter)
+            return total;
+
+        const auto first = probe.state_field<&RingState::first>();
+        const auto distance = [&](offset_t offset) {
+            return offset >= first ? offset - first : capacity() - first + offset;
+        };
+        if (!head.current_.empty() && distance(cursor.offset) < distance(probe.offset()) / 2) {
+            while (!head.current_.empty() && Record{head.current_}.counter() <= cursor.counter)
+                head.step<false>();
+            if (head.error() != RingError::none || head.current_.empty())
+                return std::nullopt;
+            return total - static_cast<std::uint64_t>(head.index_);
+        }
+
+        std::uint64_t unread{};
+        do {
+            ++unread;
+            probe.step<true>();
+        } while (!probe.current_.empty() && Record{probe.current_}.counter() > cursor.counter);
+        if (probe.error() != RingError::none)
+            return std::nullopt;
+        return unread;
+    }
+
+
     CopyResult RingReader::copy_after(counter_t counter, MutableBlob destination) const noexcept
     {
-        if (overlaps(ring_.buffer_, destination))
-            return {.error = RingError::overlapping_source};
+        return copy_after(ReadCursor{counter}, destination);
+    }
 
+
+    CopyResult RingReader::copy_after(
+        ReadCursor cursor, MutableBlob destination, std::size_t max_records
+    ) const noexcept
+    {
+        if (overlaps(ring_.buffer_, destination))
+            return {.error = RingError::overlapping_source, .cursor = cursor};
+
+        const auto start = max_records ? resume(cursor) : std::nullopt;
+        auto result = start ? copy_from(*start, destination, max_records)
+                            : copy_by_counter(cursor.counter, destination, max_records);
+        if (!result.records)
+            result.cursor = cursor;
+        return result;
+    }
+
+
+    CopyResult RingReader::copy_by_counter(
+        counter_t counter, MutableBlob destination, std::size_t max_records
+    ) const noexcept
+    {
         if (!counter)
-            return copy_from(begin(), destination);
+            return copy_from(begin(), destination, max_records);
 
         auto probe = end();
         probe.open<true>();
         if (probe.current_.empty())
             return {.error = probe.error()};
 
-        const auto newest = Record{probe.current_}.counter();
-        if (newest <= counter)
+        const auto newest = probe.cursor();
+        if (newest.counter <= counter)
             return {};
+        if (!max_records)
+            return {.more = true};
 
         // Prepend records to the older run. At the first wrap or hole,
         // save the completed run so it can be copied second.
@@ -236,7 +392,7 @@ namespace logweaver::impl {
         auto space = destination.size();
         do {
             const auto bytes = probe.current_;
-            if (bytes.size() > space) {
+            if (records >= max_records || bytes.size() > space) {
                 direct = false;
                 if (front.current_.empty() && front.error() == RingError::none) {
                     front = probe;
@@ -244,7 +400,7 @@ namespace logweaver::impl {
                 }
                 if (!front.current_.empty()) {
                     if (Record{front.current_}.counter() > counter)
-                        return copy_from(front, destination);
+                        return copy_from(front, destination, max_records);
                     front.step<false>();
                 }
                 space = 0;
@@ -275,18 +431,21 @@ namespace logweaver::impl {
             return {.error = probe.error()};
 
         if (!direct)
-            return copy_from(start, destination);
+            return copy_from(start, destination, max_records);
 
         store_bytes(destination.data(), older.data(), older.size());
         if (!newer.empty())
             store_bytes(destination.data() + older.size(), newer.data(), newer.size());
 
-        return {.bytes = older.size() + newer.size(), .records = records, .last_counter = newest};
+        return {.bytes = older.size() + newer.size(), .records = records,
+                .last_counter = newest.counter, .cursor = newest};
     }
 
 
-    CopyResult RingReader::copy_from(iterator it, MutableBlob destination) const noexcept
+    CopyResult RingReader::copy_from(iterator it, MutableBlob destination, std::size_t max_records) const noexcept
     {
+        if (!max_records)
+            return {.error = it.error(), .more = !it.current_.empty()};
         // Accumulate only complete records. Flush at a hole, physical wrap,
         // destination limit or the end of the structurally readable prefix.
         CopyResult result;
@@ -304,8 +463,10 @@ namespace logweaver::impl {
             const auto bytes = it.current_;
             if (bytes.size() > destination.size() - result.bytes - length) {
                 result.more = true;
-                if (!result.records)
+                if (!result.records) {
                     result.error = RingError::buffer_too_small;
+                    result.required_bytes = bytes.size();
+                }
                 break;
             }
 
@@ -315,12 +476,13 @@ namespace logweaver::impl {
                 run = bytes.data();
             length += bytes.size();
             ++result.records;
-            result.last_counter = Record{bytes}.counter();
+            result.cursor = it.cursor();
+            result.last_counter = result.cursor.counter;
 
-            // No further record can fit. seek() already checked the ordinal
-            // against the tail, so no lookahead is needed to report more.
-            if (destination.size() - result.bytes - length < RecordHeader::serialized_size) {
-                result.more = it.index_ + 1 < it.state_field<&RingState::count>();
+            // The checked tail offset avoids a speculative read past either limit.
+            if (result.records == max_records ||
+                destination.size() - result.bytes - length < RecordHeader::serialized_size) {
+                result.more = result.cursor.offset != it.state_field<&RingState::last>();
                 break;
             }
             it.step<false>();

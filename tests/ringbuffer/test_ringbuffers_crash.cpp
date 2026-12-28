@@ -228,6 +228,78 @@ namespace logweaver::impl {
     }
 
 
+    TEST(CollectionCopyTest, CachedPositionSkipsBacklogAndStopsAtRecordLimit)
+    {
+        constexpr auto length = RecordHeader::serialized_size;
+        constexpr std::array<std::uint64_t, 1> partition{RingHeader::serialized_size + 128 * length};
+        Memory memory(*RingBuffers::required_size(partition));
+        RingBuffers rings{memory};
+        ASSERT_EQ(rings.initialize(partition, fixture::metadata), RingError::none);
+        const auto reader = *rings.buffer(0);
+        for (int i = 0; i < 127; ++i)
+            ASSERT_TRUE(rings.write(0, {}));
+        const auto checkpoint = reader.rbegin().cursor();
+        for (int i = 0; i < 64; ++i)
+            ASSERT_TRUE(rings.write(0, {}));
+
+        Memory output(reader.capacity());
+        const auto before = iterator_seeks;
+        watched = fixture::records(fixture::ring(MutableBlob{memory}, partition, 0));
+        payload_checks = 0;
+        CopyResult result;
+        const auto writes = capture(output, [&] { result = reader.copy_after(checkpoint, output, 3); });
+        watched = {};
+        EXPECT_EQ(payload_checks, 0u);
+        EXPECT_LE(iterator_seeks - before, 5u); // Head, checkpoint and three copied records.
+        ASSERT_TRUE(result);
+        EXPECT_EQ(result.records, 3u);
+        EXPECT_EQ(result.cursor, (ReadCursor{130, length}));
+        EXPECT_TRUE(result.more);
+        EXPECT_EQ(writes.size(), 3 * length);
+        EXPECT_EQ(store_count(), 2u);
+        EXPECT_EQ(reader.unread_count(result.cursor), 61u);
+        const auto next = capture(output, [&] { result = reader.copy_after(result.cursor, output, 3); });
+        EXPECT_EQ(next.size(), 3 * length);
+        EXPECT_EQ(store_count(), 1u);
+        EXPECT_EQ(result.last_counter, 133u);
+    }
+
+
+    TEST(CollectionCopyTest, InterruptedRepairNeverResumesInsideDiscardedChain)
+    {
+        constexpr auto length = RecordHeader::serialized_size;
+        constexpr std::array<std::uint64_t, 1> partition{RingHeader::serialized_size + 7 * length};
+        Memory memory(*RingBuffers::required_size(partition));
+        RingBuffers rings{memory};
+        ASSERT_EQ(rings.initialize(partition, fixture::metadata), RingError::none);
+        for (int i = 0; i < 7; ++i)
+            ASSERT_TRUE(rings.write(0, {}));
+        const ReadCursor saved{3, 2 * length};
+        auto data = fixture::records(fixture::ring(MutableBlob{memory}, partition, 0));
+        for (auto index : {1u, 2u, 3u})
+            data[index * length + RecordHeader::Layout::offset<&RecordHeader::crc>()] ^= std::byte{1};
+        const auto before = memory;
+        const auto writes = capture(memory, [&] { ASSERT_TRUE(rings.repair()); });
+        ASSERT_FALSE(writes.empty());
+        replay_crashes(before, writes, [&](Blob snapshot, std::size_t step) {
+            SCOPED_TRACE(step);
+            Memory copy(snapshot.begin(), snapshot.end());
+            RingBuffers restored{copy};
+            ASSERT_TRUE(restored.repair());
+            ASSERT_EQ(restored.validate(), RingError::none);
+            const auto reader = restored.buffer(0);
+            ASSERT_TRUE(reader);
+            ASSERT_EQ(reader->count(), 4u);
+            ASSERT_EQ(reader->unread_count(saved), 3u);
+            std::array<std::byte, length> output{};
+            const auto page = reader->copy_after(saved, output, 1);
+            ASSERT_TRUE(page);
+            EXPECT_EQ(page.cursor, (ReadCursor{5, 4 * length}));
+            EXPECT_EQ(RecordBatch{output}.validate(), RingError::none);
+        });
+    }
+
+
     TEST(CollectionCopyTest, TwoRunsSeparatedByHoleAtExactCapacity)
     {
         constexpr auto length = RecordHeader::serialized_size;

@@ -113,6 +113,8 @@ endif()
 add_executable(logweaverd
         src/daemon/main.cpp
         src/daemon/application.cpp
+        src/daemon/batchqueue.cpp
+        src/daemon/batchqueue.hpp
         src/daemon/host.hpp
         ${LOGWEAVER_HOST})
 target_compile_definitions(logweaverd PRIVATE LOGWEAVER_VERSION="${PROJECT_VERSION}")
@@ -185,7 +187,13 @@ if(BUILD_TESTING)
     endif()
     gtest_discover_tests(logweaver_client_tests)
 
-    add_executable(logweaver_daemon_tests tests/daemon/test_daemon.cpp)
+    add_executable(logweaver_daemon_tests
+            tests/daemon/test_daemon.cpp
+            tests/daemon/test_batchqueue.cpp
+            src/daemon/batchqueue.cpp)
+    if(APPLE AND NOT LOGWEAVER_HAS_STOP_TOKEN)
+        target_compile_options(logweaver_daemon_tests PRIVATE -fexperimental-library)
+    endif()
     target_link_libraries(logweaver_daemon_tests PRIVATE logweaver_core GTest::gtest_main)
     add_dependencies(logweaver_daemon_tests logweaverd)
     if(WIN32)

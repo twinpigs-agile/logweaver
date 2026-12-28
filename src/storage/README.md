@@ -42,6 +42,48 @@ borrow mapped bytes and must stay inside the guard. For longer processing,
 use `copy_after` under the guard and inspect the caller-owned batch afterwards.
 Do not reinitialize a live collection through the guard.
 
+## Incremental reads
+
+Keep a separate `ReadCursor` per consumer, storage UUID and ring. Start with
+`ReadCursor{}`. Both iterator directions expose `offset()` and `cursor()`.
+An offset is relative to the ring's record area and can be zero. A cursor
+contains no pointers, so it can outlive a lock, a writer update or a repair.
+Use `ReadCursor{counter}` when only the counter was saved.
+
+```cpp
+#include "storage.hpp"
+
+logweaver::impl::CopyResult read_page(
+    logweaver::impl::Storage& storage, std::size_t index,
+    logweaver::impl::ReadCursor cursor, std::span<std::byte> output,
+    std::size_t max_records)
+{
+    auto access = storage.lock();
+    const auto reader = access->buffer(index);
+    if (!reader)
+        return {.error = logweaver::impl::RingError::invalid_index, .cursor = cursor};
+    return reader->copy_after(cursor, output, max_records);
+}
+```
+
+Use `RecordBatch{output.first(result.bytes)}` after releasing the lock.
+Advance to `result.cursor` once the consumer accepts the complete copied
+prefix. An empty result leaves the cursor unchanged. A zero record limit
+only probes for more data. A positive limit with insufficient room for the
+first record reports `buffer_too_small`. In that case `required_bytes` is the
+full serialized size of that record, including its header. Otherwise it is
+zero. Grow the destination outside the storage lock and retry with the
+unchanged cursor. Intervening writes can evict that record, so check the new
+result again. A structural error can leave a readable prefix. Payload CRC
+verification belongs to the batch consumer.
+
+`reader.after(cursor)` borrows the ring and requires the lock throughout
+iteration. The counter is an exclusive lower bound even after eviction.
+A valid saved position allows constant-time resumption. A stale position
+falls back to counter search. `reader.unread_count(cursor)` counts surviving
+records, excluding gaps. It returns an empty optional on a failed search.
+Counting may walk the ring because record headers contain no ordinal.
+
 ## Opening the default storage
 
 `Storage::open_default()` opens `events.lw` in the selected data directory.

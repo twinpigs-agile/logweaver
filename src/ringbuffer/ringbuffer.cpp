@@ -943,6 +943,11 @@ namespace logweaver::impl {
                         return false;
 
                     if (!check_payload(*record)) {
+                        // Consecutive discarded records can still point to
+                        // each other. Retire their signatures so a saved
+                        // offset cannot resume into this hole. Only change
+                        // the byte we are skipping, never a later candidate.
+                        write_at(source, 0, std::uint8_t{});
                         ++position;
                         continue;
                     }

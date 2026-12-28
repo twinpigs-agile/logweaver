@@ -6,11 +6,22 @@
 #include "recordbatch.hpp"
 
 #include <iterator>
+#include <limits>
 #include <ranges>
 #include <span>
 
 
 namespace logweaver::impl {
+
+    // Consumer-owned position of the last processed record in one ring.
+    // The counter is authoritative. The offset is only a hint and may be
+    // omitted when restoring a checkpoint. Reset on storage replacement.
+    struct ReadCursor {
+        counter_t counter{};
+        offset_t offset{invalid_offset};
+
+        bool operator==(const ReadCursor&) const = default;
+    };
 
     struct CopyResult {
         RingError error{};
@@ -18,6 +29,8 @@ namespace logweaver::impl {
         std::size_t records{};
         counter_t last_counter{};
         bool more{};
+        ReadCursor cursor{}; // Unchanged if no complete record was copied.
+        std::size_t required_bytes{}; // Full first unread record size on buffer_too_small, zero otherwise.
 
         [[nodiscard]]
         explicit operator bool() const noexcept { return error == RingError::none; }
@@ -87,6 +100,14 @@ namespace logweaver::impl {
             [[nodiscard]]
             RingError error() const noexcept { return error_; }
 
+            // Relative to the ring data, like RecordPosition::offset.
+            // Singular, failed and past-the-end iterators have no offset.
+            [[nodiscard]]
+            offset_t offset() const noexcept;
+
+            [[nodiscard]]
+            ReadCursor cursor() const noexcept;
+
         private:
 
             friend class RingReader;
@@ -99,10 +120,8 @@ namespace logweaver::impl {
             template<bool Older>
             void step() noexcept;
 
-            void seek(offset_t offset, std::uint64_t index) noexcept;
-
-            [[nodiscard]]
-            offset_t offset() const noexcept;
+            void seek(offset_t offset, std::int64_t index) noexcept;
+            bool select_state() noexcept;
 
             template<auto Member>
             [[nodiscard]]
@@ -112,10 +131,11 @@ namespace logweaver::impl {
 
             MutableBlob memory_{};
             Blob current_{}; // Exact checked extent, empty at end.
-            std::uint64_t index_{}; // Zero-based position in increasing counter order.
+            std::int64_t index_{}; // Ordinal from the head, or displacement from a saved position.
             RingError error_{};
             // Index of the checked serialized state, or state_count for a fresh end.
             std::uint8_t state_slot_{RingHeader::state_count};
+            bool relative_{};
         };
 
         using iterator = BasicIterator<false>;
@@ -159,14 +179,33 @@ namespace logweaver::impl {
         [[nodiscard]]
         std::ranges::subrange<iterator> after(counter_t counter) const noexcept;
 
+        [[nodiscard]]
+        std::ranges::subrange<iterator> after(ReadCursor cursor) const noexcept;
+
+        // Number of surviving records strictly after the checkpoint. Counter
+        // gaps do not count. A failed boundary search returns nullopt.
+        [[nodiscard]]
+        std::optional<std::uint64_t> unread_count(ReadCursor cursor) const noexcept;
+
+        [[nodiscard]]
+        std::optional<std::uint64_t> unread_count(counter_t counter) const noexcept
+        {
+            return unread_count(ReadCursor{counter});
+        }
+
         // Copy complete records with greater counters in increasing order. The caller
         // excludes writes for this call and supplies separate storage.
         // bytes and records describe the copied prefix, even on corruption.
-        // last_counter is zero for an empty prefix. more indicates a space
-        // limit, with buffer_too_small if even the first record did not fit.
+        // last_counter is zero for an empty prefix. more indicates a byte or
+        // record limit, with buffer_too_small if the first record did not fit.
+        // A zero record limit is a successful probe and never writes bytes.
         // Check CRCs on RecordBatch{destination.first(result.bytes)} later.
         [[nodiscard]]
         CopyResult copy_after(counter_t counter, MutableBlob destination) const noexcept;
+
+        [[nodiscard]]
+        CopyResult copy_after(ReadCursor cursor, MutableBlob destination,
+                              std::size_t max_records = std::numeric_limits<std::size_t>::max()) const noexcept;
 
         [[nodiscard]]
         RingError validate() const noexcept { return ring_.validate(); }
@@ -228,7 +267,13 @@ namespace logweaver::impl {
         explicit RingReader(MutableBlob memory) noexcept : ring_(memory) {}
 
         [[nodiscard]]
-        CopyResult copy_from(iterator start, MutableBlob destination) const noexcept;
+        std::optional<iterator> resume(ReadCursor cursor) const noexcept;
+
+        [[nodiscard]]
+        CopyResult copy_by_counter(counter_t counter, MutableBlob destination, std::size_t max_records) const noexcept;
+
+        [[nodiscard]]
+        CopyResult copy_from(iterator start, MutableBlob destination, std::size_t max_records) const noexcept;
 
         RingBuffer ring_;
     };
