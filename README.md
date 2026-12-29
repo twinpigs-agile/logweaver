@@ -1,8 +1,21 @@
 # LogWeaver
 
-The C and C++20 clients write to the same local `events.lw` storage. The
-first write opens the file and creates it if needed. Call `initialize()`
-explicitly to check startup status before writing.
+LogWeaver is a local logging system for applications that run in multiple
+processes on Windows, Linux, and macOS. A lightweight C or C++20 client
+writes events to a shared memory-mapped file (`events.lw`). A separate
+daemon, `logweaverd`, periodically saves those events to SQLite. Applications
+can keep logging while the daemon is offline.
+
+One shared counter orders events across processes. Each severity level
+maps to a fixed-size ring buffer. By default, a burst of debug messages
+cannot displace errors because they use separate buffers. When a buffer
+fills, new events replace its oldest records, even if the daemon has not
+collected them yet.
+
+## Writing your first event
+
+The first write opens `events.lw` and creates it if needed. Call
+`initialize()` explicitly to check startup status before writing.
 
 ```cpp
 #include <logweaver/logger.hpp>
