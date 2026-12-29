@@ -1,3 +1,6 @@
+[requires]
+sqlite3/3.53.4
+
 [test_requires]
 gtest/1.18.0
 

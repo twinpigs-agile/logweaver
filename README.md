@@ -85,13 +85,21 @@ the cached PID.
 The daemon runs one instance per storage. Opening storage must succeed.
 Lifecycle and failure diagnostics use system severity. If a diagnostic
 cannot be recorded, startup and graceful shutdown can still succeed.
-The daemon has no collector or network listener. Build and install the
-executable separately from the SDK.
+The main loop does not yet run collection or open any SQLite files.
+The daemon and its tests use SQLite from Conan. The client has no SQLite
+dependency. With a C++20 Conan profile and Ninja, build the daemon from
+the source directory.
 
 ```sh
-cmake --build build/Debug --target logweaverd
+conan install . -s build_type=Debug --build=missing
+cmake --preset conan-debug
+cmake --build --preset conan-debug --target logweaverd
 cmake --install build/Debug --component daemon --prefix build/daemon
 ```
+
+For the supplied Windows MinGW 15 profile, use
+`conan install . -pr:h ./profiles/mingw15 -pr:b ./profiles/mingw15 --build=missing`
+as the first command.
 
 Use the same [storage settings](src/storage/README.md) for every command.
 `LOGWEAVER_HOME` takes precedence over `LOGWEAVER_PORTABLE=1`, followed by
@@ -139,6 +147,31 @@ The service account needs access to the selected data directory. The SCM
 service environment can differ from your interactive shell. For MinGW
 builds, deploy the compiler runtime DLLs installed alongside the executable.
 
+## SQLite event storage
+
+The internal [SQLiteDatabase](src/daemon/sqlitedatabase.hpp) accepts a
+directory and optional `SQLiteSettings`. It keeps up to 16 daily connections
+by default, closing the least recently used first. A file also closes after
+more than 1000 other events without a use. Set `max_open_databases` and
+`max_idle_events` to change these limits. The metadata connection is separate.
+
+Each event goes to the UTC date of `time_base + monotonic_ns`, in nanoseconds
+since the Unix epoch. The `events` table in each `YYYY-MM-DD.db` has a primary
+key on `(storage_id, counter)` and an index on `utc_ns`. Retries use the
+immutable timestamps of the original records. The UUID is a 16-byte blob,
+high half first, both halves big-endian. Text fields retain their original
+byte lengths, including embedded zeros. Attachments use a BLOB column.
+
+Unsigned values that fit a signed 64-bit SQLite INTEGER use that representation.
+Larger values use 20-digit, zero-padded decimal text in STRICT ANY columns.
+This preserves numeric ordering and exact values, including UTC sums up to
+65 bits. Use the same representation for query parameters above INT64_MAX.
+
+Daily transactions commit before eviction and at the end of each snapshot.
+Only then does `metadata.db` advance `checkpoints(storage_id, ring, counter)`.
+An error can leave some daily transactions committed. Retry from the last
+checkpoint. Only duplicate event keys are ignored.
+
 ## Build and install the client
 
 The client requires a C++20 compiler and native platform libraries. Tests
@@ -146,7 +179,7 @@ use GoogleTest. For a standalone shared library without test dependencies,
 run the following commands from the source directory.
 
 ```sh
-cmake -S . -B build/client -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DBUILD_SHARED_LIBS=ON
+cmake -S . -B build/client -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DLOGWEAVER_BUILD_DAEMON=OFF -DBUILD_SHARED_LIBS=ON
 cmake --build build/client --target logweaver_client
 cmake --install build/client --prefix build/sdk
 ```

@@ -16,9 +16,10 @@ namespace logweaver::impl::daemon {
         [[nodiscard]]
         virtual counter_t checkpoint(Uuid storage_id, std::size_t ring) = 0;
 
-        // Commit all unread records and snapshot.cursor().counter in one
-        // transaction. Retries after an uncertain commit must be idempotent
-        // by (storage_id, record.counter()). Never regress the checkpoint.
+        // Events may commit in multiple transactions. Publish the ring's
+        // checkpoint only after every event is durable. Never regress it.
+        // A failure can leave committed events, including an uncertain commit.
+        // Retrying must be idempotent by (storage_id, record.counter()).
         // The validated snapshot and its bytes are borrowed only for this call.
         virtual void store(Uuid storage_id, std::size_t ring, const RingSnapshot& snapshot) = 0;
     };
