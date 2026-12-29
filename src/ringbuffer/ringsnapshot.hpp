@@ -1,4 +1,5 @@
 // File: src/ringbuffer/ringsnapshot.hpp
+// SPDX-License-Identifier: Apache-2.0
 #pragma once
 
 #include "ringbuffer.hpp"

@@ -1,4 +1,5 @@
 // File: src/ringbuffer/ringbuffers.hpp
+// SPDX-License-Identifier: Apache-2.0
 #pragma once
 
 #include "../clockmetadata.hpp"
@@ -304,6 +305,7 @@ namespace logweaver::impl {
         bool configuration_restored{};
         bool metadata_restored{};
         bool discarded_known{true};
+        std::size_t affected{};
 
         [[nodiscard]]
         explicit operator bool() const noexcept
@@ -353,6 +355,10 @@ namespace logweaver::impl {
         [[nodiscard]]
         std::optional<counter_t> counter() const noexcept;
 
+        // Caller owns the storage lock. Publish a new floor through the same
+        // two replicas as a normal reservation, without touching any records.
+        [[nodiscard]] RingError advance_counter(counter_t floor) noexcept;
+
         // Route application events through the stored mapping. The dedicated
         // diagnostics path is the only routed path that can emit system.
         [[nodiscard]]
@@ -364,7 +370,7 @@ namespace logweaver::impl {
         WriteResult write_current(LogEntry& entry) noexcept;
 
         [[nodiscard]]
-        WriteResult write_system(LogEntry entry) noexcept;
+        WriteResult write_system(LogEntry entry, bool allow_eviction = true) noexcept;
 
         // Explicit physical access bypasses routing and preserves severity.
         [[nodiscard]]
@@ -379,16 +385,21 @@ namespace logweaver::impl {
         // that watermark cannot be inferred from surviving bytes.
         [[nodiscard]]
         CollectionRepair repair(Sizes fallback = {},
-                                std::optional<SeverityMapping> mapping = std::nullopt) noexcept;
+                                std::optional<SeverityMapping> mapping = std::nullopt,
+                                std::span<RepairResult> details = {}) noexcept;
 
     private:
 
         friend class RingBuffer;
+        friend class Storage;
+
+        // Size optional repair diagnostics even if only one config survived.
+        [[nodiscard]] std::size_t repair_count(Sizes fallback) const noexcept;
 
         MutableBlob buffer_;
 
         WriteResult write_impl(std::optional<std::size_t> index, const LogEntry& entry,
-                               timestamp_t* current_base = nullptr) noexcept;
+                               timestamp_t* current_base = nullptr, bool allow_eviction = true) noexcept;
         static void reserve(MutableBlob memory, counter_t counter) noexcept;
     };
 

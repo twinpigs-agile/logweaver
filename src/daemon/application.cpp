@@ -1,4 +1,5 @@
 // File: src/daemon/application.cpp
+// SPDX-License-Identifier: GPL-3.0-only
 #include "host.hpp"
 #include "collector.hpp"
 #include "daemonconfig.hpp"
@@ -19,11 +20,13 @@ namespace logweaver::impl::daemon {
         public:
             explicit Diagnostics(Storage& storage) noexcept : storage_(storage) {}
 
-            void write(std::string_view message) noexcept
+            void write(std::string_view message, bool allow_eviction = true) noexcept
             {
                 try {
-                    const auto error = append(message);
-                    if (error == RingError::record_too_large)
+                    const auto error = append(message, allow_eviction);
+                    if (error == RingError::buffer_too_small)
+                        std::fprintf(stderr, "logweaverd: %.*s\n", static_cast<int>(message.size()), message.data());
+                    else if (error == RingError::record_too_large)
                         std::fputs("logweaverd: diagnostic record exceeds system ring capacity\n", stderr);
                     else if (error != RingError::none)
                         std::fprintf(stderr, "logweaverd: diagnostic write failed (ring error %d)\n",
@@ -44,7 +47,7 @@ namespace logweaver::impl::daemon {
         private:
             Storage& storage_;
 
-            RingError append(std::string_view message)
+            RingError append(std::string_view message, bool allow_eviction)
             {
                 // Metadata acquisition is part of the best-effort operation.
                 const auto process = platform::process_info();
@@ -64,10 +67,11 @@ namespace logweaver::impl::daemon {
                     return RingError::recovery_required;
                 }
                 entry.time_base = metadata->clock.time_base;
-                const auto result = access->write_system(entry);
+                const auto result = access->write_system(entry, allow_eviction);
                 switch (result.error) {
                 case RingError::none:
                 case RingError::record_too_large:
+                case RingError::buffer_too_small:
                 case RingError::invalid_entry:
                 case RingError::counter_overflow:
                 case RingError::generation_overflow:
@@ -91,37 +95,54 @@ namespace logweaver::impl::daemon {
             void start()
             {
                 config = DaemonConfig::load(platform::resolve_paths());
-                log.write("started");
+                try {
+                    // Establish the persisted counter floor before allocating
+                    // an identity for the daemon's own startup event.
+                    connect();
+                } catch (const DatabaseError& error) {
+                    log.write("started", false);
+                    disconnect(error);
+                    return;
+                }
+                log.write("started", false);
+            }
+
+            void connect()
+            {
+                database = open_database(config);
+                collector.emplace(storage, *database);
+            }
+
+            void disconnect(const DatabaseError& error)
+            {
+                // A commit may have succeeded even if acknowledgement failed.
+                collector.reset();
+                database.reset();
+                if (!unavailable) {
+                    unavailable = true;
+                    const auto message = std::string("database unavailable: ") + error.what();
+                    log.failure_message(message.c_str());
+                }
             }
 
             void collect()
             {
                 try {
-                    if (!collector) {
-                        database = open_database(config);
-                        collector.emplace(storage, *database);
-                    }
+                    if (!collector)
+                        connect();
                     collector->collect_once();
                     if (unavailable) {
                         log.write("database recovered");
                         unavailable = false;
                     }
                 } catch (const DatabaseError& error) {
-                    // A commit may have succeeded even if its acknowledgement
-                    // failed. Recreate the collector from durable checkpoints.
-                    collector.reset();
-                    database.reset();
-                    if (!unavailable) {
-                        unavailable = true;
-                        const auto message = std::string("database unavailable: ") + error.what();
-                        log.failure_message(message.c_str());
-                    }
+                    disconnect(error);
                 }
             }
 
             void shutdown() noexcept
             {
-                log.write("stopped");
+                log.write("stopped", false);
             }
         };
 
@@ -134,6 +155,9 @@ namespace logweaver::impl::daemon {
         try {
             host.prepare();
             app.start();
+        } catch (const ConsistencyError& error) {
+            std::fprintf(stderr, "logweaverd: synchronization stopped: %s\n", error.what());
+            return failure;
         } catch (const std::exception& error) {
             app.log.failure_message(error.what());
             return failure;
@@ -143,11 +167,15 @@ namespace logweaver::impl::daemon {
         std::stop_callback shutdown(stop.get_token(), [&]() noexcept { app.shutdown(); });
         try {
             host.ready();
-            std::chrono::milliseconds delay{};
+            auto delay = app.unavailable ? app.config.interval : std::chrono::milliseconds{};
             while (!host.wait_for_stop(delay)) {
                 app.collect();
                 delay = app.config.interval;
             }
+        } catch (const ConsistencyError& error) {
+            // Collector already attempted a non-evicting SYSTEM diagnostic.
+            std::fprintf(stderr, "logweaverd: synchronization stopped: %s\n", error.what());
+            result = failure;
         } catch (const std::exception& error) {
             app.log.failure_message(error.what());
             result = failure;

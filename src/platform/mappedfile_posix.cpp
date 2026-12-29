@@ -1,4 +1,5 @@
 // File: src/platform/mappedfile_posix.cpp
+// SPDX-License-Identifier: Apache-2.0
 #include "mappedfile.hpp"
 
 #include <cerrno>

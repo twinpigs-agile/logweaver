@@ -1,11 +1,14 @@
 // File: src/storage/storage.cpp
+// SPDX-License-Identifier: Apache-2.0
 #include "storage.hpp"
 #include "config.hpp"
 #include "../platform/clock.hpp"
 #include "../platform/paths.hpp"
+#include "../platform/process.hpp"
 #include "../ringbuffer/storageformat.hpp"
 
 #include <array>
+#include <cstdio>
 #include <fstream>
 #include <limits>
 #include <stdexcept>
@@ -272,18 +275,104 @@ namespace logweaver::impl {
         guard.complete_recovery();
     }
 
-    void Storage::recover()
+    void Storage::report(RingBuffers& buffers, std::string_view message) noexcept
+    {
+        try {
+            const auto metadata = buffers.metadata();
+            if (metadata) {
+                const auto process = platform::process_info();
+                const LogEntry entry{
+                    .time_base = metadata->clock.time_base,
+                    .monotonic_ns = platform::monotonic_ns(),
+                    .pid = process.pid,
+                    .tid = platform::thread_id(),
+                    .hostname = process.hostname,
+                    .process = process.name,
+                    .tag = "logweaver",
+                    .message = message
+                };
+                if (buffers.write_system(entry, false))
+                    return;
+            }
+        } catch (...) {
+            // Do not turn a failed diagnostic into another recovery attempt.
+        }
+        std::fprintf(stderr, "logweaver: SYSTEM diagnostic unavailable: %.*s\n",
+                     static_cast<int>(message.size()), message.data());
+    }
+
+    void Storage::verify(counter_t floor)
+    {
+        auto guard = mutex_.lock();
+        check_lock(guard);
+        guard.require_recovery();
+        recover(floor);
+        guard.complete_recovery();
+    }
+
+    void Storage::recover(counter_t floor)
     {
         const auto error = buffers_.validate();
-        if (error == RingError::none)
+        if (error == RingError::none) {
+            recovery_failed_ = false;
+            if (floor)
+                check(buffers_.advance_counter(floor));
             return;
-        if (error == RingError::unsupported_version)
-            check(error);
+        }
 #ifdef LOGWEAVER_STORAGE_TESTING
         fault::storage_checkpoint("recovering", file_.bytes());
 #endif
-        // RingBuffers::repair finishes with full validation.
-        check(buffers_.repair(sizes_, mapping_).error);
+        const auto before = buffers_.counter();
+        auto available = buffers_.total_count();
+        std::vector<RepairResult> details;
+        CollectionRepair result;
+        try {
+            if (error == RingError::unsupported_version)
+                check(error);
+            details.resize(buffers_.repair_count(sizes_));
+            result = buffers_.repair(sizes_, mapping_, details);
+            check(result.error);
+            if (!available && result.discarded_known)
+                available = result.recovered + result.discarded;
+            check(buffers_.advance_counter(floor));
+        } catch (...) {
+            if (!recovery_failed_)
+                std::fprintf(stderr, "logweaver: storage recovery failed reason=%d error=%d rings_checked=%llu\n",
+                             int(error), int(result.error), static_cast<unsigned long long>(result.buffers));
+            recovery_failed_ = true;
+            throw;
+        }
+        recovery_failed_ = false;
+        try {
+            const auto reason = [error] {
+                switch (error) {
+                case RingError::invalid_state: return "invalid state";
+                case RingError::corrupted_record: return "record/CRC";
+                case RingError::corrupted_link: return "record link";
+                case RingError::configuration_lost: return "configuration";
+                case RingError::recovery_required: return "interrupted update";
+                default: return "metadata";
+                }
+            };
+            const auto number = [](auto value) { return value ? std::to_string(*value) : "unknown"; };
+            std::string message = std::string("storage repaired reason=") + reason() +
+                " available=" + number(available) + " recovered=" + std::to_string(result.recovered) +
+                " discarded=" + (result.discarded_known ? std::to_string(result.discarded) : "unknown") +
+                " counter=" + number(before) + "->" + number(buffers_.counter()) +
+                " affected_rings=" + std::to_string(result.affected);
+            if (result.configuration_restored) message += " configuration restored";
+            if (result.metadata_restored) message += " metadata restored";
+            for (std::size_t i = 0; i < details.size(); ++i) {
+                const auto& ring = details[i];
+                if (ring.repaired)
+                    message += " ring=" + std::to_string(i) + " recovered=" + std::to_string(ring.recovered) +
+                               " discarded=" + (ring.state_lost ? "unknown" : std::to_string(ring.discarded));
+            }
+            // Never displace a surviving record merely to report its recovery.
+            report(buffers_, message);
+        } catch (...) {
+            report(buffers_, "storage repaired (details unavailable)");
+        }
     }
 
     Storage::Access::Access(Storage& storage)

@@ -1,4 +1,5 @@
 // File: src/storage/config.hpp
+// SPDX-License-Identifier: Apache-2.0
 #pragma once
 
 #include "../ini.hpp"

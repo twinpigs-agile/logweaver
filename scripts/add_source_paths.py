@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
 """Maintain the project-relative path on the first line of each C++ file."""
 
 import codecs

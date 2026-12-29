@@ -1,4 +1,5 @@
 // File: src/daemon/collector.hpp
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
 #include "database.hpp"
@@ -24,15 +25,20 @@ namespace logweaver::impl::daemon {
             std::size_t index{};
             std::size_t capacity{};
             ReadCursor cursor{};
+            std::uint32_t checkpoint_crc{};
         };
 
         SnapshotResult acquire(const Ring& ring, ReadCursor committed);
+        RingSnapshot snapshot(const Ring& ring, ReadCursor committed);
+        void restore();
+        void stop(const ConsistencyError& error);
 
         Storage& storage_;
         Database& database_;
         Uuid storage_id_{};
         std::vector<Ring> rings_;
         std::unique_ptr<std::byte[]> buffer_;
+        bool stopped_{};
     };
 
 } // namespace logweaver::impl::daemon

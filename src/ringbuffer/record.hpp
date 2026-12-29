@@ -1,4 +1,5 @@
 // File: src/ringbuffer/record.hpp
+// SPDX-License-Identifier: Apache-2.0
 #pragma once
 
 #include "../severity.hpp"

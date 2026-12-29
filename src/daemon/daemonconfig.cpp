@@ -1,4 +1,5 @@
 // File: src/daemon/daemonconfig.cpp
+// SPDX-License-Identifier: GPL-3.0-only
 #include "daemonconfig.hpp"
 #include "../ini.hpp"
 

@@ -1,4 +1,5 @@
 // File: tests/ringbuffer/test_record.cpp
+// SPDX-License-Identifier: Apache-2.0
 #include <gtest/gtest.h>
 
 #include "../../src/ringbuffer/record.hpp"

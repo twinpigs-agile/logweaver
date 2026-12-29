@@ -1,4 +1,5 @@
 // File: tests/daemon/test_daemon.cpp
+// SPDX-License-Identifier: GPL-3.0-only
 #include "sql.hpp"
 #include "../../src/daemon/daemonconfig.hpp"
 #include "../../src/ini.hpp"
@@ -372,6 +373,26 @@ namespace logweaver::impl {
             EXPECT_EQ(count_events(database, "tag='example'"), 4);
             EXPECT_EQ(count_events(database, "message='database recovered'"), 2);
             EXPECT_EQ(count_events(database, "message LIKE 'database unavailable:%'"), 2);
+        }
+
+        TEST_F(DaemonTest, InconsistentCheckpointStopsBeforeReadinessWithoutRetrying)
+        {
+            ASSERT_EQ(Process(home, "", client).wait(), 0);
+            Process server(home, "--foreground");
+            ASSERT_TRUE(committed(database, 1, 3));
+            ASSERT_EQ(Process(home, "--stop").wait(), 0);
+            ASSERT_EQ(server.wait(), 0);
+            Sql(database / "metadata.db").exec("UPDATE checkpoints SET record_crc=record_crc+1 WHERE ring=0");
+            EXPECT_EQ(Process(home, "--foreground").wait(), 1);
+            EXPECT_EQ(Process(home, "--status").wait(), 3);
+            EXPECT_EQ(count_events(database, "tag='example'"), 2);
+            Storage storage(home / "events.lw");
+            auto access = storage.lock();
+            const auto last = access->buffer(1)->last();
+            ASSERT_TRUE(last);
+            EXPECT_EQ(last->record.severity(), Severity::system);
+            EXPECT_NE(last->record.message().find("checkpoint CRC mismatch ring=0 counter=2"), std::string_view::npos);
+            EXPECT_EQ(access->buffer(0)->count(), 2u);
         }
 
         TEST_F(DaemonTest, StopInterruptsLongWaitWithoutStartingAnotherPass)

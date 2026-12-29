@@ -206,15 +206,71 @@ lists the invalid fields and original values. Invalid components are stored
 as zero. Representable source fields and the attachment are preserved.
 
 If the event time is invalid, the diagnostic uses `received_ns` for its UTC
-time and file date. Its key is recorded in `metadata.db` in the
-`reception_routed` table as part of the same transaction so a retry after
-midnight cannot insert it into another daily file. These numeric conversion
-diagnostics stay in SQLite. Use a fresh database directory for this schema.
+time and file date. Every row carries the original record's `record_crc`,
+including replacement diagnostics. These numeric conversion diagnostics stay
+in SQLite. Use a fresh database directory for this schema.
 
-Daily transactions commit before eviction and at the end of each snapshot.
-Only then does `metadata.db` advance `checkpoints(storage_id, ring, counter)`.
-An error can leave some daily transactions committed. Retry from the last
-checkpoint. Only duplicate event keys are ignored.
+Ordinary inserts go directly to the daily file. A local primary key conflict
+causes a CRC comparison. A match makes the retry idempotent. A mismatch stops
+synchronization. This also applies to replacement diagnostics with valid
+event times. Successful inserts require no identity lookup or registration.
+
+Only diagnostics with invalid event times use `reception_routed` in
+`metadata.db`. The diagnostic and its identity and original CRC commit
+together. A retry after midnight checks the saved CRC before skipping a
+duplicate.
+
+Each cached partition connection attaches `metadata.db` once. The backend
+keeps the minimum and maximum counters of the open transaction in memory.
+One UPSERT per partition commit extends the range in `partition_catalog`.
+This includes late arrivals and commits during LRU or idle eviction.
+Keep the database files together.
+SQLite uses disk rollback journals and full synchronization for atomic
+commits across attached files. Once all partition transactions have committed,
+the backend publishes the counter and CRC together in `checkpoints` for
+the storage UUID and ring.
+
+The catalog key is `(storage_id, partition_id)`. The partition ID is its
+start time in UTC Unix nanoseconds. Each row stores the inclusive
+`time_from` and exclusive `time_to` explicitly, independent of partition
+duration. The current files span UTC calendar days. The final partition
+includes `INT64_MAX` and uses SQL `NULL` for the unrepresentable upper
+bound. The membership test is
+`time_from <= t AND (time_to IS NULL OR t < time_to)`.
+
+The singleton `catalog_state` tracks the row count and a checksum of the
+time and counter ranges. A normal open checks
+only metadata. A missing or inconsistent catalog triggers a transactional
+rebuild from the partition files. An empty or unreadable file aborts the
+rebuild. Call `SQLiteDatabase::rebuild_catalog()` after restoring or moving files
+outside the backend. A valid catalog cannot detect an out-of-band file
+change by itself. Rebuilding ranges does not recreate lost checkpoints or
+reception claims. Back up and restore `metadata.db` with the partition files.
+
+**Cross-partition limitation.** The event primary keys enforce uniqueness within
+one file. If the same UUID and counter are reused with a changed timestamp
+that selects another day, an ordinary insert can succeed in both files.
+This also applies when an identity switches between event-time and
+reception-time routing. There is no global index of all events. Recovery
+checks every catalog range covering a suspect counter for that storage.
+An exact lookup in each candidate file handles overlapping ranges and
+counter gaps. Differing CRCs stop synchronization. Unrelated historical
+collisions can remain undetected.
+
+At startup and reconnection, the collector checks surviving checkpoint
+records and reads the highest persisted counter from the catalog alone,
+including partial commits. Unread records within the persisted counter range are
+checked for possible partial commits before collection resumes.
+The collector raises a rolled-back global counter under the storage
+lock. Conflicting identities or unverified history below a checkpoint stop
+synchronization with a diagnostic. The collector checks snapshots outside
+the lock and immediately validates and repairs the live mapping on corruption,
+then retries once with a fresh copy. Storage format v6 is unchanged.
+
+After a repair, the recovering process writes a SYSTEM record with the reason,
+affected rings, counts and counter changes. If reporting would evict a live
+record, the diagnostic goes to standard error. Failed repairs also report to
+standard error and leave recovery pending.
 
 ## Build and install the client
 
@@ -240,3 +296,26 @@ For static linking from C, enable C++ as a project language so the linker
 can include the C++ runtime. The shared library exposes the two functions
 in [logger.h](include/logweaver/logger.h). The [C++ wrapper](include/logweaver/logger.hpp)
 calls that same ABI.
+
+## Licensing
+
+LogWeaver uses separate licenses for the client and the daemon. The SPDX
+identifier in each source file specifies its license.
+
+| Scope | License |
+| --- | --- |
+| Client library (`logweaver::client`), public C and C++ headers, client examples and `examples/logweaver.conf` | [Apache-2.0](LICENSE-APACHE) |
+| Shared implementation in `src/` outside `src/daemon/`, including serialization, ring buffers, storage, INI parsing and platform support | [Apache-2.0](LICENSE-APACHE) |
+| Client and shared implementation tests, shared CMake and Conan build files, profiles and client package configuration | [Apache-2.0](LICENSE-APACHE) |
+| LogWeaver Core including `logweaverd`, `src/daemon/`, collector, database backends, daemon tests and `examples/logweaverd.conf` | [GPL-3.0-only](LICENSE-GPL) |
+| Repository maintenance scripts and other LogWeaver code without a more specific license | [GPL-3.0-only](LICENSE-GPL) |
+
+The Apache-2.0 client library may be **statically or dynamically linked
+into proprietary applications**. Follow the [Apache license](LICENSE-APACHE),
+including its redistribution and notice requirements. The standalone client
+build above uses only Apache-2.0 project sources. The internal CMake target
+`logweaver_core` contains the shared implementation and is also Apache-2.0.
+
+The daemon as a whole is licensed under GPL version 3 only. Shared files
+retain their Apache-2.0 license when used by the daemon. Third-party
+dependencies retain their own licenses.

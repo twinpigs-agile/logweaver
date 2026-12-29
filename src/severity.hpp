@@ -1,4 +1,5 @@
 // File: src/severity.hpp
+// SPDX-License-Identifier: Apache-2.0
 #pragma once
 
 #include "../include/logweaver/logger.hpp"

@@ -1,4 +1,5 @@
 // File: src/platform/clock_posix.cpp
+// SPDX-License-Identifier: Apache-2.0
 #include "clock.hpp"
 
 #include <cerrno>

@@ -1,4 +1,5 @@
 // File: include/logweaver/logger.h
+// SPDX-License-Identifier: Apache-2.0
 #ifndef LOGWEAVER_LOGGER_H
 #define LOGWEAVER_LOGGER_H
 

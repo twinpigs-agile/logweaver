@@ -1,4 +1,5 @@
 /* File: tests/client/c_client.c */
+/* SPDX-License-Identifier: Apache-2.0 */
 #include <logweaver/logger.h>
 
 logweaver_status_t write_from_c(void)

@@ -1,4 +1,5 @@
 // File: tests/platform/test_namedmutex.cpp
+// SPDX-License-Identifier: Apache-2.0
 #include "process.hpp"
 #include "../../src/platform/namedmutex.hpp"
 #include "../../src/platform/mutexname.hpp"

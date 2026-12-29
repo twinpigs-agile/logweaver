@@ -1,4 +1,5 @@
 // File: src/ringbuffer/ringbuffer.cpp
+// SPDX-License-Identifier: Apache-2.0
 #include "ringbuffers.hpp"
 
 #include <algorithm>
@@ -469,7 +470,8 @@ namespace logweaver::impl {
     WriteResult RingBuffer::write_impl(
         const LogEntry& entry,
         counter_t external,
-        MutableBlob reservation
+        MutableBlob reservation,
+        bool allow_eviction
     ) noexcept
     {
         if (buffer_.size() < minimum_size)
@@ -537,6 +539,8 @@ namespace logweaver::impl {
 
                 if (!conflict)
                     break;
+                if (!allow_eviction)
+                    return {.error = RingError::buffer_too_small};
 
                 if (current->count == 1) {
                     current->first = invalid_offset;
@@ -999,7 +1003,8 @@ namespace logweaver::impl {
             .error = RingError::none,
             .recovered = recovered.count,
             .discarded = discarded,
-            .state_lost = !original.has_value()
+            .state_lost = !original.has_value(),
+            .repaired = true
         };
     }
 

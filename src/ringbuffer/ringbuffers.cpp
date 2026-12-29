@@ -1,4 +1,5 @@
 // File: src/ringbuffer/ringbuffers.cpp
+// SPDX-License-Identifier: Apache-2.0
 #include "ringbuffers.hpp"
 #include "storageformat.hpp"
 
@@ -545,6 +546,17 @@ namespace logweaver::impl {
     }
 
 
+    RingError RingBuffers::advance_counter(counter_t floor) noexcept
+    {
+        const auto current = counter();
+        if (!current)
+            return RingError::recovery_required;
+        if (floor > *current)
+            reserve(buffer_, floor);
+        return RingError::none;
+    }
+
+
     WriteResult RingBuffers::write(const LogEntry& entry) noexcept
     {
         if (entry.severity == Severity::system)
@@ -561,10 +573,10 @@ namespace logweaver::impl {
     }
 
 
-    WriteResult RingBuffers::write_system(LogEntry entry) noexcept
+    WriteResult RingBuffers::write_system(LogEntry entry, bool allow_eviction) noexcept
     {
         entry.severity = Severity::system;
-        return write_impl(std::nullopt, entry);
+        return write_impl(std::nullopt, entry, nullptr, allow_eviction);
     }
 
 
@@ -575,7 +587,7 @@ namespace logweaver::impl {
 
 
     WriteResult RingBuffers::write_impl(std::optional<std::size_t> requested, const LogEntry& entry,
-                                        timestamp_t* current_base) noexcept
+                                        timestamp_t* current_base, bool allow_eviction) noexcept
     {
         if (!valid_severity(entry.severity))
             return {.error = RingError::invalid_entry};
@@ -610,7 +622,7 @@ namespace logweaver::impl {
 
         if (current_base)
             *current_base = info.time_base;
-        return RingBuffer{memory}.write_impl(entry, *current + 1, buffer_);
+        return RingBuffer{memory}.write_impl(entry, *current + 1, buffer_, allow_eviction);
     }
 
 
@@ -662,8 +674,23 @@ namespace logweaver::impl {
     }
 
 
-    CollectionRepair RingBuffers::repair(Sizes fallback, std::optional<SeverityMapping> mapping) noexcept
+    std::size_t RingBuffers::repair_count(Sizes fallback) const noexcept
     {
+        auto count = fallback.size();
+        for (std::size_t side : {0, 1}) {
+            Config config;
+            if (read_config(buffer_, side, config) == RingError::none)
+                count = std::max(count, static_cast<std::size_t>(config.count));
+        }
+        return count;
+    }
+
+
+    CollectionRepair RingBuffers::repair(Sizes fallback, std::optional<SeverityMapping> mapping,
+                                         std::span<RepairResult> details) noexcept
+    {
+        if (overlaps(buffer_, std::as_bytes(details)))
+            return {.error = RingError::overlapping_source};
         if (unsupported_counter(buffer_))
             return {.error = RingError::unsupported_version};
         CollectionRepair result;
@@ -805,6 +832,10 @@ namespace logweaver::impl {
             }
 
             ++result.buffers;
+            if (index < details.size())
+                details[index] = repaired;
+            if (repaired.repaired)
+                ++result.affected;
             result.recovered += repaired.recovered;
             result.discarded += repaired.discarded;
             result.discarded_known &= !repaired.state_lost;

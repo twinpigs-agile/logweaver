@@ -1,4 +1,5 @@
 // File: tests/storage/test_config.cpp
+// SPDX-License-Identifier: Apache-2.0
 #include <gtest/gtest.h>
 
 #include "../../src/storage/config.hpp"

@@ -1,4 +1,5 @@
 // File: tests/ringbuffer/write_trace.hpp
+// SPDX-License-Identifier: Apache-2.0
 #pragma once
 
 #include "../../src/ringbuffer/binary.hpp"

@@ -1,4 +1,5 @@
 // File: tests/daemon/noisy_application.cpp
+// SPDX-License-Identifier: GPL-3.0-only
 #include "../../src/daemon/host.hpp"
 
 #include <cstdio>

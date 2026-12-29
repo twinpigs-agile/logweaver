@@ -1,4 +1,5 @@
 // File: tests/daemon/sql.hpp
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
 #include <sqlite3.h>

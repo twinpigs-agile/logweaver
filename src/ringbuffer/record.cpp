@@ -1,4 +1,5 @@
 // File: src/ringbuffer/record.cpp
+// SPDX-License-Identifier: Apache-2.0
 #include "record.hpp"
 
 #include <climits>

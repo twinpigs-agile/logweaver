@@ -1,4 +1,5 @@
 // File: src/ringbuffer/ringbuffer.hpp
+// SPDX-License-Identifier: Apache-2.0
 #pragma once
 
 #include "record.hpp"
@@ -146,6 +147,7 @@ namespace logweaver::impl {
         std::uint64_t discarded{};
 
         bool state_lost{};
+        bool repaired{};
 
 
         [[nodiscard]]
@@ -253,7 +255,8 @@ namespace logweaver::impl {
         WriteResult write_impl(
             const LogEntry& entry,
             counter_t external,
-            MutableBlob reservation
+            MutableBlob reservation,
+            bool allow_eviction = true
         ) noexcept;
 
 

@@ -1,4 +1,5 @@
 // File: src/daemon/host_windows.cpp
+// SPDX-License-Identifier: GPL-3.0-only
 #include "host.hpp"
 #include "../platform/paths.hpp"
 

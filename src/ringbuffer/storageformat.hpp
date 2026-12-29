@@ -1,4 +1,5 @@
 // File: src/ringbuffer/storageformat.hpp
+// SPDX-License-Identifier: Apache-2.0
 #pragma once
 
 #include "record.hpp"

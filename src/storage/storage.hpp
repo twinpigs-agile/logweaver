@@ -1,4 +1,5 @@
 // File: src/storage/storage.hpp
+// SPDX-License-Identifier: Apache-2.0
 #pragma once
 
 #include "../platform/mappedfile.hpp"
@@ -82,19 +83,27 @@ namespace logweaver::impl {
         [[nodiscard]]
         Access lock() { return Access(*this); }
 
+        // Immediately check the live mapping, repair damage and publish any
+        // externally established counter floor under the same lock.
+        void verify(counter_t floor = 0);
+
+        // Caller already holds the mutex. Never recurse into lock or repair.
+        static void report(RingBuffers& buffers, std::string_view message) noexcept;
+
     private:
         struct CanonicalPath {
             std::filesystem::path value;
             std::filesystem::path config_file{};
         };
         Storage(CanonicalPath path, RingBuffers::Sizes sizes, std::optional<SeverityMapping> mapping);
-        void recover();
+        void recover(counter_t floor = 0);
 
         NamedMutex mutex_;
         MappedFile file_;
         RingBuffers buffers_{{}};
         std::vector<std::uint64_t> sizes_;
         std::optional<SeverityMapping> mapping_;
+        bool recovery_failed_{};
     };
 
 } // namespace logweaver::impl

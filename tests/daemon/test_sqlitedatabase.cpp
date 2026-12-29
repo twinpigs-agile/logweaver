@@ -1,4 +1,5 @@
 // File: tests/daemon/test_sqlitedatabase.cpp
+// SPDX-License-Identifier: GPL-3.0-only
 #include "sql.hpp"
 #include "../../src/daemon/sqlitedatabase.hpp"
 #include "../../src/daemon/collector.hpp"
@@ -9,6 +10,7 @@
 
 #include <array>
 #include <chrono>
+#include <fstream>
 #include <limits>
 #include <string>
 #include <vector>
@@ -80,11 +82,16 @@ namespace logweaver::impl::daemon {
     {
         EXPECT_THROW((SQLiteDatabase{directory, {.max_open_databases = 0}}), std::invalid_argument);
         SQLiteDatabase db(directory);
-        EXPECT_EQ(db.checkpoint(id, 0), 0u);
+        EXPECT_EQ(db.checkpoint(id, 0).counter, 0u);
         db.store(id, 0, snapshot({}));
         EXPECT_TRUE(fs::exists(metadata));
         EXPECT_FALSE(fs::exists(a));
         EXPECT_EQ(Sql(metadata).scalar("SELECT count(*) FROM checkpoints"), "0");
+        EXPECT_EQ(Sql(metadata).scalar("SELECT group_concat(name) FROM "
+                                       "(SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name)"),
+                  "catalog_state,checkpoints,partition_catalog,reception_routed");
+        EXPECT_FALSE(db.event_crc(id, 1));
+        EXPECT_EQ(db.maximum_counter(id), 0u);
     }
 
 
@@ -115,7 +122,7 @@ namespace logweaver::impl::daemon {
         EXPECT_EQ(Sql(directory / "2100-01-01.db").counters(), "1");
         EXPECT_EQ(Sql(b).scalar("SELECT utc_ns FROM events WHERE counter=5"), "86400000000123");
         EXPECT_EQ(Sql(a).scalar("SELECT name FROM pragma_index_info('events_utc_ns')"), "utc_ns");
-        EXPECT_EQ(db.checkpoint(id, 2), 6u);
+        EXPECT_EQ(db.checkpoint(id, 2).counter, 6u);
     }
 
 
@@ -143,9 +150,9 @@ namespace logweaver::impl::daemon {
         EXPECT_EQ(file.integer("SELECT tid FROM events WHERE counter=1"), limit - 1);
         EXPECT_EQ(file.integer("SELECT ring FROM events WHERE counter=1"), 3);
         EXPECT_EQ(file.integer("SELECT count(*) FROM pragma_table_info('events') "
-                               "WHERE type='INTEGER' AND [notnull]=1"), 9);
+                               "WHERE type='INTEGER' AND [notnull]=1"), 10);
         EXPECT_EQ(Sql(metadata).integer("SELECT count(*) FROM pragma_table_info('checkpoints') "
-                                        "WHERE type='INTEGER' AND [notnull]=1"), 2);
+                                        "WHERE type='INTEGER' AND [notnull]=1"), 3);
         EXPECT_EQ(file.scalar("SELECT hostname FROM events WHERE counter=1"), "h\0ost"sv);
         EXPECT_EQ(file.scalar("SELECT process FROM events WHERE counter=1"), "p\0roc"sv);
         EXPECT_EQ(file.scalar("SELECT tag FROM events WHERE counter=1"), "t\0ag"sv);
@@ -155,9 +162,9 @@ namespace logweaver::impl::daemon {
         EXPECT_EQ(file.scalar("SELECT typeof(blob)||length(blob)||typeof(message)||length(message) "
                               "FROM events WHERE counter=2"), "blob0text0");
         SQLiteDatabase reopened(directory);
-        EXPECT_EQ(reopened.checkpoint(id, 3), 2u);
-        EXPECT_EQ(reopened.checkpoint(other, 3), 0u);
-        EXPECT_EQ(reopened.checkpoint(id, 0), 0u);
+        EXPECT_EQ(reopened.checkpoint(id, 3).counter, 2u);
+        EXPECT_EQ(reopened.checkpoint(other, 3).counter, 0u);
+        EXPECT_EQ(reopened.checkpoint(id, 0).counter, 0u);
     }
 
 
@@ -166,7 +173,7 @@ namespace logweaver::impl::daemon {
         {
             SQLiteDatabase db(directory);
             db.store(id, 0, snapshot({{.time_base = limit - 1, .monotonic_ns = 1}}, limit - 1));
-            EXPECT_EQ(db.checkpoint(id, 0), limit);
+            EXPECT_EQ(db.checkpoint(id, 0).counter, limit);
             Sql edge(directory / "2262-04-11.db");
             EXPECT_EQ(edge.integer("SELECT counter FROM events"), limit);
             EXPECT_EQ(edge.integer("SELECT utc_ns FROM events"), limit);
@@ -175,7 +182,42 @@ namespace logweaver::impl::daemon {
         }
         SQLiteDatabase reopened(directory);
         reopened.store(id, 0, snapshot({{}}));
-        EXPECT_EQ(reopened.checkpoint(id, 0), limit);
+        EXPECT_EQ(reopened.checkpoint(id, 0).counter, limit);
+    }
+
+
+    TEST_F(SQLiteTest, PartitionBoundsAreHalfOpenAndIncludeTheLastRepresentableNanosecond)
+    {
+        constexpr auto last_start = limit - limit % day;
+        const auto records = snapshot({{}, {.time_base = day - 1}, {.time_base = day},
+                                       {.time_base = last_start - 1}, {.time_base = last_start},
+                                       {.time_base = limit}});
+        const auto verify = [&](SQLiteDatabase& db) {
+            Sql meta(metadata);
+            EXPECT_EQ(meta.integer("SELECT count(*) FROM partition_catalog"), 4);
+            EXPECT_EQ(meta.integer("SELECT count(*) FROM partition_catalog WHERE partition_id=time_from"), 4);
+            EXPECT_EQ(meta.integer("SELECT time_to FROM partition_catalog WHERE time_from=0"), day);
+            EXPECT_EQ(meta.integer("SELECT time_to FROM partition_catalog WHERE time_from=86400000000000"), day * 2);
+            EXPECT_EQ(meta.integer("SELECT time_to FROM partition_catalog WHERE min_counter=4"), last_start);
+            EXPECT_EQ(meta.integer("SELECT time_from FROM partition_catalog WHERE time_to IS NULL"), last_start);
+            EXPECT_EQ(meta.integer("SELECT count(*) FROM partition_catalog WHERE time_to IS NULL"), 1);
+            EXPECT_EQ(Sql(a).counters(), "1,2");
+            EXPECT_EQ(Sql(b).counters(), "3");
+            EXPECT_EQ(Sql(directory / "2262-04-10.db").counters(), "4");
+            EXPECT_EQ(Sql(directory / "2262-04-11.db").counters(), "5,6");
+            EXPECT_EQ(db.maximum_counter(id), 6u);
+            for (const auto record : records)
+                EXPECT_EQ(db.event_crc(id, record.counter()), record.crc());
+        };
+        {
+            SQLiteDatabase db(directory, {.max_open_databases = 1});
+            db.store(id, 0, records);
+            verify(db);
+        }
+        SQLiteDatabase reopened(directory);
+        verify(reopened);
+        reopened.rebuild_catalog();
+        verify(reopened);
     }
 
 
@@ -186,7 +228,7 @@ namespace logweaver::impl::daemon {
         const auto records = snapshot({{}, {.time_base = day}, {.time_base = 2 * day}}, limit - 2);
         EXPECT_THROW(db.store(id, 2, records), std::overflow_error);
         EXPECT_THROW(db.store(id, 2, snapshot({{}}, maximum - 1)), std::overflow_error);
-        EXPECT_EQ(db.checkpoint(id, 2), 1u);
+        EXPECT_EQ(db.checkpoint(id, 2).counter, 1u);
         EXPECT_EQ(Sql(a).counters(), "1");
         EXPECT_FALSE(fs::exists(b));
         EXPECT_FALSE(fs::exists(c));
@@ -215,7 +257,8 @@ namespace logweaver::impl::daemon {
         db.store(id, 5, records);
         db.store(id, 5, records);
         EXPECT_EQ(copy, before);
-        EXPECT_EQ(db.checkpoint(id, 5), 4u);
+        EXPECT_EQ(db.checkpoint(id, 5).counter, 4u);
+        EXPECT_EQ(Sql(metadata).integer("SELECT count(*) FROM reception_routed"), 0);
         Sql file(a);
         EXPECT_EQ(file.counters(), "1,2,3,4");
         EXPECT_EQ(file.integer("SELECT count(*) FROM events WHERE severity=0 AND tag='logweaverd' "
@@ -251,7 +294,8 @@ namespace logweaver::impl::daemon {
         const auto before = now_ns();
         db.store(id, 6, records);
         const auto after = now_ns();
-        EXPECT_EQ(db.checkpoint(id, 6), 5u);
+        EXPECT_EQ(db.checkpoint(id, 6).counter, 5u);
+        EXPECT_EQ(Sql(metadata).integer("SELECT count(*) FROM reception_routed"), 4);
         Sql valid(a);
         EXPECT_EQ(valid.counters(), "5");
         const auto received = valid.integer("SELECT received_ns FROM events");
@@ -289,12 +333,14 @@ namespace logweaver::impl::daemon {
         const auto records = snapshot({{.time_base = maximum}, {.time_base = 2 * day}});
         ASSERT_TRUE(fs::create_directory(c));
         EXPECT_THROW(db.store(id, 0, records), std::runtime_error);
-        EXPECT_EQ(db.checkpoint(id, 0), 0u);
+        EXPECT_EQ(db.checkpoint(id, 0).counter, 0u);
         EXPECT_EQ(Sql(metadata).integer("SELECT count(*) FROM reception_routed"), 0);
         ASSERT_TRUE(fs::remove(c));
         db.store(id, 0, records);
-        EXPECT_EQ(db.checkpoint(id, 0), 2u);
+        EXPECT_EQ(db.checkpoint(id, 0).counter, 2u);
         EXPECT_EQ(Sql(metadata).integer("SELECT count(*) FROM reception_routed"), 1);
+        EXPECT_EQ(Sql(metadata).integer("SELECT record_crc FROM reception_routed WHERE counter=1"),
+                  records.front().crc());
         EXPECT_EQ(Sql(c).counters(), "2");
         const auto filename = Sql(c).scalar("SELECT date(received_ns/1000000000,'unixepoch')||'.db' FROM events");
         EXPECT_EQ(Sql(directory / filename).counters(), "1");
@@ -309,7 +355,7 @@ namespace logweaver::impl::daemon {
             Sql meta(metadata);
             meta.exec("CREATE TRIGGER fail BEFORE INSERT ON checkpoints BEGIN SELECT RAISE(ABORT,'test'); END");
             EXPECT_THROW(db.store(id, 2, records), std::runtime_error);
-            EXPECT_EQ(db.checkpoint(id, 2), 0u);
+            EXPECT_EQ(db.checkpoint(id, 2).counter, 0u);
             meta.exec("DROP TRIGGER fail");
         }
 
@@ -324,13 +370,22 @@ namespace logweaver::impl::daemon {
         Sql(a).exec("UPDATE events SET received_ns=123, utc_ns=123");
 
         SQLiteDatabase reopened(directory);
+        // The test moved an already committed file outside the backend.
+        reopened.rebuild_catalog();
         reopened.store(id, 2, records);
-        EXPECT_EQ(reopened.checkpoint(id, 2), 1u);
+        EXPECT_EQ(reopened.checkpoint(id, 2).counter, 1u);
         EXPECT_EQ(Sql(a).counters(), "1");
         EXPECT_EQ(Sql(a).integer("SELECT received_ns FROM events"), 123);
+        EXPECT_EQ(Sql(metadata).integer("SELECT partition_id FROM partition_catalog"), 0);
         // The same counter in another storage must remain independent.
         reopened.store(other, 2, records);
-        EXPECT_EQ(reopened.checkpoint(other, 2), 1u);
+        EXPECT_EQ(reopened.checkpoint(other, 2).counter, 1u);
+        const auto saved = reopened.checkpoint(id, 2);
+        EXPECT_THROW(reopened.store(id, 2, snapshot({{.time_base = maximum, .message = "conflict"}, {}})),
+                     ConsistencyError);
+        EXPECT_EQ(reopened.checkpoint(id, 2), saved);
+        EXPECT_EQ(reopened.event_crc(id, 1), saved.record_crc);
+        EXPECT_EQ(Sql(metadata).integer("SELECT count(*) FROM reception_routed"), 2);
         sqlite3_int64 total{};
         for (const auto& entry : fs::directory_iterator(directory))
             if (entry.path().extension() == ".db" && entry.path() != metadata)
@@ -349,13 +404,13 @@ namespace logweaver::impl::daemon {
         const auto records = snapshot({{}, {.pid = maximum}, {}}, 1);
         EXPECT_THROW(db.store(id, 1, records), std::runtime_error);
         EXPECT_EQ(file.counters(), "1");
-        EXPECT_EQ(db.checkpoint(id, 1), 1u);
+        EXPECT_EQ(db.checkpoint(id, 1).counter, 1u);
         file.exec("DROP TRIGGER fail");
         db.store(id, 1, records);
         db.store(id, 1, records);
         EXPECT_EQ(file.counters(), "1,2,3,4");
         EXPECT_EQ(file.integer("SELECT counter FROM events WHERE tag='logweaverd'"), 3);
-        EXPECT_EQ(db.checkpoint(id, 1), 4u);
+        EXPECT_EQ(db.checkpoint(id, 1).counter, 4u);
     }
 
 
@@ -370,7 +425,7 @@ namespace logweaver::impl::daemon {
         Collector collector(storage, db);
         collector.collect_once();
         collector.collect_once();
-        EXPECT_EQ(db.checkpoint(uuid, 1), 2u);
+        EXPECT_EQ(db.checkpoint(uuid, 1).counter, 2u);
         EXPECT_EQ(storage.lock()->counter(), 2u);
         EXPECT_EQ(storage.lock()->buffer(0)->count(), 0u);
         EXPECT_EQ(storage.lock()->buffer(1)->first()->record.pid(), maximum);
@@ -387,15 +442,15 @@ namespace logweaver::impl::daemon {
             db.store(id, 4, records);
         }
         SQLiteDatabase reopened(directory);
-        EXPECT_EQ(reopened.checkpoint(id, 4), 3u);
+        EXPECT_EQ(reopened.checkpoint(id, 4).counter, 3u);
         reopened.store(id, 4, records);
         reopened.store(other, 4, records);
         reopened.store(id, 4, snapshot({{}}));
         EXPECT_EQ(Sql(a).counters(), "1,1,3,3");
         EXPECT_EQ(Sql(b).counters(), "2,2");
-        EXPECT_EQ(reopened.checkpoint(id, 4), 3u);
-        EXPECT_EQ(reopened.checkpoint(other, 4), 3u);
-        EXPECT_EQ(reopened.checkpoint(id, 3), 0u);
+        EXPECT_EQ(reopened.checkpoint(id, 4).counter, 3u);
+        EXPECT_EQ(reopened.checkpoint(other, 4).counter, 3u);
+        EXPECT_EQ(reopened.checkpoint(id, 3).counter, 0u);
     }
 
 
@@ -406,16 +461,19 @@ namespace logweaver::impl::daemon {
         ASSERT_TRUE(fs::create_directory(c));
         const auto records = snapshot({{}, {.time_base = day}, {}, {.time_base = 2 * day}, {.time_base = day}});
         EXPECT_THROW(db.store(id, 0, records), std::runtime_error);
-        EXPECT_EQ(db.checkpoint(id, 0), 0u);
+        EXPECT_EQ(db.checkpoint(id, 0).counter, 0u);
         EXPECT_EQ(Sql(a).counters(), "");
         EXPECT_EQ(Sql(b).counters(), "2");
+        EXPECT_EQ(db.maximum_counter(id), 2u);
+        EXPECT_FALSE(db.event_crc(id, 1));
+        EXPECT_EQ(db.event_crc(id, 2), (*std::next(records.begin())).crc());
 
         ASSERT_TRUE(fs::remove(c));
         db.store(id, 0, records);
         EXPECT_EQ(Sql(a).counters(), "1,3");
         EXPECT_EQ(Sql(b).counters(), "2,5");
         EXPECT_EQ(Sql(c).counters(), "4");
-        EXPECT_EQ(db.checkpoint(id, 0), 5u);
+        EXPECT_EQ(db.checkpoint(id, 0).counter, 5u);
     }
 
 
@@ -428,13 +486,16 @@ namespace logweaver::impl::daemon {
         // Only A has been idle for more than one event.
         EXPECT_EQ(Sql(a).counters(), "1");
         EXPECT_EQ(Sql(b).counters(), "");
-        EXPECT_EQ(db.checkpoint(id, 0), 0u);
+        EXPECT_EQ(db.checkpoint(id, 0).counter, 0u);
+        EXPECT_EQ(db.maximum_counter(id), 1u);
+        EXPECT_EQ(db.event_crc(id, 1), records.front().crc());
+        EXPECT_FALSE(db.event_crc(id, 2));
         ASSERT_TRUE(fs::remove(c));
         db.store(id, 0, records);
         EXPECT_EQ(Sql(a).counters(), "1,4");
         EXPECT_EQ(Sql(b).counters(), "2");
         EXPECT_EQ(Sql(c).counters(), "3");
-        EXPECT_EQ(db.checkpoint(id, 0), 4u);
+        EXPECT_EQ(db.checkpoint(id, 0).counter, 4u);
     }
 
 
@@ -448,19 +509,22 @@ namespace logweaver::impl::daemon {
             reader.exec("BEGIN; SELECT * FROM events");
             // B commits first. A can write but cannot commit under the reader.
             EXPECT_THROW(db.store(id, 1, records), std::runtime_error);
-            EXPECT_EQ(db.checkpoint(id, 1), 1u);
+            EXPECT_EQ(db.checkpoint(id, 1).counter, 1u);
             EXPECT_EQ(Sql(b).counters(), "3");
             EXPECT_EQ(reader.counters(), "1");
+            EXPECT_EQ(db.maximum_counter(id), 3u);
+            EXPECT_EQ(Sql(metadata).integer("SELECT max_counter FROM partition_catalog WHERE partition_id=0"), 1);
+            EXPECT_FALSE(db.event_crc(id, 2));
         }
         EXPECT_EQ(Sql(a).counters(), "1");
         db.store(id, 1, records);
         EXPECT_EQ(Sql(a).counters(), "1,2");
         EXPECT_EQ(Sql(b).counters(), "3");
-        EXPECT_EQ(db.checkpoint(id, 1), 3u);
+        EXPECT_EQ(db.checkpoint(id, 1).counter, 3u);
     }
 
 
-    TEST_F(SQLiteTest, MetadataFailureAfterDailyCommitsIsRetryable)
+    TEST_F(SQLiteTest, MetadataFailureAfterPartitionCommitsIsRetryable)
     {
         SQLiteDatabase db(directory, {.max_open_databases = 1});
         db.store(id, 0, snapshot({{}}));
@@ -468,7 +532,7 @@ namespace logweaver::impl::daemon {
         meta.exec("CREATE TRIGGER fail BEFORE UPDATE ON checkpoints BEGIN SELECT RAISE(ABORT,'test'); END");
         const auto records = snapshot({{.time_base = day}, {}}, 1);
         EXPECT_THROW(db.store(id, 0, records), std::runtime_error);
-        EXPECT_EQ(db.checkpoint(id, 0), 1u);
+        EXPECT_EQ(db.checkpoint(id, 0).counter, 1u);
         EXPECT_EQ(Sql(a).counters(), "1,3");
         EXPECT_EQ(Sql(b).counters(), "2");
 
@@ -476,9 +540,370 @@ namespace logweaver::impl::daemon {
         db.store(id, 0, records);
         EXPECT_EQ(Sql(a).counters(), "1,3");
         EXPECT_EQ(Sql(b).counters(), "2");
-        EXPECT_EQ(db.checkpoint(id, 0), 3u);
+        EXPECT_EQ(db.checkpoint(id, 0).counter, 3u);
     }
 
+
+    TEST_F(SQLiteTest, OriginalCrcFollowsReplacementAndCheckpointAcrossRestart)
+    {
+        const auto records = snapshot({{.message = "plain"}, {.pid = maximum}, {.time_base = maximum}});
+        const auto crc = records.back().crc();
+        {
+            SQLiteDatabase db(directory);
+            db.store(id, 0, records);
+            db.store(id, 0, records);
+            EXPECT_EQ(db.maximum_counter(id), 3u);
+            EXPECT_EQ(db.maximum_counter(other), 0u);
+            for (const auto record : records)
+                EXPECT_EQ(db.event_crc(id, record.counter()), record.crc());
+        }
+        SQLiteDatabase reopened(directory);
+        EXPECT_EQ(reopened.checkpoint(id, 0), (Checkpoint{3, crc}));
+        EXPECT_EQ(Sql(a).integer("SELECT record_crc FROM events WHERE counter=1"), records.front().crc());
+        EXPECT_EQ(Sql(a).integer("SELECT record_crc FROM events WHERE counter=2 AND severity=0"),
+                  (*std::next(records.begin())).crc());
+        const auto file = directory / Sql(a).scalar(
+            "SELECT date(received_ns/1000000000,'unixepoch')||'.db' FROM events LIMIT 1");
+        EXPECT_EQ(Sql(file).integer("SELECT record_crc FROM events WHERE counter=3 AND severity=0"), crc);
+        EXPECT_EQ(Sql(file).counters(), "3");
+        Sql(file).exec("UPDATE events SET record_crc=(record_crc+1)%4294967296");
+        EXPECT_THROW(reopened.store(id, 0, records), ConsistencyError);
+        Sql(file).exec(("UPDATE events SET record_crc=" + std::to_string(crc)).c_str());
+        EXPECT_THROW(reopened.store(id, 0, snapshot({{.time_base = maximum, .message = "different"}}, 2)),
+                     ConsistencyError);
+        EXPECT_EQ(reopened.checkpoint(id, 0), (Checkpoint{3, crc}));
+    }
+
+    TEST_F(SQLiteTest, LocalCollisionsCannotPublishCheckpoint)
+    {
+        SQLiteDatabase db(directory);
+        db.store(id, 1, snapshot({{.message = "original"}}));
+        const auto saved = db.checkpoint(id, 1);
+        EXPECT_THROW(db.store(id, 1, snapshot({{.message = "conflict"}, {}})), ConsistencyError);
+        EXPECT_THROW(db.store(id, 2, snapshot({{.message = "other ring"}})), ConsistencyError);
+        EXPECT_THROW(db.store(id, 2, snapshot({{.pid = maximum}})), ConsistencyError);
+        EXPECT_EQ(db.checkpoint(id, 1), saved);
+        EXPECT_EQ(db.checkpoint(id, 2), Checkpoint{});
+        EXPECT_EQ(Sql(a).scalar("SELECT message FROM events"), "original");
+        EXPECT_FALSE(fs::exists(b));
+        EXPECT_EQ(db.maximum_counter(id), 1u);
+        Sql(a).exec("UPDATE events SET record_crc=record_crc+1");
+        EXPECT_THROW(db.store(id, 1, snapshot({{.message = "original"}})), ConsistencyError);
+        EXPECT_EQ(db.checkpoint(id, 1), saved);
+    }
+
+    TEST_F(SQLiteTest, MetadataLockRollsBackPartitionEventsAndCatalogTogether)
+    {
+        SQLiteDatabase db(directory, {.max_open_databases = 1});
+        Sql meta(metadata);
+        meta.exec("CREATE TRIGGER reject BEFORE INSERT ON reception_routed "
+                  "BEGIN SELECT RAISE(ABORT,'unexpected routing'); END");
+        const auto records = snapshot({{}, {.time_base = day, .tid = maximum}, {}});
+        // The first eviction must commit its daily rows and range together.
+        meta.exec("BEGIN IMMEDIATE");
+        EXPECT_THROW(db.store(id, 1, records), DatabaseError);
+        EXPECT_EQ(Sql(a).counters(), "");
+        EXPECT_FALSE(fs::exists(b));
+        EXPECT_EQ(db.checkpoint(id, 1), Checkpoint{});
+        meta.exec("ROLLBACK");
+        EXPECT_EQ(db.maximum_counter(id), 0u);
+        EXPECT_EQ(meta.integer("SELECT count(*) FROM partition_catalog"), 0);
+        db.store(id, 1, records);
+        EXPECT_EQ(Sql(a).counters(), "1,3");
+        EXPECT_EQ(Sql(b).counters(), "2");
+        EXPECT_EQ(db.maximum_counter(id), 3u);
+        EXPECT_EQ(db.checkpoint(id, 1), (Checkpoint{3, records.back().crc()}));
+        EXPECT_EQ(meta.integer("SELECT count(*) FROM reception_routed"), 0);
+    }
+
+    TEST_F(SQLiteTest, ReceptionClaimsSurviveEvictionAndRollbackOfLaterDays)
+    {
+        SQLiteDatabase db(directory, {.max_open_databases = 1});
+        const auto records = snapshot({{.time_base = maximum}, {}, {.monotonic_ns = maximum},
+                                       {.time_base = 2 * day}});
+        ASSERT_TRUE(fs::create_directory(c));
+        EXPECT_THROW(db.store(id, 1, records), DatabaseError);
+        EXPECT_EQ(db.checkpoint(id, 1), Checkpoint{});
+        EXPECT_EQ(Sql(metadata).integer("SELECT count(*) FROM reception_routed"), 2);
+        EXPECT_EQ(db.maximum_counter(id), 3u);
+        ASSERT_TRUE(fs::remove(c));
+        db.store(id, 1, records);
+        EXPECT_EQ(db.checkpoint(id, 1), (Checkpoint{4, records.back().crc()}));
+        EXPECT_EQ(Sql(metadata).integer("SELECT count(*) FROM reception_routed"), 2);
+        EXPECT_EQ(db.event_crc(id, 1), records.front().crc());
+    }
+
+    TEST_F(SQLiteTest, CatalogExtendsOverlappingRangesOncePerPartitionTransaction)
+    {
+        SQLiteDatabase db(directory);
+        Sql meta(metadata);
+        meta.exec("CREATE TABLE changes(partition_id INTEGER);"
+                  "CREATE TRIGGER added AFTER INSERT ON partition_catalog "
+                  "BEGIN INSERT INTO changes VALUES(new.partition_id); END;"
+                  "CREATE TRIGGER extended AFTER UPDATE ON partition_catalog "
+                  "BEGIN INSERT INTO changes VALUES(new.partition_id); END");
+        auto batch = snapshot({{.time_base = day}, {}, {.time_base = day}, {}, {.time_base = day}}, 10);
+        db.store(id, 1, batch);
+        EXPECT_EQ(meta.integer("SELECT count(*) FROM changes"), 2);
+        EXPECT_EQ(meta.integer("SELECT count(*) FROM partition_catalog WHERE partition_id=0 "
+                               "AND min_counter=12 AND max_counter=14"), 1);
+        EXPECT_EQ(meta.integer("SELECT count(*) FROM partition_catalog WHERE partition_id=86400000000000 "
+                               "AND min_counter=11 AND max_counter=15"), 1);
+        for (const auto record : batch)
+            EXPECT_EQ(db.event_crc(id, record.counter()), record.crc());
+
+        // Another ring contributes an older counter, then a newer counter
+        // with an earlier event timestamp. Gaps remain exact lookup misses.
+        db.store(id, 2, snapshot({{}}, 4));
+        db.store(id, 2, snapshot({{}}, 19));
+        EXPECT_EQ(meta.integer("SELECT count(*) FROM changes"), 4);
+        EXPECT_EQ(meta.integer("SELECT min_counter FROM partition_catalog WHERE partition_id=0"), 5);
+        EXPECT_EQ(meta.integer("SELECT max_counter FROM partition_catalog WHERE partition_id=0"), 20);
+        EXPECT_FALSE(db.event_crc(id, 7));
+        EXPECT_EQ(db.maximum_counter(id), 20u);
+        db.store(other, 1, snapshot({{}}, 199));
+        EXPECT_EQ(meta.integer("SELECT count(*) FROM partition_catalog"), 3);
+        EXPECT_EQ(db.maximum_counter(id), 20u);
+        EXPECT_EQ(db.maximum_counter(other), 200u);
+        EXPECT_FALSE(db.event_crc(other, 20));
+    }
+
+    TEST_F(SQLiteTest, MaximumAndExactLookupsDoNotOpenNonCandidates)
+    {
+        std::uint32_t crc{};
+        {
+            SQLiteDatabase db(directory);
+            const auto records = snapshot({{}, {.time_base = day}});
+            crc = records.front().crc();
+            db.store(id, 1, records);
+            db.store(other, 1, snapshot({{.time_base = day}}));
+        }
+        ASSERT_TRUE(fs::remove(b));
+        SQLiteDatabase reopened(directory);
+        EXPECT_EQ(reopened.maximum_counter(id), 2u);
+        EXPECT_EQ(reopened.maximum_counter(other), 1u);
+        EXPECT_EQ(reopened.event_crc(id, 1), crc);
+        EXPECT_FALSE(reopened.event_crc(id, 3));
+        EXPECT_THROW(static_cast<void>(reopened.event_crc(id, 2)), DatabaseError);
+        EXPECT_THROW(static_cast<void>(reopened.event_crc(other, 1)), DatabaseError);
+        EXPECT_FALSE(fs::exists(b));
+    }
+
+    TEST_F(SQLiteTest, CatalogPublicationFailureRollsBackAndForgetsPendingRanges)
+    {
+        SQLiteDatabase db(directory);
+        Sql meta(metadata);
+        db.store(id, 0, snapshot({{}}, 9));
+        const auto saved = db.checkpoint(id, 0);
+        meta.exec("CREATE TRIGGER block BEFORE UPDATE ON partition_catalog "
+                  "BEGIN SELECT RAISE(ABORT, 'catalog unavailable'); END");
+        EXPECT_THROW(db.store(id, 1, snapshot({{}, {}}, 50)), DatabaseError);
+        EXPECT_EQ(db.checkpoint(id, 0), saved);
+        EXPECT_EQ(db.checkpoint(id, 1), Checkpoint{});
+        EXPECT_EQ(Sql(a).counters(), "10");
+        EXPECT_EQ(db.maximum_counter(id), 10u);
+        meta.exec("DROP TRIGGER block");
+        db.store(id, 1, snapshot({{}}, 12));
+        EXPECT_EQ(Sql(a).counters(), "10,13");
+        EXPECT_EQ(meta.integer("SELECT min_counter FROM partition_catalog"), 10);
+        EXPECT_EQ(meta.integer("SELECT max_counter FROM partition_catalog"), 13);
+    }
+
+    TEST_F(SQLiteTest, MissingOrDamagedCatalogRebuildsFromAllStoredPartitionsAndUuids)
+    {
+        const auto records = snapshot({{}, {.time_base = day}, {}, {.time_base = 2 * day}});
+        const auto crc = records.front().crc();
+        Checkpoint saved;
+        {
+            SQLiteDatabase db(directory);
+            db.store(id, 0, records);
+            saved = db.checkpoint(id, 0);
+            db.store(other, 2, snapshot({{.time_base = day}}, 90));
+        }
+        for (auto damage : {"DROP TABLE partition_catalog", "DELETE FROM partition_catalog",
+                            "DROP TABLE partition_catalog; CREATE TABLE partition_catalog(partition_id INTEGER)",
+                            "DELETE FROM partition_catalog WHERE partition_id=86400000000000",
+                            "UPDATE partition_catalog SET max_counter=26 WHERE partition_id=0",
+                            "UPDATE partition_catalog SET min_counter=-1",
+                            "UPDATE partition_catalog SET time_from=time_from+1",
+                            "UPDATE partition_catalog SET time_to=time_to+1",
+                            "UPDATE partition_catalog SET time_to=NULL",
+                            "UPDATE partition_catalog SET time_to=time_from",
+                            "UPDATE partition_catalog SET partition_id=partition_id+1",
+                            "DELETE FROM catalog_state", "DROP TABLE catalog_state"}) {
+            SCOPED_TRACE(damage);
+            Sql(metadata).exec(damage);
+            SQLiteDatabase db(directory);
+            EXPECT_EQ(db.maximum_counter(id), 4u);
+            EXPECT_EQ(db.maximum_counter(other), 91u);
+            EXPECT_EQ(db.event_crc(id, 1), crc);
+            EXPECT_EQ(db.event_crc(id, 4), saved.record_crc);
+            EXPECT_EQ(db.checkpoint(id, 0), saved);
+            EXPECT_EQ(Sql(metadata).integer("SELECT count(*) FROM partition_catalog"), 4);
+            EXPECT_EQ(Sql(metadata).integer("SELECT min_counter FROM partition_catalog WHERE partition_id=0"), 1);
+            EXPECT_EQ(Sql(metadata).integer("SELECT max_counter FROM partition_catalog WHERE partition_id=0"), 3);
+            EXPECT_EQ(Sql(metadata).integer("SELECT time_to FROM partition_catalog WHERE time_from=0"), day);
+        }
+        ASSERT_TRUE(fs::remove(metadata));
+        SQLiteDatabase rebuilt(directory);
+        EXPECT_EQ(rebuilt.maximum_counter(id), 4u);
+        EXPECT_EQ(rebuilt.maximum_counter(other), 91u);
+        EXPECT_EQ(rebuilt.event_crc(id, 1), crc);
+        EXPECT_EQ(rebuilt.checkpoint(id, 0), Checkpoint{});
+    }
+
+    TEST_F(SQLiteTest, MissingCatalogRebuildFailureCannotMasqueradeAsEmptyStorage)
+    {
+        {
+            SQLiteDatabase db(directory);
+            db.store(id, 0, snapshot({{}}));
+        }
+        Sql(metadata).exec("DROP TABLE partition_catalog");
+        ASSERT_TRUE(std::ofstream(b));
+        EXPECT_THROW((SQLiteDatabase{directory}), DatabaseError);
+        ASSERT_TRUE(std::ofstream(b) << "damaged");
+        EXPECT_THROW((SQLiteDatabase{directory}), DatabaseError);
+        EXPECT_EQ(Sql(metadata).integer("SELECT count(*) FROM sqlite_schema WHERE name='partition_catalog'"), 0);
+        ASSERT_TRUE(fs::remove(b));
+        SQLiteDatabase restored(directory);
+        EXPECT_EQ(restored.maximum_counter(id), 1u);
+        EXPECT_EQ(restored.checkpoint(id, 0).counter, 1u);
+    }
+
+    TEST_F(SQLiteTest, MixedReceptionAndOrdinaryTransactionsPublishIndependentCatalogRows)
+    {
+        SQLiteDatabase db(directory);
+        const auto records = snapshot({{.time_base = maximum}, {}, {.monotonic_ns = maximum},
+                                       {.time_base = day}, {.time_base = maximum}, {}});
+        db.store(id, 0, records);
+        db.store(id, 0, records);
+        EXPECT_EQ(Sql(metadata).integer("SELECT count(*) FROM reception_routed"), 3);
+        EXPECT_EQ(Sql(metadata).integer("SELECT count(*) FROM partition_catalog"), 3);
+        EXPECT_EQ(Sql(metadata).integer("SELECT count(*) FROM partition_catalog WHERE min_counter=1 AND max_counter=5"), 1);
+        EXPECT_EQ(db.maximum_counter(id), 6u);
+        for (const auto record : records)
+            EXPECT_EQ(db.event_crc(id, record.counter()), record.crc());
+        Sql(metadata).exec("DELETE FROM partition_catalog");
+        EXPECT_EQ(db.maximum_counter(id), 6u);
+        EXPECT_EQ(db.event_crc(id, 1), records.front().crc());
+        EXPECT_EQ(Sql(metadata).integer("SELECT count(*) FROM reception_routed"), 3);
+    }
+
+    TEST_F(SQLiteTest, ReceptionClaimFailureRollsBackItsCatalogAndPartitionRows)
+    {
+        SQLiteDatabase db(directory);
+        Sql meta(metadata);
+        meta.exec("CREATE TRIGGER fail BEFORE INSERT ON reception_routed "
+                  "BEGIN SELECT RAISE(ABORT,'claim failed'); END");
+        const auto records = snapshot({{.time_base = maximum}});
+        EXPECT_THROW(db.store(id, 0, records), DatabaseError);
+        EXPECT_EQ(db.maximum_counter(id), 0u);
+        EXPECT_EQ(db.checkpoint(id, 0), Checkpoint{});
+        EXPECT_EQ(meta.integer("SELECT count(*) FROM partition_catalog"), 0);
+        EXPECT_EQ(meta.integer("SELECT count(*) FROM reception_routed"), 0);
+        db.rebuild_catalog();
+        EXPECT_EQ(db.maximum_counter(id), 0u);
+        meta.exec("DROP TRIGGER fail");
+        db.store(id, 0, records);
+        EXPECT_EQ(db.maximum_counter(id), 1u);
+        EXPECT_EQ(db.event_crc(id, 1), records.front().crc());
+    }
+
+    TEST_F(SQLiteTest, HealthyCatalogSkipsUnrelatedFilesEvenOnReopen)
+    {
+        SQLiteDatabase db(directory);
+        ASSERT_TRUE(std::ofstream(b) << "not a database");
+        const auto records = snapshot({{.message = "ordinary"}, {.pid = maximum}});
+        db.store(id, 0, records);
+        db.store(id, 0, records);
+        EXPECT_EQ(db.checkpoint(id, 0), (Checkpoint{2, records.back().crc()}));
+        EXPECT_EQ(Sql(a).counters(), "1,2");
+        SQLiteDatabase reopened(directory);
+        EXPECT_EQ(reopened.event_crc(id, 1), records.front().crc());
+        EXPECT_EQ(reopened.maximum_counter(id), 2u);
+        // An explicit rebuild must inspect all files and cannot publish
+        // partial results when one of them cannot be read.
+        EXPECT_THROW(reopened.rebuild_catalog(), DatabaseError);
+        EXPECT_EQ(reopened.maximum_counter(id), 2u);
+        EXPECT_EQ(reopened.event_crc(id, 2), records.back().crc());
+    }
+
+    TEST_F(SQLiteTest, RecoverySearchChecksAllCandidateFilesForTheRequestedIdentity)
+    {
+        SQLiteDatabase db(directory);
+        db.store(id, 0, snapshot({{.message = "original"}}));
+        db.store(other, 0, snapshot({{.time_base = day}}));
+        const auto saved = db.checkpoint(id, 0);
+        EXPECT_EQ(db.event_crc(id, 1), saved.record_crc);
+        EXPECT_EQ(db.event_crc(other, 1), db.checkpoint(other, 0).record_crc);
+        EXPECT_FALSE(db.event_crc(id, 2));
+        EXPECT_THROW(static_cast<void>(db.event_crc(id, maximum)), std::overflow_error);
+
+        // The local keys allow a different day for the same identity. Both
+        // ranges must be inspected, including after reopening the catalog.
+        db.store(id, 2, snapshot({{.time_base = day}}));
+        EXPECT_THROW(static_cast<void>(db.event_crc(id, 1)), ConsistencyError);
+        SQLiteDatabase reopened(directory);
+        EXPECT_THROW(static_cast<void>(reopened.event_crc(id, 1)), ConsistencyError);
+        EXPECT_EQ(db.event_crc(other, 1), db.checkpoint(other, 0).record_crc);
+        EXPECT_EQ(db.maximum_counter(other), 1u);
+        Sql(b).exec(("UPDATE events SET record_crc=" + std::to_string(saved.record_crc)).c_str());
+        EXPECT_EQ(db.event_crc(id, 1), saved.record_crc);
+        Sql(b).exec("UPDATE events SET record_crc=-1");
+        EXPECT_THROW(static_cast<void>(db.event_crc(id, 1)), ConsistencyError);
+    }
+
+    TEST_F(SQLiteTest, ReconnectDetectsDifferentDayCollisionBeforeRetryingPartialCommit)
+    {
+        const auto path = root / "events.lw";
+        constexpr std::array<std::uint64_t, 2> sizes{8192, 4096};
+        Storage storage(path, sizes);
+        const auto uuid = storage.lock()->metadata()->storage_uuid;
+        ASSERT_TRUE(storage.lock()->write(1, {.time_base = day, .message = "live"}));
+        SQLiteDatabase db(directory);
+        Sql meta(metadata);
+        meta.exec("CREATE TRIGGER fail BEFORE INSERT ON checkpoints BEGIN SELECT RAISE(ABORT,'test'); END");
+        EXPECT_THROW(db.store(uuid, 1, snapshot({{.message = "previous history"}})), DatabaseError);
+        meta.exec("DROP TRIGGER fail");
+        const auto global = storage.lock()->counter();
+        ASSERT_EQ(global, db.maximum_counter(uuid));
+        EXPECT_THROW((Collector{storage, db}), ConsistencyError);
+        EXPECT_THROW((Collector{storage, db}), ConsistencyError);
+        EXPECT_EQ(db.checkpoint(uuid, 1), Checkpoint{});
+        EXPECT_FALSE(fs::exists(b));
+        EXPECT_EQ(Sql(a).scalar("SELECT message FROM events"), "previous history");
+        EXPECT_EQ(storage.lock()->buffer(1)->first()->record.message(), "live");
+        const auto access = storage.lock();
+        const auto diagnostic = access->buffer(0)->last();
+        ASSERT_TRUE(diagnostic);
+        EXPECT_EQ(diagnostic->record.severity(), Severity::system);
+        EXPECT_NE(diagnostic->record.message().find("event identity collision"), std::string_view::npos);
+    }
+
+    TEST_F(SQLiteTest, ActualMaximumIncludesPartialCommitsAndIgnoresOtherStorage)
+    {
+        SQLiteDatabase db(directory);
+        db.store(other, 0, snapshot({{.time_base = day}}, 100));
+        db.store(id, 2, snapshot({{}}));
+        const auto saved = db.checkpoint(id, 2);
+        Sql meta(metadata);
+        meta.exec("CREATE TRIGGER fail BEFORE UPDATE ON checkpoints BEGIN SELECT RAISE(ABORT,'fail'); END");
+        const auto records = snapshot({{.time_base = 2 * day}, {.time_base = day}}, 1);
+        EXPECT_THROW(db.store(id, 2, records), DatabaseError);
+        EXPECT_EQ(db.checkpoint(id, 2), saved);
+        EXPECT_EQ(db.maximum_counter(id), 3u);
+        EXPECT_EQ(db.maximum_counter(other), 101u);
+        {
+            SQLiteDatabase reopened(directory);
+            EXPECT_EQ(reopened.maximum_counter(id), 3u);
+            EXPECT_EQ(reopened.checkpoint(id, 2), saved);
+            EXPECT_EQ(reopened.event_crc(id, 3), records.back().crc());
+        }
+        meta.exec("DROP TRIGGER fail");
+        db.store(id, 2, records);
+        EXPECT_EQ(db.checkpoint(id, 2), (Checkpoint{3, records.back().crc()}));
+        EXPECT_EQ(Sql(b).counters(), "3,101");
+    }
 
     TEST_F(SQLiteTest, OnlyIdentityConflictsAreIgnored)
     {
@@ -489,13 +914,50 @@ namespace logweaver::impl::daemon {
         const auto records = snapshot({{.message = "first"}, {.message = "second"}, {.message = "first"}});
         EXPECT_THROW(db.store(id, 0, records), std::runtime_error);
         EXPECT_EQ(file.counters(), "1");
-        EXPECT_EQ(db.checkpoint(id, 0), 1u);
+        EXPECT_EQ(db.checkpoint(id, 0).counter, 1u);
         file.exec("DROP INDEX unique_message");
         db.store(id, 0, records);
         EXPECT_EQ(file.counters(), "1,2,3");
-        EXPECT_EQ(db.checkpoint(id, 0), 3u);
+        EXPECT_EQ(db.checkpoint(id, 0).counter, 3u);
     }
 
+
+    TEST_F(SQLiteTest, RestoredStorageCannotReuseAnIdentityFromAPartiallyCommittedSnapshot)
+    {
+        const auto path = root / "events.lw";
+        const auto backup = root / "backup.lw";
+        constexpr std::array<std::uint64_t, 2> sizes{8192, 4096};
+        Uuid uuid;
+        {
+            Storage storage(path, sizes);
+            uuid = storage.lock()->metadata()->storage_uuid;
+        }
+        fs::copy_file(path, backup);
+        {
+            Storage storage(path);
+            SQLiteDatabase db(directory);
+            Collector collector(storage, db);
+            ASSERT_TRUE(storage.lock()->write(1, {.message = "committed"}));
+            collector.collect_once();
+            ASSERT_TRUE(storage.lock()->write(1, {.time_base = day, .message = "partial"}));
+            Sql meta(metadata);
+            meta.exec("CREATE TRIGGER fail BEFORE UPDATE ON checkpoints BEGIN SELECT RAISE(ABORT,'test'); END");
+            EXPECT_THROW(collector.collect_once(), DatabaseError);
+            EXPECT_EQ(db.checkpoint(uuid, 1).counter, 1u);
+            EXPECT_EQ(db.maximum_counter(uuid), 2u);
+            meta.exec("DROP TRIGGER fail");
+        }
+        fs::copy_file(backup, path, fs::copy_options::overwrite_existing);
+        Storage restored(path);
+        SQLiteDatabase reopened(directory);
+        Collector collector(restored, reopened);
+        ASSERT_EQ(restored.lock()->validate(), RingError::none);
+        EXPECT_EQ(restored.lock()->write(1, {.message = "next"}).counter, 4u);
+        collector.collect_once();
+        EXPECT_EQ(reopened.checkpoint(uuid, 1).counter, 4u);
+        EXPECT_EQ(Sql(a).counters(), "1,4");
+        EXPECT_EQ(Sql(b).counters(), "2");
+    }
 
     TEST_F(SQLiteTest, CollectorRestartsFromIndependentPersistentCheckpoints)
     {
@@ -508,15 +970,15 @@ namespace logweaver::impl::daemon {
             SQLiteDatabase db(directory);
             Collector collector(storage, db);
             collector.collect_once();
-            EXPECT_EQ(db.checkpoint(uuid, 0), 1u);
-            EXPECT_EQ(db.checkpoint(uuid, 1), 2u);
+            EXPECT_EQ(db.checkpoint(uuid, 0).counter, 1u);
+            EXPECT_EQ(db.checkpoint(uuid, 1).counter, 2u);
         }
         ASSERT_TRUE(storage.lock()->write(0, {}));
         SQLiteDatabase reopened(directory);
         Collector resumed(storage, reopened);
         resumed.collect_once();
-        EXPECT_EQ(reopened.checkpoint(uuid, 0), 3u);
-        EXPECT_EQ(reopened.checkpoint(uuid, 1), 2u);
+        EXPECT_EQ(reopened.checkpoint(uuid, 0).counter, 3u);
+        EXPECT_EQ(reopened.checkpoint(uuid, 1).counter, 2u);
         EXPECT_EQ(Sql(a).counters(), "2,3");
         EXPECT_EQ(Sql(b).counters(), "1");
     }

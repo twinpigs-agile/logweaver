@@ -1,4 +1,5 @@
 // File: src/platform/paths.hpp
+// SPDX-License-Identifier: Apache-2.0
 #pragma once
 
 #include <filesystem>

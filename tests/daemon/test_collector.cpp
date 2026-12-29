@@ -1,4 +1,5 @@
 // File: tests/daemon/test_collector.cpp
+// SPDX-License-Identifier: GPL-3.0-only
 #include "../../src/daemon/collector.hpp"
 #include "../../src/platform/clock.hpp"
 #include "../ringbuffer/storage_fixture.hpp"
@@ -50,8 +51,8 @@ namespace logweaver::impl::daemon {
             using Key = std::tuple<std::uint64_t, std::uint64_t, std::uint64_t>;
 
             struct State {
-                std::set<Key> events;
-                std::map<Key, counter_t> checkpoints;
+                std::map<Key, std::uint32_t> events;
+                std::map<Key, Checkpoint> checkpoints;
             } committed;
 
             std::vector<std::size_t> reads;
@@ -62,20 +63,43 @@ namespace logweaver::impl::daemon {
             std::function<void()> on_read;
             std::function<void()> on_store;
 
-            counter_t checkpoint(Uuid id, std::size_t ring) override
+            counter_t maximum_counter(Uuid id) override
+            {
+                if (on_read)
+                    on_read();
+                counter_t maximum{};
+                for (const auto& [key, crc] : committed.events) {
+                    const auto [high, low, counter] = key;
+                    if (id == Uuid{high, low})
+                        maximum = std::max(maximum, counter);
+                }
+                return maximum;
+            }
+
+            std::optional<std::uint32_t> event_crc(Uuid id, counter_t counter) override
+            {
+                if (on_read)
+                    on_read();
+                const auto it = committed.events.find({id.high, id.low, counter});
+                if (it == committed.events.end())
+                    return std::nullopt;
+                return it->second;
+            }
+
+            Checkpoint checkpoint(Uuid id, std::size_t ring) override
             {
                 if (on_read)
                     on_read();
                 reads.push_back(ring);
                 if (fail_read == ring)
                     throw DatabaseFailure{};
-                return saved(id, ring);
+                return committed.checkpoints[{id.high, id.low, ring}];
             }
 
             counter_t saved(Uuid id, std::size_t ring) const
             {
                 const auto it = committed.checkpoints.find({id.high, id.low, ring});
-                return it == committed.checkpoints.end() ? 0 : it->second;
+                return it == committed.checkpoints.end() ? 0 : it->second.counter;
             }
 
             void store(Uuid id, std::size_t ring, const RingSnapshot& snapshot) override
@@ -89,11 +113,14 @@ namespace logweaver::impl::daemon {
                 for (auto record : snapshot) {
                     EXPECT_TRUE(check_integrity(record));
                     attempt.counters.push_back(record.counter());
-                    transaction.events.emplace(id.high, id.low, record.counter());
+                    auto [it, inserted] = transaction.events.emplace(
+                        Key{id.high, id.low, record.counter()}, record.crc());
+                    if (!inserted && it->second != record.crc())
+                        throw ConsistencyError("event identity collision", ring, record.counter(), it->second, record.crc());
                 }
                 EXPECT_EQ(attempt.counters.back(), attempt.cursor.counter);
-                transaction.checkpoints[{id.high, id.low, ring}] =
-                    std::max(saved(id, ring), attempt.cursor.counter);
+                if (attempt.cursor.counter > saved(id, ring))
+                    transaction.checkpoints[{id.high, id.low, ring}] = {attempt.cursor.counter, snapshot.back().crc()};
                 attempts.push_back(std::move(attempt));
 
                 if (fail_store == ring && !fail_after_commit)
@@ -184,9 +211,18 @@ namespace logweaver::impl::daemon {
         Storage storage(path, sizes);
         const auto id = storage.lock()->metadata()->storage_uuid;
         append(storage, {0, 1, 2, 0, 2, 1, 0});
-        db.committed.checkpoints[{id.high, id.low, 0}] = 1;
-        db.committed.checkpoints[{id.high, id.low, 1}] = 2;
-        db.committed.checkpoints[{id.high, id.low, 2}] = 5;
+        {
+            auto access = storage.lock();
+            for (const auto index : {0, 1, 2}) {
+                const auto reader = access->buffer(index);
+                for (auto record : *reader) {
+                    if (record.counter() <= (index == 2 ? 5 : 2)) {
+                        db.committed.events[{id.high, id.low, record.counter()}] = record.crc();
+                        db.committed.checkpoints[{id.high, id.low, index}] = {record.counter(), record.crc()};
+                    }
+                }
+            }
+        }
 
         Collector collector(storage, db);
         collector.collect_once();
@@ -275,7 +311,7 @@ namespace logweaver::impl::daemon {
     }
 
 
-    TEST_F(CollectorTest, InvalidPayloadRequestsRecoveryWithoutAdvancing)
+    TEST_F(CollectorTest, InvalidPayloadRepairsAndRetriesDuringSamePass)
     {
         Storage storage(path, sizes);
         const auto id = storage.lock()->metadata()->storage_uuid;
@@ -285,17 +321,17 @@ namespace logweaver::impl::daemon {
         append(storage, {0, 0, 0});
         damage(storage, 0, 3 * unit + header); // Record 4 has a bad CRC.
         collector.collect_once();
-        EXPECT_EQ(db.attempts.size(), 1u);
-        EXPECT_EQ(db.saved(id, 0), 2u);
+        ASSERT_EQ(db.attempts.size(), 2u);
+        EXPECT_EQ(db.saved(id, 0), 5u);
         {
             auto access = storage.lock();
-            EXPECT_TRUE(access.was_abandoned());
+            EXPECT_FALSE(access.was_abandoned());
             EXPECT_EQ(access->validate(), RingError::none);
         }
         collector.collect_once();
         ASSERT_EQ(db.attempts.size(), 2u);
         EXPECT_EQ(db.attempts.back().counters, (Counters{3, 5}));
-        EXPECT_FALSE(db.attempts.back().full);
+        EXPECT_TRUE(db.attempts.back().full);
         EXPECT_EQ(db.saved(id, 0), 5u);
     }
 
@@ -308,19 +344,135 @@ namespace logweaver::impl::daemon {
         append(storage, {1, 0, 1});
         damage(storage, 1, unit); // Record 3 cannot be decoded.
         collector.collect_once();
-        ASSERT_EQ(db.attempts.size(), 1u);
-        EXPECT_EQ(db.attempts.front().counters, Counters{2});
-        EXPECT_EQ(db.saved(id, 1), 0u);
+        ASSERT_EQ(db.attempts.size(), 2u);
+        EXPECT_EQ(db.attempts.front().counters, Counters{1});
+        EXPECT_EQ(db.attempts.back().counters, (Counters{2, 4}));
+        EXPECT_EQ(db.saved(id, 1), 1u);
+        EXPECT_EQ(storage.lock()->buffer(0)->last()->record.severity(), Severity::system);
         EXPECT_EQ(storage.lock()->validate(), RingError::none);
 
         collector.collect_once();
         ASSERT_EQ(db.attempts.size(), 2u);
-        EXPECT_EQ(db.attempts.back().counters, Counters{1});
+        EXPECT_EQ(db.attempts.back().counters, (Counters{2, 4}));
         EXPECT_EQ(db.saved(id, 1), 1u);
         collector.collect_once();
         EXPECT_EQ(db.attempts.size(), 2u);
     }
 
+
+    TEST_F(CollectorTest, EvictedCheckpointIsNormalButDifferentLiveCrcStopsCollection)
+    {
+        Storage storage(path, sizes);
+        const auto id = storage.lock()->metadata()->storage_uuid;
+        append(storage, {1});
+        Collector(storage, db).collect_once();
+        append(storage, {1, 1, 1});
+        Collector resumed(storage, db);
+        resumed.collect_once();
+        EXPECT_EQ(db.attempts.back().counters, (Counters{3, 4}));
+        auto& saved = db.committed.checkpoints[{id.high, id.low, 1}];
+        saved.record_crc ^= 1;
+        const auto expected = saved;
+        db.on_read = [&] { EXPECT_TRUE(storage.lock()->counter()); };
+        EXPECT_THROW((Collector{storage, db}), ConsistencyError);
+        EXPECT_EQ(saved, expected);
+        auto access = storage.lock();
+        const auto report = access->buffer(0)->last();
+        ASSERT_TRUE(report);
+        EXPECT_EQ(report->record.severity(), Severity::system);
+        const auto message = report->record.message();
+        EXPECT_NE(message.find("checkpoint CRC mismatch ring=1 counter=4"), message.npos);
+        EXPECT_NE(message.find("expected_crc=" + std::to_string(saved.record_crc)), message.npos);
+        EXPECT_NE(message.find("actual_crc=" + std::to_string(saved.record_crc ^ 1)), message.npos);
+    }
+
+    TEST_F(CollectorTest, RestoresFloorIncludingUncheckpointedEventsAndRestarts)
+    {
+        Storage storage(path, sizes);
+        const auto id = storage.lock()->metadata()->storage_uuid;
+        db.committed.events[{id.high, id.low, 8}] = 77;
+        db.committed.checkpoints[{id.high, id.low, 1}] = {8, 77};
+        db.committed.events[{id.high, id.low, 15}] = 55;
+        db.on_read = [&] { EXPECT_TRUE(storage.lock()->counter()); };
+        Collector collector(storage, db);
+        {
+            auto access = storage.lock();
+            ASSERT_EQ(access->validate(), RingError::none);
+            ASSERT_EQ(access->counter(), 16u);
+            const auto diagnostic = access->buffer(0)->first();
+            ASSERT_TRUE(diagnostic);
+            EXPECT_NE(diagnostic->record.message().find("checkpoint=8 persisted=15 restored=15"),
+                      std::string_view::npos);
+            EXPECT_EQ(access->write(1, {}).counter, 17u);
+        }
+        collector.collect_once();
+        EXPECT_EQ(db.saved(id, 1), 17u);
+        Storage reopened(path);
+        Collector restarted(reopened, db);
+        restarted.collect_once();
+        EXPECT_EQ(db.attempts.size(), 2u);
+        EXPECT_EQ(reopened.lock()->counter(), 17u);
+    }
+
+    TEST_F(CollectorTest, RollbackCannotHideConflictingHistoryBelowAbsentCheckpoint)
+    {
+        Storage storage(path, sizes);
+        const auto id = storage.lock()->metadata()->storage_uuid;
+        append(storage, {1});
+        const auto crc = storage.lock()->buffer(1)->first()->record.crc();
+        db.committed.events[{id.high, id.low, 1}] = crc ^ 1;
+        db.committed.events[{id.high, id.low, 7}] = 12;
+        db.committed.checkpoints[{id.high, id.low, 1}] = {7, 12};
+        EXPECT_THROW((Collector{storage, db}), ConsistencyError);
+        EXPECT_THROW((Collector{storage, db}), ConsistencyError);
+        EXPECT_TRUE(db.attempts.empty());
+        EXPECT_GE(storage.lock()->counter().value(), 7u);
+        EXPECT_EQ(storage.lock()->buffer(1)->first()->record.crc(), crc);
+        EXPECT_EQ(db.saved(id, 1), 7u);
+    }
+
+    TEST_F(CollectorTest, IdentityCollisionStopsFurtherPassesAndProtectsLiveRecords)
+    {
+        Storage storage(path, sizes);
+        const auto id = storage.lock()->metadata()->storage_uuid;
+        Collector collector(storage, db);
+        append(storage, {1});
+        const auto crc = storage.lock()->buffer(1)->first()->record.crc();
+        db.committed.events[{id.high, id.low, 1}] = crc ^ 1;
+        db.committed.events[{id.high, id.low, 90}] = 1;
+        EXPECT_THROW(collector.collect_once(), ConsistencyError);
+        const auto global = storage.lock()->counter();
+        ASSERT_GE(*global, 90u);
+        EXPECT_THROW(collector.collect_once(), ConsistencyError);
+        EXPECT_EQ(storage.lock()->counter(), global);
+        EXPECT_EQ(storage.lock()->buffer(1)->first()->record.crc(), crc);
+        EXPECT_EQ(db.saved(id, 1), 0u);
+    }
+
+    TEST_F(CollectorTest, CorruptCheckpointIsRepairedBeforeFirstPass)
+    {
+        Storage storage(path, sizes);
+        const auto id = storage.lock()->metadata()->storage_uuid;
+        append(storage, {1});
+        Collector(storage, db).collect_once();
+        append(storage, {1});
+        damage(storage, 1, header);
+        Collector resumed(storage, db);
+        {
+            auto access = storage.lock();
+            EXPECT_FALSE(access.was_abandoned());
+            EXPECT_EQ(access->validate(), RingError::none);
+            const auto diagnostic = access->buffer(0)->first();
+            ASSERT_TRUE(diagnostic);
+            EXPECT_EQ(diagnostic->record.severity(), Severity::system);
+            for (const auto* part : {"reason=record/CRC", "available=2", "recovered=1",
+                                     "discarded=1", "counter=2->2", "ring=1"})
+                EXPECT_NE(diagnostic->record.message().find(part), std::string_view::npos) << part;
+        }
+        resumed.collect_once();
+        EXPECT_EQ(db.saved(id, 1), 2u);
+        EXPECT_EQ(db.saved(id, 0), 3u);
+    }
 
     TEST_F(CollectorTest, CheckpointFailureAbortsInitialization)
     {

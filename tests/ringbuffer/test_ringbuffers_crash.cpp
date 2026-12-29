@@ -1,4 +1,5 @@
 // File: tests/ringbuffer/test_ringbuffers_crash.cpp
+// SPDX-License-Identifier: Apache-2.0
 #include <gtest/gtest.h>
 
 #include "storage_fixture.hpp"
@@ -138,6 +139,21 @@ namespace logweaver::impl {
 
     } // namespace
 
+
+    TEST_F(CollectionCrashTest, AdvancingGlobalCounterSurvivesInterruptedPublication)
+    {
+        ASSERT_TRUE(rings.write(1, {.message = "safe"}));
+        const auto before = memory;
+        const auto history = capture(memory, [&] {
+            ASSERT_EQ(rings.advance_counter(1000), RingError::none);
+        });
+        check(before, history, 1, true);
+        EXPECT_EQ(rings.counter(), 1000u);
+        const auto saved = memory;
+        EXPECT_EQ(rings.advance_counter(10), RingError::none);
+        EXPECT_EQ(memory, saved);
+        EXPECT_EQ(rings.write(0, {}).counter, 1001u);
+    }
 
     TEST_F(CollectionCrashTest, NavigationSkipsPayloadCrc)
     {

@@ -1,4 +1,5 @@
 // File: src/platform/paths.cpp
+// SPDX-License-Identifier: Apache-2.0
 #include "paths.hpp"
 
 #include <cstdint>

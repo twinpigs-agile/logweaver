@@ -1,4 +1,5 @@
 // File: src/logger.cpp
+// SPDX-License-Identifier: Apache-2.0
 #include <logweaver/logger.hpp>
 
 #include "platform/clock.hpp"

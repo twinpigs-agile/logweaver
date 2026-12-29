@@ -1,4 +1,5 @@
 // File: src/platform/clock_windows.cpp
+// SPDX-License-Identifier: Apache-2.0
 #include "clock.hpp"
 
 #define WIN32_LEAN_AND_MEAN

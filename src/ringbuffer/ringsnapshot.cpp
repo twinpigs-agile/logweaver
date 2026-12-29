@@ -1,4 +1,5 @@
 // File: src/ringbuffer/ringsnapshot.cpp
+// SPDX-License-Identifier: Apache-2.0
 #include "ringbuffers.hpp"
 
 #include <algorithm>

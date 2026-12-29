@@ -1,4 +1,5 @@
 // File: src/platform/process.cpp
+// SPDX-License-Identifier: Apache-2.0
 #include "process.hpp"
 #include "paths.hpp"
 

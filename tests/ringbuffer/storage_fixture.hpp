@@ -1,4 +1,5 @@
 // File: tests/ringbuffer/storage_fixture.hpp
+// SPDX-License-Identifier: Apache-2.0
 #pragma once
 
 #include "../../src/ringbuffer/ringbuffers.hpp"

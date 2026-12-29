@@ -1,4 +1,5 @@
 // File: include/logweaver/logger.hpp
+// SPDX-License-Identifier: Apache-2.0
 #pragma once
 
 #include "logger.h"

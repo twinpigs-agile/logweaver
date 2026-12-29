@@ -1,4 +1,5 @@
 /* File: examples/logger.c */
+/* SPDX-License-Identifier: Apache-2.0 */
 #include <logweaver/logger.h>
 
 int main(void)

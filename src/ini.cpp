@@ -1,4 +1,5 @@
 // File: src/ini.cpp
+// SPDX-License-Identifier: Apache-2.0
 #include "ini.hpp"
 
 #include <cerrno>

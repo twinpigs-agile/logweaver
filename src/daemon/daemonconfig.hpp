@@ -1,4 +1,5 @@
 // File: src/daemon/daemonconfig.hpp
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
 #include "sqlitedatabase.hpp"

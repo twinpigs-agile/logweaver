@@ -1,4 +1,5 @@
 // File: tests/storage/test_storage.cpp
+// SPDX-License-Identifier: Apache-2.0
 #include "../platform/process.hpp"
 #include "../../src/storage/storage.hpp"
 #include "../../src/platform/paths.hpp"
@@ -426,9 +427,10 @@ namespace logweaver::impl {
         EXPECT_EQ(access->buffer(0)->capacity() + RingHeader::serialized_size, 4096u);
         EXPECT_EQ(access->buffer(1)->capacity() + RingHeader::serialized_size, 8192u);
         EXPECT_EQ(access->severity_mapping(), configured_routes);
-        EXPECT_EQ(access->buffer(0)->count(), 0u);
+        ASSERT_EQ(access->buffer(0)->count(), 1u);
+        EXPECT_EQ(access->buffer(0)->first()->record.severity(), Severity::system);
         EXPECT_EQ(access->buffer(1)->count(), 5u);
-        EXPECT_EQ(access->counter(), 5u);
+        EXPECT_EQ(access->counter(), 6u);
         EXPECT_EQ(access->validate(), RingError::none);
     }
 
@@ -649,7 +651,11 @@ namespace logweaver::impl {
             EXPECT_EQ(access->metadata()->storage_uuid, id);
             EXPECT_EQ(access->buffer(0)->first()->record.message(), "survives");
             EXPECT_EQ(access->buffer(1)->first()->record.message(), "safe");
-            EXPECT_EQ(access->write(0, {}).counter, 3u);
+            const auto diagnostic = access->buffer(0)->last();
+            ASSERT_TRUE(diagnostic);
+            EXPECT_EQ(diagnostic->record.severity(), Severity::system);
+            EXPECT_NE(diagnostic->record.message().find("ring=0"), std::string_view::npos);
+            EXPECT_EQ(access->write(0, {}).counter, 4u);
         }
         EXPECT_FALSE(data.lock().was_abandoned());
     }
@@ -661,8 +667,9 @@ namespace logweaver::impl {
         Storage restored(path);
         auto access = restored.lock();
         EXPECT_FALSE(access.was_abandoned());
-        EXPECT_EQ(access->counter(), 1u);
+        EXPECT_EQ(access->counter(), 2u);
         EXPECT_EQ(access->buffer(0)->first()->record.message(), "survives");
+        EXPECT_EQ(access->buffer(0)->last()->record.severity(), Severity::system);
         EXPECT_EQ(access->validate(), RingError::none);
     }
 
@@ -676,14 +683,39 @@ namespace logweaver::impl {
         auto access = data.lock();
         ASSERT_TRUE(access.was_abandoned());
         ASSERT_EQ(access->validate(), RingError::none);
-        ASSERT_EQ(access->counter(), 2u);
+        ASSERT_EQ(access->counter(), 3u);
         const auto reader = access->buffer(0);
-        ASSERT_EQ(reader->count(), 2u);
+        ASSERT_EQ(reader->count(), 3u);
         EXPECT_EQ(reader->first()->record.message(), "first");
-        EXPECT_EQ(reader->last()->record.message(), "committing");
-        EXPECT_EQ(access->write(1, {}).counter, 3u);
+        EXPECT_EQ(reader->from_end(1)->record.message(), "committing");
+        EXPECT_EQ(reader->last()->record.severity(), Severity::system);
+        EXPECT_EQ(access->write(1, {}).counter, 4u);
     }
 
+
+    TEST_F(StorageTest, TinySystemRingUsesFallbackWithoutTriggeringAnotherRepair)
+    {
+        constexpr std::array<std::uint64_t, 2> small{RingBuffer::minimum_size, 4096};
+        Storage data(path, small);
+        {
+            auto access = data.lock();
+            ASSERT_TRUE(access->write(1, {.message = "preserve"}));
+            MappedFile file;
+            ASSERT_TRUE(file.open(path));
+            file.bytes().front() ^= std::byte{1};
+        }
+        testing::internal::CaptureStderr();
+        data.verify();
+        data.verify();
+        const auto fallback = testing::internal::GetCapturedStderr();
+        EXPECT_NE(fallback.find("SYSTEM diagnostic unavailable: storage repaired"), fallback.npos);
+        EXPECT_EQ(fallback.find("storage repaired"), fallback.rfind("storage repaired"));
+        auto access = data.lock();
+        EXPECT_FALSE(access.was_abandoned());
+        EXPECT_EQ(access->validate(), RingError::none);
+        EXPECT_EQ(access->counter(), 1u);
+        EXPECT_EQ(access->buffer(1)->first()->record.message(), "preserve");
+    }
 
     TEST_F(StorageTest, LostIdentityBlocksAllAccessUntilRepaired)
     {
@@ -700,6 +732,12 @@ namespace logweaver::impl {
             access.require_recovery();
         }
         const std::vector<std::byte> damaged(file.bytes().begin(), file.bytes().end());
+        testing::internal::CaptureStderr();
+        EXPECT_THROW(data.verify(), StorageError);
+        EXPECT_THROW(data.verify(), StorageError);
+        const auto failure = testing::internal::GetCapturedStderr();
+        EXPECT_NE(failure.find("storage recovery failed"), failure.npos);
+        EXPECT_EQ(failure.find("storage recovery failed"), failure.rfind("storage recovery failed"));
         try {
             static_cast<void>(data.lock());
             FAIL() << "Missing storage identity must prevent access";
@@ -713,7 +751,13 @@ namespace logweaver::impl {
                           storage::metadata_bytes(file.bytes(), 0).begin());
         auto access = data.lock();
         EXPECT_TRUE(access.was_abandoned());
-        EXPECT_TRUE(std::ranges::equal(backup, file.bytes()));
+        EXPECT_EQ(access->validate(), RingError::none);
+        for (auto side : {0, 1})
+            EXPECT_TRUE(std::ranges::equal(storage::metadata_bytes(Blob{backup}, side),
+                                            storage::metadata_bytes(file.bytes(), side)));
+        EXPECT_EQ(access->buffer(1)->first()->record.message(), "keep");
+        EXPECT_EQ(access->buffer(0)->last()->record.severity(), Severity::system);
+        EXPECT_EQ(access->counter(), 2u);
     }
 
 
@@ -775,8 +819,9 @@ namespace logweaver::impl {
             EXPECT_TRUE(access.was_abandoned());
             EXPECT_EQ(access->metadata()->storage_uuid, identity);
             EXPECT_EQ(access->severity_mapping(), mapping);
-            EXPECT_EQ(access->total_count(), 2u);
-            ASSERT_EQ(access->write_system({}).counter, 3u);
+            EXPECT_EQ(access->total_count(), 3u);
+            EXPECT_EQ(access->buffer(1)->last()->record.severity(), Severity::system);
+            ASSERT_EQ(access->write_system({}).counter, 4u);
             EXPECT_EQ(access->buffer(1)->last()->record.severity(), Severity::system);
             EXPECT_EQ(access->validate(), RingError::none);
         }

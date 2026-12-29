@@ -1,4 +1,5 @@
 // File: src/platform/namedmutex_macos.cpp
+// SPDX-License-Identifier: Apache-2.0
 #include "namedmutex.hpp"
 #include "mutexname.hpp"
 

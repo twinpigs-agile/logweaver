@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
 """Collect LogWeaver C++ sources into one UTF-8 text file for sharing."""
 
 from add_source_paths import ROOT, replace_bytes, source_files

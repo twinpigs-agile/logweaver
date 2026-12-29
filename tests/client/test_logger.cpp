@@ -1,4 +1,5 @@
 // File: tests/client/test_logger.cpp
+// SPDX-License-Identifier: Apache-2.0
 #include <logweaver/logger.hpp>
 #include <gtest/gtest.h>
 
@@ -310,7 +311,13 @@ namespace logweaver {
             ASSERT_EQ(write(Severity::info, {}, "after"), Status::ok);
             auto access = data.lock();
             EXPECT_EQ(access->validate(), impl::RingError::none);
-            EXPECT_EQ(access->counter(), 2u);
+            EXPECT_EQ(access->counter(), 3u);
+            const auto diagnostic = access->buffer(0)->last();
+            ASSERT_TRUE(diagnostic);
+            EXPECT_EQ(diagnostic->record.severity(), Severity::system);
+            EXPECT_EQ(diagnostic->record.counter(), 2u);
+            EXPECT_TRUE(diagnostic->record.message().starts_with("storage repaired"));
+            EXPECT_EQ(access->buffer(1)->count(), 2u);
         }
 
 #ifndef _WIN32

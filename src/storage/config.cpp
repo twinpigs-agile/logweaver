@@ -1,4 +1,5 @@
 // File: src/storage/config.cpp
+// SPDX-License-Identifier: Apache-2.0
 #include "config.hpp"
 #include "../ringbuffer/ringbuffers.hpp"
 
