@@ -157,15 +157,24 @@ more than 1000 other events without a use. Set `max_open_databases` and
 
 Each event goes to the UTC date of `time_base + monotonic_ns`, in nanoseconds
 since the Unix epoch. The `events` table in each `YYYY-MM-DD.db` has a primary
-key on `(storage_id, counter)` and an index on `utc_ns`. Retries use the
-immutable timestamps of the original records. The UUID is a 16-byte blob,
+key on `(storage_id, counter)` and an index on `utc_ns`. The `ring` column
+stores the source ring index. All events in a snapshot share a single
+`received_ns` sample of Unix time in nanoseconds. The UUID is a 16-byte blob,
 high half first, both halves big-endian. Text fields retain their original
 byte lengths, including embedded zeros. Attachments use a BLOB column.
 
-Unsigned values that fit a signed 64-bit SQLite INTEGER use that representation.
-Larger values use 20-digit, zero-padded decimal text in STRICT ANY columns.
-This preserves numeric ordering and exact values, including UTC sums up to
-65 bits. Use the same representation for query parameters above INT64_MAX.
+Numeric columns use signed 64-bit SQLite INTEGER values. A counter or ring
+index above INT64_MAX fails the operation before any events are written.
+An out-of-range PID, TID, time component or UTC sum replaces the event with
+a system diagnostic tagged `logweaverd` in the same transaction. Its message
+lists the invalid fields and original values. Invalid components are stored
+as zero. Representable source fields and the attachment are preserved.
+
+If the event time is invalid, the diagnostic uses `received_ns` for its UTC
+time and file date. Its key is recorded in `metadata.db` in the
+`reception_routed` table as part of the same transaction so a retry after
+midnight cannot insert it into another daily file. Diagnostics do not go
+back into the logging rings. Use a fresh database directory for this schema.
 
 Daily transactions commit before eviction and at the end of each snapshot.
 Only then does `metadata.db` advance `checkpoints(storage_id, ring, counter)`.

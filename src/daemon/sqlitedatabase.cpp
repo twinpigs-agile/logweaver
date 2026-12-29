@@ -5,7 +5,6 @@
 
 #include <algorithm>
 #include <array>
-#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <limits>
@@ -21,27 +20,36 @@ namespace logweaver::impl::daemon {
         namespace fs = std::filesystem;
         using Connection = std::unique_ptr<sqlite3, decltype(&sqlite3_close_v2)>;
         using Statement = std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)>;
+        constexpr auto integer_max = std::numeric_limits<sqlite3_int64>::max();
+        constexpr sqlite3_int64 ns_per_day = 86'400'000'000'000;
 
         constexpr auto metadata_schema = R"(
             CREATE TABLE IF NOT EXISTS checkpoints (
                 storage_id BLOB NOT NULL,
-                ring ANY NOT NULL,
-                counter ANY NOT NULL,
+                ring INTEGER NOT NULL,
+                counter INTEGER NOT NULL,
                 PRIMARY KEY (storage_id, ring)
+            ) STRICT, WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS reception_routed (
+                storage_id BLOB NOT NULL,
+                counter INTEGER NOT NULL,
+                PRIMARY KEY (storage_id, counter)
             ) STRICT, WITHOUT ROWID;
         )";
 
         constexpr auto event_schema = R"(
             CREATE TABLE IF NOT EXISTS events (
                 storage_id BLOB NOT NULL,
-                counter ANY NOT NULL,
-                time_base ANY NOT NULL,
-                monotonic_ns ANY NOT NULL,
-                utc_ns ANY NOT NULL,
+                counter INTEGER NOT NULL,
+                ring INTEGER NOT NULL,
+                received_ns INTEGER NOT NULL,
+                time_base INTEGER NOT NULL,
+                monotonic_ns INTEGER NOT NULL,
+                utc_ns INTEGER NOT NULL,
                 hostname TEXT NOT NULL,
                 process TEXT NOT NULL,
-                pid ANY NOT NULL,
-                tid ANY NOT NULL,
+                pid INTEGER NOT NULL,
+                tid INTEGER NOT NULL,
                 severity INTEGER NOT NULL,
                 tag TEXT NOT NULL,
                 message TEXT NOT NULL,
@@ -53,9 +61,9 @@ namespace logweaver::impl::daemon {
         )";
 
         constexpr auto insert_event = R"(
-            INSERT INTO events (storage_id, counter, time_base, monotonic_ns, utc_ns,
+            INSERT INTO events (storage_id, counter, ring, received_ns, time_base, monotonic_ns, utc_ns,
                                 hostname, process, pid, tid, severity, tag, message, format, blob)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT (storage_id, counter) DO NOTHING
         )";
 
@@ -121,23 +129,9 @@ namespace logweaver::impl::daemon {
                 check(db_, sqlite3_bind_blob(stmt_, 1, bytes.data(), 16, SQLITE_TRANSIENT));
             }
 
-            // STRICT ANY preserves ordinary integers and larger values without
-            // REAL conversion. All overflow values sort after INTEGERs and
-            // compare lexically in fixed-width decimal, including 65-bit UTC.
-            void number(int index, std::uint64_t a, std::uint64_t b = 0) const
+            void number(int index, sqlite3_int64 value) const
             {
-                constexpr auto limit = static_cast<std::uint64_t>(std::numeric_limits<sqlite3_int64>::max());
-                if (a <= limit && b <= limit - a) {
-                    check(db_, sqlite3_bind_int64(stmt_, index, static_cast<sqlite3_int64>(a + b)));
-                    return;
-                }
-
-                const auto units = a % 10 + b % 10;
-                const auto tens = a / 10 + b / 10 + units / 10;
-                char digits[21];
-                std::snprintf(digits, sizeof(digits), "%019llu%u",
-                              static_cast<unsigned long long>(tens), static_cast<unsigned>(units % 10));
-                check(db_, sqlite3_bind_text(stmt_, index, digits, 20, SQLITE_TRANSIENT));
+                check(db_, sqlite3_bind_int64(stmt_, index, value));
             }
 
             void text(int index, std::string_view value) const
@@ -167,21 +161,12 @@ namespace logweaver::impl::daemon {
                 if (code != SQLITE_ROW)
                     check(db_, code);
 
-                if (sqlite3_column_type(stmt_, 0) == SQLITE_INTEGER) {
-                    const auto value = sqlite3_column_int64(stmt_, 0);
-                    if (value >= 0)
-                        return static_cast<counter_t>(value);
-                } else if (sqlite3_column_type(stmt_, 0) == SQLITE_TEXT) {
-                    const auto start = reinterpret_cast<const char*>(sqlite3_column_text(stmt_, 0));
-                    if (start && sqlite3_column_bytes(stmt_, 0) == 20) {
-                        counter_t value{};
-                        const auto parsed = std::from_chars(start, start + 20, value);
-                        if (parsed.ec == std::errc{} && parsed.ptr == start + 20 &&
-                            value > static_cast<counter_t>(std::numeric_limits<sqlite3_int64>::max()))
-                            return value;
-                    }
-                }
-                throw std::runtime_error("Invalid SQLite checkpoint");
+                if (sqlite3_column_type(stmt_, 0) != SQLITE_INTEGER)
+                    throw std::runtime_error("Invalid SQLite checkpoint");
+                const auto value = sqlite3_column_int64(stmt_, 0);
+                if (value < 0)
+                    throw std::runtime_error("Invalid SQLite checkpoint");
+                return static_cast<counter_t>(value);
             }
 
         private:
@@ -190,13 +175,68 @@ namespace logweaver::impl::daemon {
         };
 
 
-        std::uint64_t utc_day(const Record& record) noexcept
+        sqlite3_int64 checked_key(std::uint64_t value, const char* name)
         {
-            constexpr std::uint64_t day = 86'400'000'000'000;
-            const auto a = record.time_base();
-            const auto b = record.monotonic_ns();
-            return a / day + b / day + (a % day + b % day) / day;
+            if (value > integer_max)
+                throw std::overflow_error(std::string(name) + " exceeds SQLite INTEGER range");
+            return static_cast<sqlite3_int64>(value);
         }
+
+        sqlite3_int64 reception_time()
+        {
+            using namespace std::chrono;
+            const auto now = system_clock::now().time_since_epoch();
+            const auto whole = floor<seconds>(now);
+            const auto fraction = duration_cast<nanoseconds>(now - whole).count();
+            constexpr auto billion = 1'000'000'000LL;
+            if (whole.count() < 0 || whole.count() > (integer_max - fraction) / billion)
+                throw std::overflow_error("Reception time outside SQLite nanosecond range");
+            return whole.count() * billion + fraction;
+        }
+
+        struct Event {
+            sqlite3_int64 counter;
+            sqlite3_int64 time_base;
+            sqlite3_int64 monotonic_ns;
+            sqlite3_int64 utc_ns;
+            sqlite3_int64 pid;
+            sqlite3_int64 tid;
+            bool use_reception;
+            std::string diagnostic;
+
+            Event(const Record& record, sqlite3_int64 received)
+                : counter(checked_key(record.counter(), "counter"))
+            {
+                time_base = field("time_base", record.time_base());
+                monotonic_ns = field("monotonic_ns", record.monotonic_ns());
+                // Only add representable components. Their sum fits uint64_t.
+                if (diagnostic.empty() && time_base > integer_max - monotonic_ns)
+                    reject("utc_ns", record.time_base() + record.monotonic_ns());
+                use_reception = !diagnostic.empty();
+                utc_ns = use_reception ? received : time_base + monotonic_ns;
+                pid = field("pid", record.pid());
+                tid = field("tid", record.tid());
+            }
+
+        private:
+            void reject(const char* name, std::uint64_t value)
+            {
+                if (!diagnostic.empty())
+                    diagnostic += ". ";
+                diagnostic += name;
+                diagnostic += '=';
+                diagnostic += std::to_string(value);
+                diagnostic += " exceeds the signed 64-bit SQLite INTEGER range";
+            }
+
+            sqlite3_int64 field(const char* name, std::uint64_t value)
+            {
+                if (value <= integer_max)
+                    return static_cast<sqlite3_int64>(value);
+                reject(name, value);
+                return 0;
+            }
+        };
 
         fs::path day_file(std::uint64_t index)
         {
@@ -216,6 +256,7 @@ namespace logweaver::impl::daemon {
             std::uint64_t last_used;
             Connection db;
             Statement insert;
+            Statement claim{nullptr, sqlite3_finalize};
 
             Daily(const fs::path& directory, std::uint64_t index, std::uint64_t sequence)
                 : day(index), last_used(sequence),
@@ -223,26 +264,52 @@ namespace logweaver::impl::daemon {
                   insert(prepare(db.get(), insert_event))
             {}
 
-            void append(Uuid id, const Record& record)
+            // A retry after UTC midnight can choose a different daily file.
+            // Claim only reception-routed identities in the very same SQLite
+            // transaction as their diagnostic, so rollback frees the claim.
+            bool claim_reception(sqlite3* metadata, Uuid id, sqlite3_int64 counter)
+            {
+                if (!claim) {
+                    const auto attach = prepare(db.get(), "ATTACH DATABASE ? AS routing");
+                    Execution bind(attach);
+                    bind.text(1, sqlite3_db_filename(metadata, "main"));
+                    bind.run();
+                    claim = prepare(db.get(), "INSERT INTO routing.reception_routed(storage_id, counter) "
+                                              "VALUES (?, ?) ON CONFLICT(storage_id, counter) DO NOTHING");
+                }
+                Execution key(claim);
+                key.uuid(id);
+                key.number(2, counter);
+                key.run();
+                return sqlite3_changes(db.get()) != 0;
+            }
+
+            void append(sqlite3* metadata, Uuid id, sqlite3_int64 ring, sqlite3_int64 received,
+                        const Record& record, const Event& event)
             {
                 if (sqlite3_get_autocommit(db.get()))
                     execute(db.get(), "BEGIN IMMEDIATE");
+                if (event.use_reception && !claim_reception(metadata, id, event.counter))
+                    return;
 
                 Execution row(insert);
+                const bool diagnostic = !event.diagnostic.empty();
                 row.uuid(id);
-                row.number(2, record.counter());
-                row.number(3, record.time_base());
-                row.number(4, record.monotonic_ns());
-                row.number(5, record.time_base(), record.monotonic_ns());
-                row.text(6, record.hostname());
-                row.text(7, record.process());
-                row.number(8, record.pid());
-                row.number(9, record.tid());
-                row.number(10, static_cast<unsigned>(record.severity()));
-                row.text(11, record.tag());
-                row.text(12, record.message());
-                row.text(13, record.format());
-                row.blob(14, record.blob());
+                row.number(2, event.counter);
+                row.number(3, ring);
+                row.number(4, received);
+                row.number(5, event.time_base);
+                row.number(6, event.monotonic_ns);
+                row.number(7, event.utc_ns);
+                row.text(8, record.hostname());
+                row.text(9, record.process());
+                row.number(10, event.pid);
+                row.number(11, event.tid);
+                row.number(12, static_cast<sqlite3_int64>(diagnostic ? Severity::system : record.severity()));
+                row.text(13, diagnostic ? "logweaverd" : record.tag());
+                row.text(14, diagnostic ? std::string_view{event.diagnostic} : record.message());
+                row.text(15, record.format());
+                row.blob(16, record.blob());
                 row.run();
             }
 
@@ -250,6 +317,10 @@ namespace logweaver::impl::daemon {
             {
                 if (!sqlite3_get_autocommit(db.get()))
                     execute(db.get(), "COMMIT");
+                if (claim) {
+                    claim.reset();
+                    execute(db.get(), "DETACH DATABASE routing");
+                }
             }
         };
 
@@ -312,7 +383,7 @@ namespace logweaver::impl::daemon {
     {
         Execution query(impl_->read);
         query.uuid(id);
-        query.number(2, ring);
+        query.number(2, checked_key(ring, "ring"));
         return query.read_counter();
     }
 
@@ -322,17 +393,25 @@ namespace logweaver::impl::daemon {
         if (snapshot.empty())
             return;
 
+        // A validated snapshot has increasing counters. Reject an impossible
+        // checkpoint before eviction could commit part of this snapshot.
+        const auto last = checked_key(snapshot.cursor().counter, "counter");
+        const auto index = checked_key(ring, "ring");
+        const auto received = reception_time();
         try {
-            for (const auto& record : snapshot)
-                impl_->select(utc_day(record)).append(id, record);
+            for (const auto& record : snapshot) {
+                const Event event(record, received);
+                const auto day = static_cast<std::uint64_t>(event.utc_ns / ns_per_day);
+                impl_->select(day).append(impl_->metadata.get(), id, index, received, record, event);
+            }
             for (auto& file : impl_->files)
                 file.commit();
 
             // This single autocommit statement is the final publication step.
             Execution update(impl_->advance);
             update.uuid(id);
-            update.number(2, ring);
-            update.number(3, snapshot.cursor().counter);
+            update.number(2, index);
+            update.number(3, last);
             update.run();
         } catch (...) {
             // Finalize statements and close connections. SQLite rolls back
