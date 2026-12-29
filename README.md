@@ -1,16 +1,69 @@
 # LogWeaver
 
-LogWeaver is a local logging system for applications that run in multiple
-processes on Windows, Linux, and macOS. A lightweight C or C++20 client
-writes events to a shared memory-mapped file (`events.lw`). A separate
-daemon, `logweaverd`, periodically saves those events to SQLite. Applications
-can keep logging while the daemon is offline.
+**High-performance, fault-tolerant logging for software developers.**
 
-One shared counter orders events across processes. Each severity level
-maps to a fixed-size ring buffer. By default, a burst of debug messages
-cannot displace errors because they use separate buffers. When a buffer
-fills, new events replace its oldest records, even if the daemon has not
-collected them yet.
+LogWeaver is designed for applications where logging overhead matters,
+failures are difficult to reproduce, and understanding what happened
+requires reconstructing events across multiple processes and threads.
+
+## Why LogWeaver?
+
+Some of the most valuable diagnostic information is generated just before
+a failure — precisely when conventional logging mechanisms may become
+unreliable.
+
+An application crashes before flushing its output. A logging service
+becomes unavailable. A burst of debug messages pushes important events
+out of a rotating log. Several processes report related events, but their
+timestamps alone are insufficient to establish the order in which they
+occurred.
+
+And sometimes, adding enough logging to investigate a problem changes
+the timing of the application so much that the problem disappears.
+
+LogWeaver addresses these problems by separating event recording from
+event collection, persistent storage and analysis.
+
+## How it works
+
+Applications write structured binary events directly into shared,
+memory-mapped ring buffers through a lightweight client library.
+A separate daemon collects these events and stores them in a database.
+
+The application has no database or network dependencies and can continue
+recording events while the collection service is unavailable.
+
+## Design principles
+
+- **Low overhead.** Normal writes require no heap allocation, database
+  access or communication with a logging service.
+- **Bounded storage.** Preallocated ring buffers keep the application's
+  logging footprint predictable.
+- **Independent retention by severity.** A flood of debug messages cannot
+  overwrite critical events stored in a separate ring.
+- **Consistent event ordering.** A shared monotonic counter establishes
+  recording order across all processes and threads using the same storage.
+- **Fault tolerance.** Record checksums, redundant metadata and automatic
+  recovery help preserve diagnostic information after crashes and
+  interrupted writes.
+- **Structured events.** Every event carries its origin, timing
+  information, severity, tag and message, with optional binary attachments.
+- **Separation of concerns.** Applications record events. The daemon
+  handles collection, database transactions, integrity checks and recovery.
+- **Cross-platform support.** Windows, Linux and macOS, with a C ABI
+  and a C++20 interface.
+
+## Current status
+
+LogWeaver is under active development.
+
+The current implementation supports local event collection and persistent
+SQLite storage. Additional database backends, distributed logging, time
+synchronization and an interactive log viewer are planned.
+
+The client library is available under the **Apache License 2.0** and can
+be used in proprietary applications. The daemon is licensed under
+**GPLv3**.
 
 ## Writing your first event
 
