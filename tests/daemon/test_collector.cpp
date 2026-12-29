@@ -1,0 +1,425 @@
+// File: tests/daemon/test_collector.cpp
+#include "../../src/daemon/collector.hpp"
+#include "../../src/platform/clock.hpp"
+#include "../ringbuffer/storage_fixture.hpp"
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <optional>
+#include <set>
+#include <string>
+#include <tuple>
+#include <type_traits>
+#include <utility>
+
+
+namespace logweaver::impl::daemon {
+
+    namespace {
+
+        namespace fs = std::filesystem;
+        using Counters = std::vector<counter_t>;
+        constexpr auto header = RecordHeader::serialized_size;
+        constexpr auto unit = header + 1;
+        constexpr auto overhead = RingHeader::serialized_size;
+        constexpr std::array<std::uint64_t, 4> sizes{
+            overhead + 6 * unit, overhead + 2 * unit, overhead + 4 * unit, overhead + 2 * unit
+        };
+
+        static_assert(std::is_abstract_v<Database>);
+        static_assert(std::has_virtual_destructor_v<Database>);
+
+        struct DatabaseFailure : std::exception {};
+
+        class FakeDatabase final : public Database {
+        public:
+            struct Attempt {
+                Uuid id;
+                std::size_t ring;
+                ReadCursor cursor;
+                bool full;
+                std::uintptr_t first_address;
+                Counters counters;
+            };
+
+            using Key = std::tuple<std::uint64_t, std::uint64_t, std::uint64_t>;
+
+            struct State {
+                std::set<Key> events;
+                std::map<Key, counter_t> checkpoints;
+            } committed;
+
+            std::vector<std::size_t> reads;
+            std::vector<Attempt> attempts;
+            std::optional<std::size_t> fail_read;
+            std::optional<std::size_t> fail_store;
+            bool fail_after_commit{};
+            std::function<void()> on_read;
+            std::function<void()> on_store;
+
+            counter_t checkpoint(Uuid id, std::size_t ring) override
+            {
+                if (on_read)
+                    on_read();
+                reads.push_back(ring);
+                if (fail_read == ring)
+                    throw DatabaseFailure{};
+                return saved(id, ring);
+            }
+
+            counter_t saved(Uuid id, std::size_t ring) const
+            {
+                const auto it = committed.checkpoints.find({id.high, id.low, ring});
+                return it == committed.checkpoints.end() ? 0 : it->second;
+            }
+
+            void store(Uuid id, std::size_t ring, const RingSnapshot& snapshot) override
+            {
+                if (on_store)
+                    on_store();
+                ASSERT_FALSE(snapshot.empty());
+                const auto address = reinterpret_cast<std::uintptr_t>(snapshot.front().raw().data());
+                Attempt attempt{id, ring, snapshot.cursor(), snapshot.full(), address, {}};
+                auto transaction = committed;
+                for (auto record : snapshot) {
+                    EXPECT_TRUE(check_integrity(record));
+                    attempt.counters.push_back(record.counter());
+                    transaction.events.emplace(id.high, id.low, record.counter());
+                }
+                EXPECT_EQ(attempt.counters.back(), attempt.cursor.counter);
+                transaction.checkpoints[{id.high, id.low, ring}] =
+                    std::max(saved(id, ring), attempt.cursor.counter);
+                attempts.push_back(std::move(attempt));
+
+                if (fail_store == ring && !fail_after_commit)
+                    throw DatabaseFailure{};
+                committed = std::move(transaction);
+                if (fail_store == ring)
+                    throw DatabaseFailure{};
+            }
+        };
+
+
+        class CollectorTest : public ::testing::Test {
+        protected:
+            const fs::path directory = fs::temp_directory_path() /
+                ("LogWeaverCollector" + std::to_string(platform::new_uuid().low));
+            const fs::path path = directory / "events.lw";
+            bool created{};
+            FakeDatabase db;
+
+            void SetUp() override
+            {
+                created = fs::create_directory(directory);
+                ASSERT_TRUE(created);
+            }
+
+            void TearDown() override
+            {
+                if (created)
+                    fs::remove_all(directory);
+            }
+
+            static void append(Storage& storage, std::initializer_list<std::size_t> indices)
+            {
+                auto access = storage.lock();
+                for (auto ring : indices)
+                    ASSERT_TRUE(access->write(ring, {.message = "x"}));
+            }
+
+            void damage(Storage& storage, std::size_t ring, std::size_t offset)
+            {
+                auto access = storage.lock();
+                MappedFile file;
+                ASSERT_TRUE(file.open(path));
+                auto records = fixture::records(fixture::ring(file.bytes(), sizes, ring));
+                ASSERT_LT(offset, records.size());
+                records[offset] ^= std::byte{1};
+            }
+        };
+
+    } // namespace
+
+
+    TEST_F(CollectorTest, CapacityOrderEmptyPassAndOneReusableBuffer)
+    {
+        Storage storage(path, sizes);
+        const auto id = storage.lock()->metadata()->storage_uuid;
+        Collector collector(storage, db);
+        EXPECT_EQ(db.reads, (std::vector<std::size_t>{1, 3, 2, 0}));
+        collector.collect_once();
+        EXPECT_TRUE(db.attempts.empty());
+
+        append(storage, {0, 2, 1, 3, 0, 2, 0, 0, 0, 0});
+        collector.collect_once();
+        ASSERT_EQ(db.attempts.size(), 4u);
+        EXPECT_EQ(db.attempts[0].ring, 1u);
+        EXPECT_EQ(db.attempts[1].ring, 3u);
+        EXPECT_EQ(db.attempts[2].ring, 2u);
+        EXPECT_EQ(db.attempts[3].ring, 0u);
+        EXPECT_EQ(db.attempts[0].counters, Counters{3});
+        EXPECT_EQ(db.attempts[1].counters, Counters{4});
+        EXPECT_EQ(db.attempts[2].counters, (Counters{2, 6}));
+        EXPECT_EQ(db.attempts[3].counters, (Counters{1, 5, 7, 8, 9, 10}));
+        for (const auto& attempt : db.attempts) {
+            EXPECT_EQ(attempt.id, id);
+            EXPECT_EQ(attempt.first_address, db.attempts.front().first_address);
+            EXPECT_TRUE(attempt.full);
+            EXPECT_EQ(db.saved(id, attempt.ring), attempt.cursor.counter);
+        }
+
+        collector.collect_once();
+        EXPECT_EQ(db.attempts.size(), 4u);
+        EXPECT_EQ(db.reads.size(), 4u);
+    }
+
+
+    TEST_F(CollectorTest, IndependentCheckpointsAndPhysicalCursorAdvancement)
+    {
+        Storage storage(path, sizes);
+        const auto id = storage.lock()->metadata()->storage_uuid;
+        append(storage, {0, 1, 2, 0, 2, 1, 0});
+        db.committed.checkpoints[{id.high, id.low, 0}] = 1;
+        db.committed.checkpoints[{id.high, id.low, 1}] = 2;
+        db.committed.checkpoints[{id.high, id.low, 2}] = 5;
+
+        Collector collector(storage, db);
+        collector.collect_once();
+        ASSERT_EQ(db.attempts.size(), 2u);
+        EXPECT_EQ(db.attempts[0].counters, Counters{6});
+        EXPECT_EQ(db.attempts[1].counters, (Counters{4, 7}));
+        EXPECT_TRUE(db.attempts[1].full);
+        EXPECT_EQ(db.attempts[1].cursor, (ReadCursor{7, 2 * unit}));
+
+        append(storage, {0, 2});
+        collector.collect_once();
+        ASSERT_EQ(db.attempts.size(), 4u);
+        EXPECT_EQ(db.attempts[2].counters, Counters{9});
+        EXPECT_TRUE(db.attempts[2].full);
+        EXPECT_EQ(db.attempts[3].counters, Counters{8});
+        EXPECT_FALSE(db.attempts[3].full);
+        EXPECT_EQ(db.saved(id, 1), 6u);
+    }
+
+
+    TEST_F(CollectorTest, DatabaseCanLockAndOverwriteSourceDuringStore)
+    {
+        Storage storage(path, sizes);
+        append(storage, {0, 0});
+        db.on_read = [&] { EXPECT_EQ(storage.lock()->counter(), 2u); };
+        db.on_store = [&] { append(storage, {0, 0, 0, 0, 0, 0, 0}); };
+        Collector collector(storage, db);
+        collector.collect_once();
+        ASSERT_EQ(db.attempts.size(), 1u);
+        EXPECT_EQ(db.attempts.front().counters, (Counters{1, 2}));
+
+        db.on_store = {};
+        collector.collect_once();
+        ASSERT_EQ(db.attempts.size(), 2u);
+        EXPECT_EQ(db.attempts.back().counters, (Counters{4, 5, 6, 7, 8, 9}));
+    }
+
+
+    TEST_F(CollectorTest, EvictionForcesFullRetryThenResumesIncrementally)
+    {
+        Storage storage(path, sizes);
+        Collector collector(storage, db);
+        append(storage, {0});
+        collector.collect_once();
+        ASSERT_EQ(db.attempts.size(), 1u);
+        const auto saved = db.attempts.front().cursor;
+        append(storage, {0, 0, 0, 0, 0, 0, 0, 0});
+        std::array<std::byte, 6 * unit> copy{};
+        auto partial = storage.lock()->buffer(0)->snapshot_after(saved, copy);
+        ASSERT_TRUE(partial);
+        EXPECT_EQ(partial.snapshot.validate(), RingError::full_snapshot_required);
+
+        collector.collect_once();
+        ASSERT_EQ(db.attempts.size(), 2u);
+        EXPECT_TRUE(db.attempts.back().full);
+        EXPECT_EQ(db.attempts.back().counters, (Counters{4, 5, 6, 7, 8, 9}));
+        EXPECT_FALSE(storage.lock().was_abandoned());
+        append(storage, {0});
+        collector.collect_once();
+        ASSERT_EQ(db.attempts.size(), 3u);
+        EXPECT_FALSE(db.attempts.back().full);
+        EXPECT_EQ(db.attempts.back().counters, Counters{10});
+    }
+
+
+    TEST_F(CollectorTest, FullRetryKeepsCommittedCounterWhenRepairRemovesCheckpointRecord)
+    {
+        Storage storage(path, sizes);
+        Collector collector(storage, db);
+        append(storage, {0, 0});
+        collector.collect_once();
+        ASSERT_EQ(db.attempts.size(), 1u);
+        EXPECT_EQ(db.attempts.front().cursor, (ReadCursor{2, unit}));
+
+        append(storage, {0, 0});
+        damage(storage, 0, unit + header);
+        storage.lock().require_recovery();
+        // Recovery leaves record 1 before the hole at the saved position.
+        // The full retry must exclude that already committed record.
+        collector.collect_once();
+        ASSERT_EQ(db.attempts.size(), 2u);
+        EXPECT_TRUE(db.attempts.back().full);
+        EXPECT_EQ(db.attempts.back().counters, (Counters{3, 4}));
+        EXPECT_EQ(db.committed.events.size(), 4u);
+        EXPECT_FALSE(storage.lock().was_abandoned());
+    }
+
+
+    TEST_F(CollectorTest, InvalidPayloadRequestsRecoveryWithoutAdvancing)
+    {
+        Storage storage(path, sizes);
+        const auto id = storage.lock()->metadata()->storage_uuid;
+        Collector collector(storage, db);
+        append(storage, {0, 0});
+        collector.collect_once();
+        append(storage, {0, 0, 0});
+        damage(storage, 0, 3 * unit + header); // Record 4 has a bad CRC.
+        collector.collect_once();
+        EXPECT_EQ(db.attempts.size(), 1u);
+        EXPECT_EQ(db.saved(id, 0), 2u);
+        {
+            auto access = storage.lock();
+            EXPECT_TRUE(access.was_abandoned());
+            EXPECT_EQ(access->validate(), RingError::none);
+        }
+        collector.collect_once();
+        ASSERT_EQ(db.attempts.size(), 2u);
+        EXPECT_EQ(db.attempts.back().counters, (Counters{3, 5}));
+        EXPECT_FALSE(db.attempts.back().full);
+        EXPECT_EQ(db.saved(id, 0), 5u);
+    }
+
+
+    TEST_F(CollectorTest, DamagedTailDuringAcquisitionDoesNotBlockOtherRings)
+    {
+        Storage storage(path, sizes);
+        const auto id = storage.lock()->metadata()->storage_uuid;
+        Collector collector(storage, db);
+        append(storage, {1, 0, 1});
+        damage(storage, 1, unit); // Record 3 cannot be decoded.
+        collector.collect_once();
+        ASSERT_EQ(db.attempts.size(), 1u);
+        EXPECT_EQ(db.attempts.front().counters, Counters{2});
+        EXPECT_EQ(db.saved(id, 1), 0u);
+        EXPECT_EQ(storage.lock()->validate(), RingError::none);
+
+        collector.collect_once();
+        ASSERT_EQ(db.attempts.size(), 2u);
+        EXPECT_EQ(db.attempts.back().counters, Counters{1});
+        EXPECT_EQ(db.saved(id, 1), 1u);
+        collector.collect_once();
+        EXPECT_EQ(db.attempts.size(), 2u);
+    }
+
+
+    TEST_F(CollectorTest, CheckpointFailureAbortsInitialization)
+    {
+        Storage storage(path, sizes);
+        db.fail_read = 3;
+        EXPECT_THROW((Collector{storage, db}), DatabaseFailure);
+        EXPECT_EQ(db.reads, (std::vector<std::size_t>{1, 3}));
+        EXPECT_TRUE(db.attempts.empty());
+        EXPECT_FALSE(storage.lock().was_abandoned());
+        db.fail_read.reset();
+        EXPECT_NO_THROW((Collector{storage, db}));
+    }
+
+
+    TEST_F(CollectorTest, FailedTransactionStopsPassAndRetriesFromLastSuccess)
+    {
+        Storage storage(path, sizes);
+        const auto id = storage.lock()->metadata()->storage_uuid;
+        Collector collector(storage, db);
+        append(storage, {0, 1, 2, 2});
+        db.fail_store = 2;
+        EXPECT_THROW(collector.collect_once(), DatabaseFailure);
+        ASSERT_EQ(db.attempts.size(), 2u);
+        EXPECT_EQ(db.attempts[0].ring, 1u);
+        EXPECT_EQ(db.attempts[1].counters, (Counters{3, 4}));
+        EXPECT_EQ(db.saved(id, 1), 2u);
+        EXPECT_EQ(db.saved(id, 2), 0u);
+        EXPECT_EQ(db.saved(id, 0), 0u);
+        EXPECT_EQ(db.committed.events.size(), 1u);
+        EXPECT_FALSE(storage.lock().was_abandoned());
+
+        append(storage, {2});
+        db.fail_store.reset();
+        collector.collect_once();
+        ASSERT_EQ(db.attempts.size(), 4u);
+        EXPECT_EQ(db.attempts[2].counters, (Counters{3, 4, 5}));
+        EXPECT_EQ(db.attempts[3].counters, Counters{1});
+        EXPECT_EQ(db.committed.events.size(), 5u);
+        EXPECT_EQ(db.reads.size(), 4u);
+    }
+
+
+    TEST_F(CollectorTest, UncertainCommitRetriesIdempotently)
+    {
+        Storage storage(path, sizes);
+        const auto id = storage.lock()->metadata()->storage_uuid;
+        Collector collector(storage, db);
+        append(storage, {0, 0});
+        collector.collect_once();
+        append(storage, {0, 0});
+        db.fail_store = 0;
+        db.fail_after_commit = true;
+        EXPECT_THROW(collector.collect_once(), DatabaseFailure);
+        EXPECT_EQ(db.saved(id, 0), 4u);
+        EXPECT_EQ(db.committed.events.size(), 4u);
+
+        append(storage, {0});
+        db.fail_store.reset();
+        collector.collect_once();
+        ASSERT_EQ(db.attempts.size(), 3u);
+        EXPECT_EQ(db.attempts[1].counters, (Counters{3, 4}));
+        EXPECT_EQ(db.attempts[2].counters, (Counters{3, 4, 5}));
+        EXPECT_FALSE(db.attempts[2].full);
+        EXPECT_EQ(db.committed.events.size(), 5u);
+        EXPECT_EQ(db.saved(id, 0), 5u);
+    }
+
+
+    TEST_F(CollectorTest, RestartReloadsCheckpointsAndSeparatesStorageIdentities)
+    {
+        Uuid original;
+        {
+            Storage storage(path, sizes);
+            original = storage.lock()->metadata()->storage_uuid;
+            append(storage, {0, 2, 0});
+            Collector collector(storage, db);
+            collector.collect_once();
+        }
+
+        Storage reopened(path);
+        append(reopened, {0, 2});
+        Collector resumed(reopened, db);
+        resumed.collect_once();
+        ASSERT_EQ(db.attempts.size(), 4u);
+        EXPECT_EQ(db.attempts[2].counters, Counters{5});
+        EXPECT_EQ(db.attempts[3].counters, Counters{4});
+        EXPECT_TRUE(db.attempts[3].full);
+        EXPECT_EQ(db.saved(original, 0), 4u);
+        EXPECT_EQ(db.saved(original, 2), 5u);
+
+        Storage other(directory / "other.lw", sizes);
+        const auto second = other.lock()->metadata()->storage_uuid;
+        ASSERT_NE(second, original);
+        append(other, {0});
+        Collector independent(other, db);
+        independent.collect_once();
+        EXPECT_EQ(db.saved(second, 0), 1u);
+        EXPECT_EQ(db.saved(original, 0), 4u);
+        EXPECT_EQ(db.committed.events.size(), 6u);
+    }
+
+} // namespace logweaver::impl::daemon
