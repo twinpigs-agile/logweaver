@@ -229,6 +229,16 @@ namespace logweaver::impl {
     }
 
 
+    TEST_F(RecordTest, RejectsAbsoluteLinkFormat)
+    {
+        ASSERT_TRUE(write());
+        EXPECT_EQ(buffer[7], std::byte{6});
+        buffer[7] = std::byte{5};
+        EXPECT_FALSE(has_signature(buffer));
+        EXPECT_FALSE(read());
+    }
+
+
     TEST_F(RecordTest, RoundTrip)
     {
         ASSERT_TRUE(write());
@@ -237,7 +247,7 @@ namespace logweaver::impl {
 
         ASSERT_TRUE(record);
 
-        EXPECT_EQ(record->signature(), Header::signature_v5);
+        EXPECT_EQ(record->signature(), Header::signature_v6);
         EXPECT_EQ(record->prev(), prev);
         EXPECT_EQ(record->prev_inv(), ~prev);
         EXPECT_EQ(record->next(), next);

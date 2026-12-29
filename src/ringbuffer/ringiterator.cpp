@@ -64,10 +64,11 @@ namespace logweaver::impl {
             }
         }
 
-        if (!ring.valid_links(target, *record) || (count > 1 && record->next() == target) ||
+        const auto closing = RingBuffer::distance(last, first, state_field<&RingState::capacity>());
+        if (!ring.valid_links(target, *record) || (count > 1 && !record->next()) ||
             (!relative_ && ((target == first) != (index == 0) || (target == last) != (index + 1 == count))) ||
-            (target == first && record->prev() != last) ||
-            (target == last && record->next() != first)) {
+            (target == first && record->prev() != closing) ||
+            (target == last && record->next() != closing)) {
             fail(RingError::corrupted_link);
             return;
         }
@@ -136,16 +137,20 @@ namespace logweaver::impl {
         }
 
         const Record record{current_};
-        seek(Older ? record.prev() : record.next(), Older ? index_ - 1 : index_ + 1);
+        const auto link = Older ? record.prev() : record.next();
+        const auto cap = state_field<&RingState::capacity>();
+        const auto target = Older ? RingBuffer::backward_offset(previous, link, cap)
+                                  : RingBuffer::forward_offset(previous, link, cap);
+        seek(target, Older ? index_ - 1 : index_ + 1);
         if (current_.empty())
             return;
 
         const Record candidate{current_};
         if constexpr (Older) {
-            if (candidate.next() != previous || candidate.counter() >= record.counter())
+            if (candidate.next() != link || candidate.counter() >= record.counter())
                 fail(RingError::corrupted_link);
         } else {
-            if (candidate.prev() != previous || candidate.counter() <= record.counter())
+            if (candidate.prev() != link || candidate.counter() <= record.counter())
                 fail(RingError::corrupted_link);
         }
     }
@@ -315,10 +320,9 @@ namespace logweaver::impl {
             return total;
 
         const auto first = probe.state_field<&RingState::first>();
-        const auto distance = [&](offset_t offset) {
-            return offset >= first ? offset - first : capacity() - first + offset;
-        };
-        if (!head.current_.empty() && distance(cursor.offset) < distance(probe.offset()) / 2) {
+        const auto cap = capacity();
+        if (!head.current_.empty() && cursor.offset < cap &&
+            RingBuffer::distance(first, cursor.offset, cap) < RingBuffer::distance(first, probe.offset(), cap) / 2) {
             while (!head.current_.empty() && Record{head.current_}.counter() <= cursor.counter)
                 head.step<false>();
             if (head.error() != RingError::none || head.current_.empty())

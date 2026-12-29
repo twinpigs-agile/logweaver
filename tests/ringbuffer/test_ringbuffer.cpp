@@ -86,8 +86,8 @@ namespace logweaver::impl {
 
         ASSERT_TRUE(record);
 
-        EXPECT_EQ(record->record.prev(), record->offset);
-        EXPECT_EQ(record->record.next(), record->offset);
+        EXPECT_EQ(record->record.prev(), 0u);
+        EXPECT_EQ(record->record.next(), 0u);
 
         const auto next = ring.next(*record);
         const auto prev = ring.prev(*record);
@@ -459,8 +459,11 @@ namespace logweaver::impl {
         EXPECT_EQ(first->record.message(), "A");
         EXPECT_EQ(last->record.message(), "C");
 
-        EXPECT_EQ(first->record.next(), last->offset);
-        EXPECT_EQ(last->record.prev(), first->offset);
+        const auto gap = last->offset - first->offset;
+        EXPECT_EQ(first->record.next(), gap);
+        EXPECT_EQ(last->record.prev(), gap);
+        EXPECT_EQ(last->record.next(), ring.capacity() - gap);
+        EXPECT_EQ(first->record.prev(), ring.capacity() - gap);
     }
 
 
@@ -851,6 +854,7 @@ namespace logweaver::impl {
             ASSERT_TRUE(forward);
 
             const auto first_offset = forward->offset;
+            offset_t circuit{};
 
             for (const auto& value : expected) {
                 ASSERT_TRUE(forward);
@@ -860,11 +864,20 @@ namespace logweaver::impl {
                     value
                 );
 
-                forward = ring.next(*forward);
+                const auto successor = ring.next(*forward);
+                ASSERT_TRUE(successor);
+                const auto step = successor->offset >= forward->offset
+                    ? successor->offset - forward->offset
+                    : ring.capacity() - forward->offset + successor->offset;
+                EXPECT_EQ(forward->record.next(), step);
+                EXPECT_EQ(successor->record.prev(), step);
+                circuit += step;
+                forward = successor;
             }
 
             ASSERT_TRUE(forward);
 
+            EXPECT_EQ(circuit, expected.size() == 1 ? 0u : ring.capacity());
             EXPECT_EQ(forward->offset, first_offset);
 
             auto backward = ring.last();

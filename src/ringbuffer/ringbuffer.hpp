@@ -12,15 +12,16 @@ namespace logweaver::impl {
 
     struct RingState {
 
-        // "LGWRING" + version 5
-        static constexpr std::uint64_t signature_v5 =
-            0x05474E495257474CULL;
+        // "LGWRING" + version 6
+        static constexpr std::uint64_t signature_v6 =
+            0x06474E495257474CULL;
 
         std::uint64_t signature{};
 
         std::uint64_t capacity{};
         std::uint64_t generation{};
 
+        // Absolute offsets within the data area, independent of record links.
         offset_t first{invalid_offset};
         offset_t last{invalid_offset};
 
@@ -85,6 +86,17 @@ namespace logweaver::impl {
     };
 
 
+    // Consumer-owned position of the last processed record in one ring.
+    // The counter is authoritative. The offset is only a hint and may be
+    // omitted when restoring a checkpoint. Reset on storage replacement.
+    struct ReadCursor {
+        counter_t counter{};
+        offset_t offset{invalid_offset};
+
+        bool operator==(const ReadCursor&) const = default;
+    };
+
+
     enum class RingError {
         none,
         buffer_too_small,
@@ -102,7 +114,8 @@ namespace logweaver::impl {
         configuration_lost,
         metadata_lost,
         unsupported_version,
-        invalid_index
+        invalid_index,
+        full_snapshot_required
     };
 
 
@@ -232,6 +245,7 @@ namespace logweaver::impl {
 
         friend class RingBuffers;
         friend class RingReader;
+        friend class RingSnapshot;
 
         MutableBlob buffer_;
 
@@ -267,6 +281,34 @@ namespace logweaver::impl {
         bool valid_offset(offset_t offset) const noexcept;
 
 
+        // Endpoints are absolute positions in the ring's data area.
+        static constexpr offset_t distance(offset_t from, offset_t to, offset_t cap) noexcept
+        {
+            return to >= from ? to - from : cap - from + to;
+        }
+
+
+        // Reject whole turns instead of reducing malformed links modulo cap.
+        // Split at the boundary so neither addition nor subtraction can overflow.
+        static constexpr offset_t forward_offset(offset_t from, offset_t step, offset_t cap) noexcept
+        {
+            if (from >= cap || step >= cap)
+                return invalid_offset;
+
+            const auto remaining = cap - from;
+            return step >= remaining ? step - remaining : from + step;
+        }
+
+
+        static constexpr offset_t backward_offset(offset_t from, offset_t step, offset_t cap) noexcept
+        {
+            if (from >= cap || step >= cap)
+                return invalid_offset;
+
+            return step > from ? cap - (step - from) : from - step;
+        }
+
+
         [[nodiscard]]
         bool valid_links(offset_t offset, const Record& record) const noexcept;
 
@@ -278,17 +320,7 @@ namespace logweaver::impl {
 
 
         [[nodiscard]]
-        bool set_prev(
-            offset_t offset,
-            offset_t prev
-        ) noexcept;
-
-
-        [[nodiscard]]
-        bool set_next(
-            offset_t offset,
-            offset_t next
-        ) noexcept;
+        bool link(offset_t from, offset_t to) noexcept;
 
 
         void invalidate(offset_t offset) noexcept;

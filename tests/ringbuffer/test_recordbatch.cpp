@@ -384,7 +384,8 @@ namespace logweaver::impl {
         EXPECT_EQ((*it).counter(), 3u);
         EXPECT_EQ((*copy).counter(), 2u);
         EXPECT_EQ(saved.raw().data(), output.data());
-        EXPECT_EQ(saved.next(), 2 * length + 9);
+        EXPECT_EQ(saved.prev(), length);
+        EXPECT_EQ(saved.next(), length + 9);
         EXPECT_TRUE(std::ranges::equal(saved.raw(), reader.from_end(1)->record.raw()));
         EXPECT_TRUE(std::ranges::equal((*it).raw(), reader.last()->record.raw()));
         EXPECT_EQ(++it, batch.end());

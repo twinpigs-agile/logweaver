@@ -41,6 +41,44 @@ namespace logweaver::impl {
             return result;
         }
 
+        // Only the copied interval and expected counters are available here.
+        void check_fragment(Blob bytes, std::span<const counter_t> expected)
+        {
+            ASSERT_FALSE(expected.empty());
+            std::size_t offset{};
+            offset_t incoming{};
+            for (std::size_t i = 0; i < expected.size(); ++i) {
+                const auto record = read_record(bytes.subspan(offset));
+                ASSERT_TRUE(record);
+                ASSERT_TRUE(check_integrity(*record));
+                EXPECT_EQ(record->counter(), expected[i]);
+                if (i)
+                    EXPECT_EQ(record->prev(), incoming);
+                if (i + 1 == expected.size()) {
+                    EXPECT_EQ(offset + record->size(), bytes.size());
+                    break;
+                }
+
+                incoming = record->next();
+                ASSERT_GE(incoming, record->size());
+                ASSERT_LT(incoming, bytes.size() - offset);
+                offset += incoming;
+            }
+
+            for (auto counter : expected | std::views::reverse) {
+                const auto record = read_record(bytes.subspan(offset));
+                ASSERT_TRUE(record);
+                EXPECT_EQ(record->counter(), counter);
+                if (counter == expected.front())
+                    break;
+                ASSERT_GT(record->prev(), 0u);
+                ASSERT_LE(record->prev(), offset);
+                offset -= record->prev();
+            }
+            EXPECT_EQ(offset, 0u);
+        }
+
+
         // A standard adaptor can attempt to dereference a failed base iterator
         // before its next sentinel comparison. Check the intact prefix as well
         // as the error so a spurious record or a nonterminating loop fails.
@@ -345,6 +383,91 @@ namespace logweaver::impl {
     }
 
 
+    TEST(CollectionIteratorTest, LinearizedFragmentsPreserveHolesAndWrapPadding)
+    {
+        constexpr auto unit = stride + 1;
+        constexpr auto padding = 17u;
+        const Counters sizes{header + 6 * unit + padding};
+        Memory memory(*RingBuffers::required_size(sizes));
+        RingBuffers rings{memory};
+        ASSERT_EQ(rings.initialize(sizes, fixture::metadata), RingError::none);
+        for (counter_t i = 1; i <= 8; ++i) {
+            const auto written = rings.write(0, {.message = "x"});
+            ASSERT_TRUE(written);
+            EXPECT_EQ(written.offset, ((i - 1) % 6) * unit);
+        }
+        ASSERT_EQ(rings.validate(), RingError::none);
+
+        // Lose record 4 and both state copies. Repair must recreate the gap
+        // from 3 to 5 and the wrap from 6 to 7 without relying on old links.
+        auto region = fixture::ring(MutableBlob{memory}, sizes, 0);
+        auto data = fixture::records(region);
+        data[3 * unit + stride] ^= std::byte{1};
+        ASSERT_TRUE(update_next(data.subspan(5 * unit), invalid_offset));
+        fixture::erase_states(region);
+        ASSERT_TRUE(rings.repair());
+        ASSERT_EQ(rings.validate(), RingError::none);
+
+        const auto reader = *rings.buffer(0);
+        const Counters expected{3, 5, 6, 7, 8};
+        const std::array<std::size_t, 5> offsets{2 * unit, 4 * unit, 5 * unit, 0, unit};
+        EXPECT_EQ(collect(reader), expected);
+        EXPECT_EQ(collect(reader.newest_first()), (Counters{8, 7, 6, 5, 3}));
+        const auto state = RingBuffer{region}.state();
+        ASSERT_TRUE(state);
+        EXPECT_EQ(state->first, offsets.front());
+        EXPECT_EQ(state->last, offsets.back());
+        auto it = reader.begin();
+        for (std::size_t i = 0; i < offsets.size(); ++i, ++it) {
+            ASSERT_NE(it, reader.end());
+            EXPECT_EQ(it.cursor(), (ReadCursor{expected[i], offsets[i]}));
+            const auto next = offsets[(i + 1) % offsets.size()];
+            const auto distance = (data.size() + next - offsets[i]) % data.size();
+            EXPECT_EQ((*it).next(), distance);
+            const auto successor = read_record(data.subspan(next));
+            ASSERT_TRUE(successor);
+            EXPECT_EQ(successor->prev(), distance);
+        }
+
+        // Copy every chronological subinterval as one or two raw spans.
+        const auto original = memory;
+        for (std::size_t i = 0; i < offsets.size(); ++i) {
+            for (std::size_t j = i; j < offsets.size(); ++j) {
+                SCOPED_TRACE(::testing::Message() << i << " through " << j);
+                Memory copy;
+                auto start = offsets[i];
+                if (start > offsets[j]) {
+                    copy.insert(copy.end(), data.begin() + start, data.end());
+                    start = 0;
+                }
+                copy.insert(copy.end(), data.begin() + start, data.begin() + offsets[j] + unit);
+                check_fragment(copy, std::span{expected}.subspan(i, j - i + 1));
+            }
+        }
+
+        Memory packed(expected.size() * unit);
+        const auto result = reader.copy_after(0, packed);
+        ASSERT_TRUE(result);
+        EXPECT_EQ(result.bytes, packed.size());
+        EXPECT_EQ(result.cursor, (ReadCursor{8, unit}));
+        EXPECT_EQ(collect(RecordBatch{packed}), expected);
+        for (std::size_t i = 0; i < offsets.size(); ++i)
+            EXPECT_TRUE(std::ranges::equal(Blob{packed}.subspan(i * unit, unit), data.subspan(offsets[i], unit)));
+        EXPECT_EQ(memory, original);
+
+        // Evict across the hole, then fill it without evicting record 5.
+        const auto evict = rings.write(0, {.message = "y"});
+        ASSERT_TRUE(evict);
+        EXPECT_EQ(evict.evicted, 1u);
+        const auto fill = rings.write(0, {.message = "z"});
+        ASSERT_TRUE(fill);
+        EXPECT_EQ(fill.offset, 3 * unit);
+        EXPECT_EQ(fill.evicted, 0u);
+        EXPECT_EQ(collect(reader), (Counters{5, 6, 7, 8, 9, 10}));
+        EXPECT_EQ(rings.validate(), RingError::none);
+    }
+
+
     TEST(CollectionIteratorTest, TakeLastHundredFromLongerHistory)
     {
         const Counters sizes{header + 120 * RecordHeader::serialized_size};
@@ -567,7 +690,7 @@ namespace logweaver::impl {
         EXPECT_EQ(collect(reader.newest_first()), (Counters{5, 4}));
 
         // Encode a good CRC and valid links, but exceed the state's watermark.
-        ASSERT_TRUE(write_record(middle, maximum, length, 3 * length, {}));
+        ASSERT_TRUE(write_record(middle, maximum, length, length, {}));
         EXPECT_EQ(collect(reader.oldest_first()), (Counters{1, 2}));
         EXPECT_EQ(collect(reader.newest_first()), (Counters{5, 4}));
         EXPECT_NE(reader.after(2).begin().error(), RingError::none);
@@ -617,7 +740,7 @@ namespace logweaver::impl {
         EXPECT_NE(rings.validate(), RingError::none);
         EXPECT_EQ(collect(*rings.buffer(4)), (Counters{1, 2}));
 
-        ASSERT_TRUE(update_next(middle, stride));
+        ASSERT_TRUE(update_next(middle, 2 * stride));
         auto current = rings.buffer(4)->begin();
         const auto end = rings.buffer(4)->end();
         std::size_t steps{};
@@ -639,6 +762,68 @@ namespace logweaver::impl {
     }
 
 
+    TEST_F(CollectionTest, RejectMalformedDistancesEvenWithMatchingInverse)
+    {
+        for (int i = 0; i < 5; ++i)
+            ASSERT_TRUE(rings.write(4, {}));
+
+        const auto reader = *rings.buffer(4);
+        const auto cap = reader.capacity();
+        auto data = fixture::records(fixture::ring(MutableBlob{memory}, sizes, 4));
+        auto middle = data.subspan(2 * stride);
+        for (auto change : {update_next, update_prev}) {
+            // Include a target at the very end with no room for a header,
+            // and a full extra turn that would alias the correct neighbor.
+            for (auto step : Counters{0, 1, stride - 1, 3 * stride - 1, cap, cap + stride, maximum}) {
+                SCOPED_TRACE(step);
+                ASSERT_TRUE(change(middle, step));
+                const auto damaged = read_record(middle);
+                ASSERT_TRUE(damaged);
+                EXPECT_TRUE(check_integrity(*damaged));
+                const auto before = memory;
+                EXPECT_EQ(rings.validate(), RingError::corrupted_link);
+                EXPECT_EQ(collect(reader), (Counters{1, 2}));
+                EXPECT_EQ(collect(reader.newest_first()), (Counters{5, 4}));
+                EXPECT_FALSE(reader.from_end(2));
+                EXPECT_FALSE(reader.find_after(2));
+                Memory output(cap);
+                const auto prefix = reader.copy_after(0, output);
+                EXPECT_EQ(prefix.error, RingError::corrupted_link);
+                EXPECT_EQ(prefix.records, 2u);
+                EXPECT_EQ(prefix.cursor, (ReadCursor{2, stride}));
+                EXPECT_EQ(memory, before);
+                ASSERT_TRUE(rings.repair());
+                EXPECT_EQ(rings.validate(), RingError::none);
+                EXPECT_EQ(collect(reader), (Counters{1, 2, 3, 4, 5}));
+            }
+        }
+    }
+
+
+    TEST_F(CollectionTest, InvalidClosingDistanceBlocksEvictionBeforeReservation)
+    {
+        for (int i = 0; i < 7; ++i)
+            ASSERT_TRUE(rings.write(4, {}));
+
+        auto data = fixture::records(fixture::ring(MutableBlob{memory}, sizes, 4));
+        const auto reader = *rings.buffer(4);
+        ASSERT_TRUE(update_prev(data.subspan(2 * stride), stride + data.size()));
+        ASSERT_TRUE(update_next(data.subspan(stride), stride + data.size()));
+        const auto before = memory;
+        EXPECT_EQ(reader.begin().error(), RingError::corrupted_link);
+        EXPECT_EQ(reader.rbegin().error(), RingError::corrupted_link);
+        EXPECT_FALSE(reader.first());
+        EXPECT_FALSE(reader.last());
+        EXPECT_EQ(rings.validate(), RingError::corrupted_link);
+        EXPECT_EQ(rings.write(4, {}).error, RingError::corrupted_link);
+        EXPECT_EQ(memory, before);
+        ASSERT_TRUE(rings.repair());
+        ASSERT_EQ(rings.validate(), RingError::none);
+        EXPECT_EQ(collect(reader), (Counters{3, 4, 5, 6, 7}));
+        EXPECT_EQ(rings.write(4, {}).counter, 8u);
+    }
+
+
     TEST_F(CollectionTest, ReciprocalCycleShorterThanStoredCount)
     {
         for (int number = 0; number < 5; ++number)
@@ -650,8 +835,9 @@ namespace logweaver::impl {
         ASSERT_TRUE(oldest);
         ASSERT_TRUE(newest);
         auto data = fixture::records(fixture::ring(MutableBlob{memory}, sizes, 4));
-        ASSERT_TRUE(update_next(data.subspan(oldest->offset), newest->offset));
-        ASSERT_TRUE(update_prev(data.subspan(newest->offset), oldest->offset));
+        const auto skip = newest->offset - oldest->offset;
+        ASSERT_TRUE(update_next(data.subspan(oldest->offset), skip));
+        ASSERT_TRUE(update_prev(data.subspan(newest->offset), skip));
 
         EXPECT_EQ(reader.validate(), RingError::corrupted_link);
         EXPECT_FALSE(reader.from_end(1));
@@ -1141,14 +1327,14 @@ namespace logweaver::impl {
         // Ten overlapping false candidates claim the entire remaining tail.
         for (std::size_t offset = 0; offset < 10 * stride; offset += stride) {
             const RecordHeader candidate{
-                .signature = RecordHeader::signature_v5,
+                .signature = RecordHeader::signature_v6,
                 .counter = 1,
                 .message_size = static_cast<message_size_t>(11 * stride - offset)
             };
             write_header(data.subspan(offset), candidate);
         }
 
-        ASSERT_TRUE(write_record(data.subspan(10 * stride), 7, 10 * stride, 10 * stride, {.message = "ok"}));
+        ASSERT_TRUE(write_record(data.subspan(10 * stride), 7, 0, 0, {.message = "ok"}));
         fixture::erase_states(region);
         EXPECT_EQ(RingBuffer{region}.repair().error, RingError::recovery_failed);
         const auto result = rings.repair();
@@ -1158,6 +1344,13 @@ namespace logweaver::impl {
         const auto surviving = rings.buffer(0)->first();
         ASSERT_TRUE(surviving);
         EXPECT_EQ(surviving->record.message(), "ok");
+        EXPECT_EQ(surviving->offset, 10 * stride);
+        EXPECT_EQ(surviving->record.prev(), 0u);
+        EXPECT_EQ(surviving->record.next(), 0u);
+        EXPECT_EQ(rings.buffer(0)->begin().cursor().offset, 10 * stride);
+        EXPECT_EQ(rings.buffer(0)->rbegin().cursor().offset, 10 * stride);
+        EXPECT_EQ(rings.buffer(0)->next(*surviving)->offset, surviving->offset);
+        EXPECT_EQ(rings.buffer(0)->prev(*surviving)->offset, surviving->offset);
         EXPECT_EQ(rings.write(0, {}).counter, 8u);
     }
 
@@ -1216,7 +1409,7 @@ namespace logweaver::impl {
         EXPECT_EQ(memory, before);
         EXPECT_EQ(rings.write(1, {}).counter, 3u);
 
-        ASSERT_TRUE(write_record(data.subspan(stride), 1, 0, 0, {}));
+        ASSERT_TRUE(write_record(data.subspan(stride), 1, stride, stride, {}));
         EXPECT_EQ(rings.validate(), RingError::corrupted_record);
         const auto ambiguous = memory;
         EXPECT_EQ(rings.repair().error, RingError::corrupted_record);
@@ -1269,15 +1462,19 @@ namespace logweaver::impl {
         const auto healthy = memory;
         for (auto side : {0, 1}) {
             const auto check = [&]<class Header>(MutableBlob bytes) {
-                bytes[7] = std::byte{6};
-                fixture::checksum<Header>(bytes);
-                const auto before = memory;
-                EXPECT_EQ(rings.validate(), RingError::unsupported_version);
-                EXPECT_EQ(rings.repair(sizes).error, RingError::unsupported_version);
-                EXPECT_EQ(memory, before);
-                std::ranges::copy(healthy, memory.begin());
+                EXPECT_EQ(bytes[7], std::byte{6});
+                for (auto version : {std::byte{5}, std::byte{7}}) {
+                    bytes[7] = version;
+                    fixture::checksum<Header>(bytes);
+                    const auto before = memory;
+                    EXPECT_EQ(rings.validate(), RingError::unsupported_version);
+                    EXPECT_EQ(rings.repair(sizes).error, RingError::unsupported_version);
+                    EXPECT_EQ(memory, before);
+                    std::ranges::copy(healthy, memory.begin());
+                }
             };
             auto bytes = MutableBlob{memory};
+            check.operator()<storage::Config>(storage::config_bytes(bytes, side));
             check.operator()<storage::Global>(storage::state_bytes(bytes, side));
             check.operator()<storage::Metadata>(storage::metadata_bytes(bytes, side));
             auto ring = fixture::ring(bytes, sizes, 1);

@@ -4,6 +4,7 @@
 #include "../clockmetadata.hpp"
 #include "ringbuffer.hpp"
 #include "recordbatch.hpp"
+#include "ringsnapshot.hpp"
 
 #include <iterator>
 #include <limits>
@@ -12,16 +13,6 @@
 
 
 namespace logweaver::impl {
-
-    // Consumer-owned position of the last processed record in one ring.
-    // The counter is authoritative. The offset is only a hint and may be
-    // omitted when restoring a checkpoint. Reset on storage replacement.
-    struct ReadCursor {
-        counter_t counter{};
-        offset_t offset{invalid_offset};
-
-        bool operator==(const ReadCursor&) const = default;
-    };
 
     struct CopyResult {
         RingError error{};
@@ -206,6 +197,12 @@ namespace logweaver::impl {
         [[nodiscard]]
         CopyResult copy_after(ReadCursor cursor, MutableBlob destination,
                               std::size_t max_records = std::numeric_limits<std::size_t>::max()) const noexcept;
+
+        // Under the caller's lock, copy a physical interval including the
+        // hinted position. Pass invalid_offset for full coverage. Validate
+        // the snapshot after unlocking, before consuming or committing it.
+        [[nodiscard]]
+        SnapshotResult snapshot_after(ReadCursor committed, MutableBlob destination) const noexcept;
 
         [[nodiscard]]
         RingError validate() const noexcept { return ring_.validate(); }

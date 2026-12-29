@@ -1,6 +1,6 @@
 # Shared local storage
 
-`Storage(path, sizes)` opens or creates a v5 file. Sizes include both ring
+`Storage(path, sizes)` opens or creates a v6 file. Sizes include both ring
 headers. `Storage(path)` only opens an existing file. Opening always validates
 the collection and attempts recovery if needed. A missing or conflicting UUID
 prevents access. A changed OS boot ID updates the clock generation and clears
@@ -39,8 +39,24 @@ available through `record.severity()` even when several levels share a ring.
 Keep the storage instance alive for the whole scope of the guard. Never
 reacquire the same mutex on that thread. Readers, iterators and record views
 borrow mapped bytes and must stay inside the guard. For longer processing,
-use `copy_after` under the guard and inspect the caller-owned batch afterwards.
+use `copy_after` or `snapshot_after` under the guard and process the copy afterwards.
 Do not reinitialize a live collection through the guard.
+
+## Record links in v6
+
+`RingState::first`, `RingState::last` and `ReadCursor::offset` are absolute byte
+offsets from the start of the ring's data area. A record's `next()` and its
+successor's `prev()` store the same distance between record starts, including
+holes and unused bytes at wraparound. A single record has two zero links.
+In a larger ring the forward distances, including the closing link, sum to
+the data capacity.
+
+To traverse a linear copy of a chronological interval, keep every byte from
+the first record start through the last record end, joining the two spans
+at wraparound. Add `next()` or subtract `prev()` from the local record start.
+Stop at the interval endpoints and check each step against the copy bounds.
+The links need no adjustment. The `copy_after` method packs the records
+without gaps. Use `RecordBatch` for those bytes.
 
 ## Incremental reads
 
@@ -83,6 +99,61 @@ A valid saved position allows constant-time resumption. A stale position
 falls back to counter search. `reader.unread_count(cursor)` counts surviving
 records, excluding gaps. It returns an empty optional on a failed search.
 Counting may walk the ring because record headers contain no ordinal.
+
+## Physical snapshots
+
+Use `snapshot_after` to keep the locked work independent of the record count.
+Acquisition reads the ring state and, when needed, the last record header.
+It copies the physical interval in one or two operations, preserving holes,
+wrap padding and links. The hint selects the start of the copy, inclusive.
+It is never used to look up a record. Unsuitable hints select the full live
+interval. Keep the destination separate from storage and leave the copied
+bytes unchanged while using the snapshot, its iterators or its records.
+
+```cpp
+#include "storage.hpp"
+
+logweaver::impl::SnapshotResult read_snapshot(
+    logweaver::impl::Storage& storage, std::size_t index,
+    logweaver::impl::ReadCursor committed, std::span<std::byte> output)
+{
+    using namespace logweaver::impl;
+    const auto acquire = [&](ReadCursor hint) -> SnapshotResult {
+        auto access = storage.lock();
+        const auto reader = access->buffer(index);
+        if (!reader)
+            return {.error = RingError::invalid_index};
+        return reader->snapshot_after(hint, output);
+    };
+
+    auto result = acquire(committed);
+    if (result)
+        result.error = result.snapshot.validate();
+    if (result.error == RingError::full_snapshot_required) {
+        result = acquire({committed.counter, invalid_offset});
+        if (result)
+            result.error = result.snapshot.validate();
+    }
+    return result;
+}
+```
+
+On `buffer_too_small`, the destination is untouched. Grow it outside the
+lock to at least `required_bytes` and retry. The required size can change
+between acquisitions. The ring data capacity always suffices.
+
+Validation walks backward from the copied tail through the first record
+at or below the committed counter or the actual ring head. It checks CRCs,
+framing, counter order and links on that path. An insufficient prefix can
+require a full copy. Corruption is reported separately. A full copy never
+requests another full copy. The ring watermark can exceed the surviving
+tail counter after recovery, so only the validated tail can advance a cursor.
+
+After successful validation, iterate `result.snapshot` or
+`result.snapshot.newest_first()` for the unread records. Save
+`result.snapshot.cursor()` only after accepting all of them. Before validation,
+on failure or with no unread records, the range is empty and the snapshot
+retains the cursor supplied to that acquisition.
 
 ## Opening the default storage
 
@@ -157,7 +228,7 @@ constructor always uses the supplied path.
   directory. Protect the directory from replacement by untrusted accounts.
 - Use one stable filename. Hard links are rejected. Never remove, truncate,
   resize or replace either live file. The lock file is native coordination
-  state and is separate from the portable v5 bytes.
+  state and is separate from the portable v6 bytes.
 - On Linux the volume must support open-file-description locks and shared
   futexes. All clients need a compatible pthread ABI and a consistent boot ID.
   A shared `/dev/shm` or identical absolute mount path is unnecessary.

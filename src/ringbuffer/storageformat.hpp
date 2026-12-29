@@ -6,11 +6,11 @@
 
 namespace logweaver::impl::storage {
 
-    // v5, from either edge towards the centre:
+    // v6, from either edge towards the centre:
     // Config | Global | Metadata | Descriptor[count] | rings (and optional slack).
     // Each block is little-endian, including the blocks at the far end.
     struct Config {
-        static constexpr std::uint64_t magic = 0x055445535657474CULL;
+        static constexpr std::uint64_t magic = 0x065445535657474CULL;
         std::uint64_t signature{magic};
         std::uint64_t total{};
         std::uint64_t count{};
@@ -40,7 +40,7 @@ namespace logweaver::impl::storage {
     };
 
     struct Global {
-        static constexpr std::uint64_t magic = 0x05544E435657474CULL;
+        static constexpr std::uint64_t magic = 0x06544E435657474CULL;
         std::uint64_t signature{magic};
         std::uint64_t generation{};
         counter_t counter{};
@@ -52,7 +52,7 @@ namespace logweaver::impl::storage {
     };
 
     struct Metadata {
-        static constexpr std::uint64_t magic = 0x0541544D5657474CULL;
+        static constexpr std::uint64_t magic = 0x0641544D5657474CULL;
         std::uint64_t signature{magic};
         std::uint64_t generation{};
         std::uint64_t uuid_high{}, uuid_low{};

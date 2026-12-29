@@ -66,12 +66,14 @@ namespace logweaver::impl {
 
     struct RecordHeader {
 
-        // "LGWVREC" + version 5
-        static constexpr std::uint64_t signature_v5 =
-            0x054345525657474CULL;
+        // "LGWVREC" + version 6
+        static constexpr std::uint64_t signature_v6 =
+            0x064345525657474CULL;
 
         std::uint64_t signature{};
 
+        // Start-to-start byte distances, backward and forward respectively.
+        // Include gaps and wrap padding. Both are zero only for a singleton.
         offset_t prev{};
         offset_t prev_inv{};
 

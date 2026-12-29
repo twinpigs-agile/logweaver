@@ -11,7 +11,8 @@ namespace logweaver::impl {
 
     // A batch borrows exactly the copied bytes. They must remain stable for
     // all iterators, records and field views, independently of the source ring.
-    // The original ring offsets have no meaning in this linear address space.
+    // Packed copies omit gaps included in the original relative links, so
+    // advance by serialized size even when the links are intact.
     class RecordBatch : public std::ranges::view_interface<RecordBatch> {
 
     public:

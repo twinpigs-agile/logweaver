@@ -23,6 +23,8 @@ set(LOGWEAVER_CORE_SOURCES
         src/ringbuffer/storageformat.hpp
         src/ringbuffer/ringbuffers.cpp
         src/ringbuffer/ringiterator.cpp
+        src/ringbuffer/ringsnapshot.hpp
+        src/ringbuffer/ringsnapshot.cpp
 )
 
 
@@ -168,6 +170,7 @@ if(BUILD_TESTING)
             tests/ringbuffer/test_ringbuffer.cpp
             tests/ringbuffer/test_ringbuffers.cpp
             tests/ringbuffer/test_recordbatch.cpp
+            tests/ringbuffer/test_ringsnapshot.cpp
             tests/storage/test_config.cpp
     )
 

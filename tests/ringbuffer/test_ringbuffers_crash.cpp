@@ -175,6 +175,46 @@ namespace logweaver::impl {
     }
 
 
+    TEST(CollectionCopyTest, SnapshotUsesOnlyPhysicalSpansAndDefersPayloadChecks)
+    {
+        constexpr auto length = RecordHeader::serialized_size;
+        constexpr std::array<std::uint64_t, 1> partition{RingHeader::serialized_size + 6 * length + 11};
+        Memory memory(*RingBuffers::required_size(partition));
+        RingBuffers rings{memory};
+        ASSERT_EQ(rings.initialize(partition, fixture::metadata), RingError::none);
+        const auto reader = *rings.buffer(0);
+        Memory output(reader.capacity());
+        auto data = fixture::records(fixture::ring(MutableBlob{memory}, partition, 0));
+        for (int i = 0; i < 8; ++i)
+            ASSERT_TRUE(rings.write(0, {}));
+        data[4 * length + RecordHeader::Layout::offset<&RecordHeader::crc>()] ^= std::byte{1};
+        ASSERT_TRUE(rings.repair());
+
+        const auto check = [&](ReadCursor saved, std::size_t runs, std::size_t checks) {
+            SnapshotResult result;
+            const auto before = iterator_seeks;
+            watched = data;
+            payload_checks = 0;
+            const auto writes = capture(output, [&] { result = reader.snapshot_after(saved, output); });
+            EXPECT_EQ(iterator_seeks, before);
+            EXPECT_EQ(payload_checks, 0u);
+            EXPECT_EQ(store_count(), runs);
+            EXPECT_EQ(writes.size(), result.bytes);
+            watched = output;
+            EXPECT_TRUE(result);
+            EXPECT_EQ(result.snapshot.validate(), RingError::none);
+            EXPECT_EQ(payload_checks, checks);
+            EXPECT_EQ(std::ranges::distance(result.snapshot.rbegin(), result.snapshot.rend()), result.snapshot.size());
+            EXPECT_EQ(payload_checks, checks);
+            watched = {};
+        };
+        check({}, 2, 5);
+        check({4, 3 * length}, 2, 4);
+        check({7, 0}, 1, 2);
+        check({8, length}, 0, 0);
+    }
+
+
     TEST(CollectionCopyTest, OneStorePerPhysicalRun)
     {
         constexpr auto length = RecordHeader::serialized_size;
