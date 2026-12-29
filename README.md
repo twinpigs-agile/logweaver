@@ -85,7 +85,7 @@ the cached PID.
 The daemon runs one instance per storage. Opening storage must succeed.
 Lifecycle and failure diagnostics use system severity. If a diagnostic
 cannot be recorded, startup and graceful shutdown can still succeed.
-The main loop does not yet run collection or open any SQLite files.
+The daemon collects all rings into SQLite on its application thread.
 The daemon and its tests use SQLite from Conan. The client has no SQLite
 dependency. With a C++20 Conan profile and Ninja, build the daemon from
 the source directory.
@@ -147,6 +147,41 @@ The service account needs access to the selected data directory. The SCM
 service environment can differ from your interactive shell. For MinGW
 builds, deploy the compiler runtime DLLs installed alongside the executable.
 
+## Collection settings
+
+Place [logweaverd.conf](examples/logweaverd.conf) next to `logweaver.conf`.
+The daemon reads it at startup. A missing file or omitted settings use
+the following defaults.
+
+```ini
+[database]
+driver = sqlite
+directory = database
+max_open_databases = 16
+max_idle_events = 1000
+
+[collector]
+interval_ms = 1000
+```
+
+Relative directories resolve under the LogWeaver data directory. Absolute
+paths are also supported. The daemon creates the database directory on
+demand. Use a positive daily file limit, a nonnegative idle event limit
+and a collection interval from 1 to 2147483647 milliseconds. Unsupported
+drivers, duplicate or unknown settings and invalid values prevent startup.
+
+The first pass runs immediately. After each pass or database failure the
+daemon waits for the configured interval. A database outage does not
+prevent startup. SQLite waits up to 100 ms for short-lived locks.
+The daemon reports the first failure, reopens SQLite
+and reloads the committed checkpoints on retry. It reports recovery once
+after a complete pass succeeds. During a prolonged outage the rings can
+evict unread records.
+
+Shutdown interrupts the wait and lets a running pass finish. No final
+pass is started. The next launch collects surviving records including
+the previous shutdown diagnostic.
+
 ## SQLite event storage
 
 The internal [SQLiteDatabase](src/daemon/sqlitedatabase.hpp) accepts a
@@ -173,8 +208,8 @@ as zero. Representable source fields and the attachment are preserved.
 If the event time is invalid, the diagnostic uses `received_ns` for its UTC
 time and file date. Its key is recorded in `metadata.db` in the
 `reception_routed` table as part of the same transaction so a retry after
-midnight cannot insert it into another daily file. Diagnostics do not go
-back into the logging rings. Use a fresh database directory for this schema.
+midnight cannot insert it into another daily file. These numeric conversion
+diagnostics stay in SQLite. Use a fresh database directory for this schema.
 
 Daily transactions commit before eviction and at the end of each snapshot.
 Only then does `metadata.db` advance `checkpoints(storage_id, ring, counter)`.

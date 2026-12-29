@@ -1,20 +1,15 @@
 // File: src/storage/config.hpp
 #pragma once
 
+#include "../ini.hpp"
 #include "../severity.hpp"
 
 #include <filesystem>
 #include <iosfwd>
-#include <stdexcept>
 #include <vector>
 
 
 namespace logweaver::impl {
-
-    class ConfigError : public std::invalid_argument {
-    public:
-        using std::invalid_argument::invalid_argument;
-    };
 
     // Creation settings only. A published file contains its own configuration.
     struct StorageConfig {

@@ -1,6 +1,7 @@
 // File: src/daemon/host.hpp
 #pragma once
 
+#include <chrono>
 #include <filesystem>
 #include <string_view>
 
@@ -25,7 +26,8 @@ namespace logweaver::impl::daemon {
 
         void prepare();
         void ready();
-        void wait_for_stop();
+        // Zero polls for an already pending stop, negative waits indefinitely.
+        bool wait_for_stop(std::chrono::milliseconds timeout = std::chrono::milliseconds{-1});
     };
 
     using Run = int (*)(Host&);

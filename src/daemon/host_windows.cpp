@@ -177,14 +177,18 @@ namespace logweaver::impl::daemon {
         }
     }
 
-    void Host::wait_for_stop()
+    bool Host::wait_for_stop(std::chrono::milliseconds timeout)
     {
         const HANDLE events[]{interrupted, state.stop.value};
-        const auto result = WaitForMultipleObjects(2, events, FALSE, INFINITE);
+        const auto ms = timeout.count() < 0 ? INFINITE : static_cast<DWORD>(timeout.count());
+        const auto result = WaitForMultipleObjects(2, events, FALSE, ms);
+        if (result == WAIT_TIMEOUT)
+            return false;
         if (result != WAIT_OBJECT_0 && result != WAIT_OBJECT_0 + 1)
             fail("wait for shutdown");
         if (service)
             report_service(SERVICE_STOP_PENDING);
+        return true;
     }
 
     namespace {

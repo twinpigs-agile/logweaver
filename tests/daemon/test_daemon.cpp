@@ -1,4 +1,7 @@
 // File: tests/daemon/test_daemon.cpp
+#include "sql.hpp"
+#include "../../src/daemon/daemonconfig.hpp"
+#include "../../src/ini.hpp"
 #include "../../src/platform/clock.hpp"
 #include "../../src/platform/paths.hpp"
 #include "../../src/storage/storage.hpp"
@@ -27,6 +30,8 @@ namespace logweaver::impl {
 
         namespace fs = std::filesystem;
         using namespace std::chrono_literals;
+        using daemon::DaemonConfig;
+        using daemon::Sql;
 
         fs::path image()
         {
@@ -121,21 +126,67 @@ namespace logweaver::impl {
 #endif
         };
 
-        bool status_is(const fs::path& home, int expected, const fs::path& executable = image())
+        bool eventually(auto predicate)
         {
             const auto limit = std::chrono::steady_clock::now() + 5s;
             do {
-                if (Process(home, "--status", executable).wait() == expected)
+                if (predicate())
                     return true;
                 std::this_thread::sleep_for(20ms);
             } while (std::chrono::steady_clock::now() < limit);
             return false;
         }
 
+        bool status_is(const fs::path& home, int expected, const fs::path& executable = image())
+        {
+            return eventually([&] { return Process(home, "--status", executable).wait() == expected; });
+        }
+
+        bool committed(const fs::path& directory, int ring, sqlite3_int64 counter)
+        {
+            const auto query = "SELECT counter FROM checkpoints WHERE ring=" + std::to_string(ring);
+            return eventually([&] {
+                try {
+                    return Sql(directory / "metadata.db").integer(query.c_str()) >= counter;
+                } catch (const std::runtime_error&) {
+                    // The metadata file, schema or row may still be pending.
+                    return false;
+                }
+            });
+        }
+
+        sqlite3_int64 count_events(const fs::path& directory, const std::string& condition)
+        {
+            sqlite3_int64 count{};
+            for (const auto& file : fs::directory_iterator(directory)) {
+                const auto& path = file.path();
+                if (path.extension() == ".db" && path.filename() != "metadata.db")
+                    count += Sql(path).integer(("SELECT count(*) FROM events WHERE " + condition).c_str());
+            }
+            return count;
+        }
+
+        std::size_t diagnostics(Storage& storage, std::string_view prefix)
+        {
+            auto access = storage.lock();
+            const auto system = access->buffer(1);
+            if (!system)
+                throw std::runtime_error("Missing system ring");
+            std::size_t count{};
+            for (const auto& record : *system) {
+                if (record.tag() == "logweaverd" && record.message().starts_with(prefix))
+                    ++count;
+            }
+            return count;
+        }
+
         class DaemonTest : public ::testing::Test {
         protected:
             const fs::path home = fs::temp_directory_path() /
                 ("LogWeaverDaemon" + std::to_string(platform::new_uuid().low));
+            const fs::path config = home / "logweaverd.conf";
+            const fs::path database = home / "database";
+            const fs::path client = image().parent_path() / ("logweaver_example_cpp" + image().extension().string());
             bool created{};
 
             void SetUp() override
@@ -176,6 +227,165 @@ namespace logweaver::impl {
                 }
             }
         };
+
+        TEST_F(DaemonTest, DefaultsAndExampleUseDataDirectory)
+        {
+            const auto examples = fs::path(__FILE__).parent_path().parent_path().parent_path() / "examples";
+            for (const auto& directory : {home, examples}) {
+                const auto settings = DaemonConfig::load({directory, home / "data"});
+                EXPECT_EQ(settings.driver, "sqlite");
+                EXPECT_EQ(settings.directory, home / "data/database");
+                EXPECT_EQ(settings.interval, 1000ms);
+                EXPECT_EQ(settings.sqlite.max_open_databases, 16u);
+                EXPECT_EQ(settings.sqlite.max_idle_events, 1000u);
+            }
+            ASSERT_EQ(Process(home, "", client).wait(), 0);
+            Process server(home, "--foreground");
+            ASSERT_TRUE(committed(database, 1, 3));
+            ASSERT_EQ(Process(home, "--stop").wait(), 0);
+            ASSERT_EQ(server.wait(), 0);
+            EXPECT_EQ(count_events(database, "ring=0 AND tag='example'"), 2);
+            EXPECT_EQ(count_events(database, "ring=1 AND message='started'"), 1);
+        }
+
+        TEST_F(DaemonTest, ConfigOverridesAndAbsoluteDirectory)
+        {
+            std::ofstream(config, std::ios::binary) <<
+                "\xEF\xBB\xBF[collector]\r\n interval_ms = 42 ; ms\r\n[database]\r\n"
+                "driver = sqlite # comment\r\ndirectory = nested dir/logs\r\n"
+                "max_open_databases = 2\r\nmax_idle_events = 0\r\n";
+            const auto settings = DaemonConfig::load({home, home / "data"});
+            EXPECT_EQ(settings.interval, 42ms);
+            EXPECT_EQ(settings.directory, home / "data/nested dir/logs");
+            EXPECT_EQ(settings.sqlite.max_open_databases, 2u);
+            EXPECT_EQ(settings.sqlite.max_idle_events, 0u);
+
+            const auto path = (home / u8"logs-\u03bb").u8string();
+            std::ofstream(config) << "[database]\ndirectory=" << reinterpret_cast<const char*>(path.c_str());
+            EXPECT_EQ(DaemonConfig::load({home, home / "other"}).directory, fs::path(path));
+        }
+
+        TEST_F(DaemonTest, BadSettingsAreFatalBeforeReadiness)
+        {
+            for (const auto* invalid : {
+                    "driver=sqlite", "[unknown]", "[collector]\ndriver=sqlite",
+                    "[collector]\ninterval_ms=0", "[collector]\ninterval_ms=2147483648",
+                    "[collector]\ninterval_ms=5ms", "[database]\ndirectory=",
+                    "[database]\nmax_open_databases=0", "[database]\nmax_idle_events=-1",
+                    "[database]\nmax_idle_events=18446744073709551616",
+                    "[database]\nunknown=1", "[database]\n[database]",
+                    "[database]\ndirectory=a\ndirectory=b"}) {
+                SCOPED_TRACE(invalid);
+                std::ofstream(config) << invalid;
+                EXPECT_THROW(static_cast<void>(DaemonConfig::load({home, home})), ConfigError);
+            }
+            std::ofstream(config) << "[database]\ndriver=other\n";
+            EXPECT_EQ(Process(home, "--daemon").wait(), 1);
+            EXPECT_EQ(Process(home, "--foreground").wait(), 1);
+            EXPECT_EQ(Process(home, "--status").wait(), 3);
+            EXPECT_FALSE(fs::exists(database));
+            Storage storage(home / "events.lw");
+            EXPECT_EQ(diagnostics(storage, "logweaverd.conf:2: unsupported database driver other"), 2u);
+        }
+
+        TEST_F(DaemonTest, PublicClientPersistsMultipleRingsAndResumesAfterRestart)
+        {
+            std::ofstream(home / "logweaver.conf") <<
+                "[buffers]\n0=4K\n1=16K\n2=8K\n[routing]\nsystem=1\n"
+                "fatal=0\ncritical=0\nerror=0\nwarning=0\ninfo=0\ndebug=2\ntrace=2\n";
+            std::ofstream(config) << "[collector]\ninterval_ms=30\n[database]\ndirectory=archive\n"
+                                     "max_open_databases=1\nmax_idle_events=2\n";
+            const auto archive = home / "archive";
+            Process first(home, "--foreground");
+            ASSERT_TRUE(committed(archive, 1, 1));
+            ASSERT_EQ(Process(home, "", client).wait(), 0);
+            ASSERT_TRUE(committed(archive, 2, 3));
+            ASSERT_EQ(Process(home, "--stop").wait(), 0);
+            ASSERT_EQ(first.wait(), 0);
+            EXPECT_FALSE(fs::exists(database));
+            EXPECT_EQ(count_events(archive, "ring=0 AND tag='example' AND message='Started'"), 1);
+            EXPECT_EQ(count_events(archive, "ring=2 AND message='Packet received' AND "
+                                            "format='application/octet-stream' AND blob=X'000100FF'"), 1);
+
+            ASSERT_EQ(Process(home, "", client).wait(), 0);
+            Process second(home, "--foreground");
+            ASSERT_TRUE(committed(archive, 1, 7));
+            ASSERT_EQ(Process(home, "--stop").wait(), 0);
+            ASSERT_EQ(second.wait(), 0);
+            Sql metadata(archive / "metadata.db");
+            EXPECT_EQ(metadata.integer("SELECT counter FROM checkpoints WHERE ring=0"), 5);
+            EXPECT_EQ(metadata.integer("SELECT counter FROM checkpoints WHERE ring=2"), 6);
+            EXPECT_EQ(count_events(archive, "tag='example'"), 4);
+            EXPECT_EQ(count_events(archive, "ring=1 AND message='stopped'"), 1);
+            EXPECT_EQ(count_events(archive, "1"), 7);
+        }
+
+        TEST_F(DaemonTest, InitialDatabaseFailureRetriesWithoutFlooding)
+        {
+            std::ofstream(config) << "[collector]\ninterval_ms=25\n";
+            std::ofstream(database) << "temporarily unavailable";
+            Process server(home, "--foreground");
+            ASSERT_TRUE(status_is(home, 0));
+            Storage storage(home / "events.lw");
+            ASSERT_TRUE(eventually([&] { return diagnostics(storage, "database unavailable:") == 1; }));
+            ASSERT_EQ(Process(home, "", client).wait(), 0);
+            std::this_thread::sleep_for(150ms);
+            EXPECT_EQ(diagnostics(storage, "database unavailable:"), 1u);
+            EXPECT_EQ(diagnostics(storage, "database recovered"), 0u);
+            ASSERT_TRUE(fs::remove(database));
+            ASSERT_TRUE(committed(database, 1, 5));
+            ASSERT_EQ(Process(home, "--stop").wait(), 0);
+            ASSERT_EQ(server.wait(), 0);
+            EXPECT_EQ(count_events(database, "tag='example'"), 2);
+            EXPECT_EQ(count_events(database, "message LIKE 'database unavailable:%'"), 1);
+            EXPECT_EQ(count_events(database, "message='database recovered'"), 1);
+            EXPECT_EQ(diagnostics(storage, "database recovered"), 1u);
+        }
+
+        TEST_F(DaemonTest, RetriesPartialCommitsAndReportsEachOutageOnce)
+        {
+            std::ofstream(config) << "[collector]\ninterval_ms=40\n";
+            Process server(home, "--foreground");
+            ASSERT_TRUE(committed(database, 1, 1));
+            Storage storage(home / "events.lw");
+            Sql metadata(database / "metadata.db");
+            // Schema changes in this test can overlap the daemon's next retry.
+            metadata.exec("PRAGMA busy_timeout=2000");
+            for (std::size_t episode = 1; episode <= 2; ++episode) {
+                // Allow the daily transaction to commit but reject its checkpoint.
+                metadata.exec("CREATE TRIGGER block BEFORE INSERT ON checkpoints WHEN NEW.ring=0 "
+                              "BEGIN SELECT RAISE(ABORT,'offline'); END");
+                ASSERT_EQ(Process(home, "", client).wait(), 0);
+                ASSERT_TRUE(eventually([&] { return diagnostics(storage, "database unavailable:") >= episode; }));
+                std::this_thread::sleep_for(140ms);
+                EXPECT_EQ(diagnostics(storage, "database unavailable:"), episode);
+                EXPECT_EQ(diagnostics(storage, "database recovered"), episode - 1);
+                EXPECT_EQ(metadata.integer("SELECT coalesce(max(counter),0) FROM checkpoints WHERE ring=0"),
+                          episode == 1 ? 0 : 3);
+                metadata.exec("DROP TRIGGER block");
+                ASSERT_TRUE(committed(database, 1, 1 + 4 * episode));
+                EXPECT_EQ(diagnostics(storage, "database recovered"), episode);
+            }
+            ASSERT_EQ(Process(home, "--stop").wait(), 0);
+            ASSERT_EQ(server.wait(), 0);
+            EXPECT_EQ(metadata.integer("SELECT counter FROM checkpoints WHERE ring=0"), 7);
+            EXPECT_EQ(count_events(database, "tag='example'"), 4);
+            EXPECT_EQ(count_events(database, "message='database recovered'"), 2);
+            EXPECT_EQ(count_events(database, "message LIKE 'database unavailable:%'"), 2);
+        }
+
+        TEST_F(DaemonTest, StopInterruptsLongWaitWithoutStartingAnotherPass)
+        {
+            std::ofstream(config) << "[collector]\ninterval_ms=60000\n";
+            Process server(home, "--foreground");
+            ASSERT_TRUE(committed(database, 1, 1));
+            ASSERT_EQ(Process(home, "", client).wait(), 0);
+            const auto start = std::chrono::steady_clock::now();
+            ASSERT_EQ(Process(home, "--stop").wait(), 0);
+            ASSERT_EQ(server.wait(), 0);
+            EXPECT_LT(std::chrono::steady_clock::now() - start, 3s);
+            EXPECT_EQ(count_events(database, "1"), 1);
+        }
 
         TEST_F(DaemonTest, CliAndStoppedStatusDoNotOpenStorage)
         {

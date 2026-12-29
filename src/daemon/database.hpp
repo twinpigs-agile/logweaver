@@ -4,8 +4,19 @@
 #include "../clockmetadata.hpp"
 #include "../ringbuffer/ringsnapshot.hpp"
 
+#include <memory>
+#include <stdexcept>
+
 
 namespace logweaver::impl::daemon {
+
+    struct DaemonConfig;
+
+    // Reopen the backend and reload committed checkpoints before retrying.
+    class DatabaseError : public std::runtime_error {
+    public:
+        using std::runtime_error::runtime_error;
+    };
 
     class Database {
     public:
@@ -23,5 +34,7 @@ namespace logweaver::impl::daemon {
         // The validated snapshot and its bytes are borrowed only for this call.
         virtual void store(Uuid storage_id, std::size_t ring, const RingSnapshot& snapshot) = 0;
     };
+
+    [[nodiscard]] std::unique_ptr<Database> open_database(const DaemonConfig& config);
 
 } // namespace logweaver::impl::daemon

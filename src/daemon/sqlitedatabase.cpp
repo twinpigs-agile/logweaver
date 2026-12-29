@@ -77,7 +77,7 @@ namespace logweaver::impl::daemon {
         void check(sqlite3* db, int code)
         {
             if (code != SQLITE_OK)
-                throw std::runtime_error(std::string("SQLite: ") + (db ? sqlite3_errmsg(db) : sqlite3_errstr(code)));
+                throw DatabaseError(std::string("SQLite: ") + (db ? sqlite3_errmsg(db) : sqlite3_errstr(code)));
         }
 
         void execute(sqlite3* db, const char* sql)
@@ -93,6 +93,8 @@ namespace logweaver::impl::daemon {
                                               SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr);
             Connection db(handle, sqlite3_close_v2);
             check(handle, code);
+            // Let brief readers finish before treating lock contention as an outage.
+            check(handle, sqlite3_busy_timeout(handle, 100));
             execute(handle, "PRAGMA synchronous = FULL");
             execute(handle, schema);
             return db;
@@ -162,10 +164,10 @@ namespace logweaver::impl::daemon {
                     check(db_, code);
 
                 if (sqlite3_column_type(stmt_, 0) != SQLITE_INTEGER)
-                    throw std::runtime_error("Invalid SQLite checkpoint");
+                    throw DatabaseError("Invalid SQLite checkpoint");
                 const auto value = sqlite3_column_int64(stmt_, 0);
                 if (value < 0)
-                    throw std::runtime_error("Invalid SQLite checkpoint");
+                    throw DatabaseError("Invalid SQLite checkpoint");
                 return static_cast<counter_t>(value);
             }
 
@@ -372,8 +374,12 @@ namespace logweaver::impl::daemon {
     {
         if (!settings.max_open_databases)
             throw std::invalid_argument("SQLite daily database capacity must be positive");
-        fs::create_directories(directory);
-        impl_ = std::make_unique<Impl>(directory, settings);
+        try {
+            fs::create_directories(directory);
+            impl_ = std::make_unique<Impl>(directory, settings);
+        } catch (const fs::filesystem_error& error) {
+            throw DatabaseError(error.what());
+        }
     }
 
     SQLiteDatabase::~SQLiteDatabase() = default;

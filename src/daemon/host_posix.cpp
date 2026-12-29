@@ -1,6 +1,7 @@
 // File: src/daemon/host_posix.cpp
 #include "host.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <csignal>
 #include <cstdio>
@@ -160,19 +161,28 @@ namespace logweaver::impl::daemon {
         }
     }
 
-    void Host::wait_for_stop()
+    bool Host::wait_for_stop(std::chrono::milliseconds timeout)
     {
+        using namespace std::chrono;
         pollfd input{state.reader.fd, POLLIN, 0};
+        const auto deadline = steady_clock::now() + timeout;
         while (!stopping) {
-            if (poll(&input, 1, -1) < 0) {
+            const auto remaining = ceil<milliseconds>(deadline - steady_clock::now());
+            const int ms = timeout.count() < 0 ? -1
+                : static_cast<int>(std::max(remaining, milliseconds::zero()).count());
+            const int result = poll(&input, 1, ms);
+            if (result == 0)
+                return stopping != 0;
+            if (result < 0) {
                 if (errno == EINTR)
                     continue;
                 fail("wait for shutdown");
             }
             if (input.revents & POLLIN)
-                return;
+                return true;
             throw std::runtime_error("Control FIFO disconnected");
         }
+        return true;
     }
 
     namespace {

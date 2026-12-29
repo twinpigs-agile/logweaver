@@ -1,10 +1,13 @@
 // File: src/daemon/application.cpp
 #include "host.hpp"
+#include "collector.hpp"
+#include "daemonconfig.hpp"
 #include "../platform/clock.hpp"
 #include "../platform/process.hpp"
 #include "../storage/storage.hpp"
 
 #include <cstdio>
+#include <optional>
 #include <stop_token>
 
 
@@ -80,10 +83,40 @@ namespace logweaver::impl::daemon {
             // Storage outlives diagnostics and all subsequent components.
             Storage storage = Storage::open_default();
             Diagnostics log{storage};
+            DaemonConfig config;
+            std::unique_ptr<Database> database;
+            std::optional<Collector> collector;
+            bool unavailable{};
 
             void start()
             {
+                config = DaemonConfig::load(platform::resolve_paths());
                 log.write("started");
+            }
+
+            void collect()
+            {
+                try {
+                    if (!collector) {
+                        database = open_database(config);
+                        collector.emplace(storage, *database);
+                    }
+                    collector->collect_once();
+                    if (unavailable) {
+                        log.write("database recovered");
+                        unavailable = false;
+                    }
+                } catch (const DatabaseError& error) {
+                    // A commit may have succeeded even if its acknowledgement
+                    // failed. Recreate the collector from durable checkpoints.
+                    collector.reset();
+                    database.reset();
+                    if (!unavailable) {
+                        unavailable = true;
+                        const auto message = std::string("database unavailable: ") + error.what();
+                        log.failure_message(message.c_str());
+                    }
+                }
             }
 
             void shutdown() noexcept
@@ -110,7 +143,11 @@ namespace logweaver::impl::daemon {
         std::stop_callback shutdown(stop.get_token(), [&]() noexcept { app.shutdown(); });
         try {
             host.ready();
-            host.wait_for_stop();
+            std::chrono::milliseconds delay{};
+            while (!host.wait_for_stop(delay)) {
+                app.collect();
+                delay = app.config.interval;
+            }
         } catch (const std::exception& error) {
             app.log.failure_message(error.what());
             result = failure;

@@ -30,6 +30,8 @@ set(LOGWEAVER_CORE_SOURCES
 
 set(LOGWEAVER_PLATFORM_SOURCES
         src/clockmetadata.hpp
+        src/ini.cpp
+        src/ini.hpp
         src/platform/clock.hpp
         src/platform/mappedfile.hpp
         src/platform/namedmutex.hpp
@@ -118,6 +120,9 @@ if(LOGWEAVER_BUILD_DAEMON)
     set(LOGWEAVER_DAEMON_SOURCES
             src/daemon/collector.cpp
             src/daemon/collector.hpp
+            src/daemon/daemonconfig.cpp
+            src/daemon/daemonconfig.hpp
+            src/daemon/database.cpp
             src/daemon/database.hpp
             src/daemon/sqlitedatabase.cpp
             src/daemon/sqlitedatabase.hpp)
@@ -159,6 +164,10 @@ endif()
 if(LOGWEAVER_BUILD_EXAMPLES)
     add_executable(logweaver_example_c examples/logger.c)
     target_link_libraries(logweaver_example_c PRIVATE logweaver::client)
+endif()
+
+# The daemon integration tests launch the public C++ client in its own process.
+if(LOGWEAVER_BUILD_EXAMPLES OR (BUILD_TESTING AND LOGWEAVER_BUILD_DAEMON))
     add_executable(logweaver_example_cpp examples/logger.cpp)
     target_link_libraries(logweaver_example_cpp PRIVATE logweaver::client)
 endif()
@@ -206,7 +215,7 @@ if(BUILD_TESTING)
                 tests/daemon/test_sqlitedatabase.cpp
                 ${LOGWEAVER_DAEMON_SOURCES})
         target_link_libraries(logweaver_daemon_tests PRIVATE logweaver_core SQLite::SQLite3 GTest::gtest_main)
-        add_dependencies(logweaver_daemon_tests logweaverd)
+        add_dependencies(logweaver_daemon_tests logweaverd logweaver_example_cpp)
         if(WIN32)
             add_executable(logweaver_noisy_host
                     src/daemon/main.cpp src/daemon/host_windows.cpp tests/daemon/noisy_application.cpp)
