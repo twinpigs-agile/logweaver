@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
+#include "types.hpp"
 #include "../clockmetadata.hpp"
 
 #include <cstddef>
@@ -20,19 +21,12 @@ namespace logweaver::impl::query {
     // NULL is nullptr. Timestamps and durations use signed integer nanoseconds.
     using Value = std::variant<std::nullptr_t, bool, std::int64_t, double, std::string, Uuid, Binary>;
 
-    enum class ResultType { scalar, event, value_collection, event_collection };
-
-    enum class Field {
-        storage_id, counter, record_crc, ring, received_ns,
-        time_base, monotonic_ns, utc_ns, hostname, process, pid, tid,
-        severity, tag, message, format, blob
-    };
-
     enum class Opcode {
         add, subtract, multiply, divide, modulo, negate,
         equal, not_equal, less, less_equal, greater, greater_equal,
         logical_and, logical_or, logical_not,
-        is_null, is_not_null, in, not_in,
+        is_null, is_not_null, in, not_in, exists,
+        list, tuple,
         contains, starts_with, ends_with, like, concat, substring, length, lower, upper, trim,
         abs, round, floor, ceil, sqrt, power,
         count, sum, min, max, avg,
@@ -47,10 +41,10 @@ namespace logweaver::impl::query {
     struct Operation;
     struct FieldAccess;
 
-    // A bare Field refers to the current event. Copies share immutable
+    // A bare FieldRef refers to the current source. Copies share immutable
     // subqueries and field sources. Operations own their operands by value.
     using Subquery = std::shared_ptr<const Query>;
-    using Expression = std::variant<Value, Field, Variable, Operation, Subquery, FieldAccess>;
+    using Expression = std::variant<Value, FieldRef, Variable, Operation, Subquery, FieldAccess>;
 
     struct Operation {
         Opcode opcode;
@@ -59,7 +53,7 @@ namespace logweaver::impl::query {
 
     struct FieldAccess {
         std::shared_ptr<const Expression> source;
-        Field field;
+        FieldRef field;
     };
 
     struct Projection {
@@ -76,7 +70,7 @@ namespace logweaver::impl::query {
 
     struct Query {
         std::optional<Expression> from; // Omitted selects the default event collection.
-        std::vector<Projection> select; // Empty selects all event fields.
+        std::vector<Projection> select; // Empty selects all fields of the source.
         std::optional<Expression> where;
         std::vector<Expression> group_by;
         std::optional<Expression> having;
@@ -110,9 +104,9 @@ namespace logweaver::impl::query {
         return std::make_shared<const Query>(std::move(query));
     }
 
-    [[nodiscard]] inline Expression field_of(Expression source, Field field)
+    [[nodiscard]] inline Expression field_of(Expression source, FieldRef field)
     {
-        return FieldAccess{std::make_shared<const Expression>(std::move(source)), field};
+        return FieldAccess{std::make_shared<const Expression>(std::move(source)), std::move(field)};
     }
 
 } // namespace logweaver::impl::query

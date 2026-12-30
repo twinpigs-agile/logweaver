@@ -111,7 +111,7 @@ install(EXPORT logweaverTargets NAMESPACE logweaver:: DESTINATION ${CMAKE_INSTAL
 install(FILES cmake/logweaverConfig.cmake DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/logweaver)
 
 add_library(logweaver_query INTERFACE)
-target_sources(logweaver_query INTERFACE src/query/ir.hpp src/query/context.hpp)
+target_sources(logweaver_query INTERFACE src/query/ir.hpp src/query/types.hpp src/query/context.hpp)
 target_compile_features(logweaver_query INTERFACE cxx_std_20)
 
 option(LOGWEAVER_BUILD_DAEMON "Build logweaverd and its tests" ON)
@@ -205,7 +205,7 @@ if(BUILD_TESTING)
 
     gtest_discover_tests(logweaver_tests)
 
-    add_executable(logweaver_query_tests tests/query/test_ir.cpp)
+    add_executable(logweaver_query_tests tests/query/test_ir.cpp tests/query/test_types.cpp)
     target_link_libraries(logweaver_query_tests PRIVATE logweaver_query GTest::gtest_main)
     gtest_discover_tests(logweaver_query_tests)
 
