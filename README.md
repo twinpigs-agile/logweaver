@@ -213,6 +213,35 @@ The service account needs access to the selected data directory. The SCM
 service environment can differ from your interactive shell. For MinGW
 builds, deploy the compiler runtime DLLs installed alongside the executable.
 
+### Where to find daemon diagnostics
+
+Look first in the local SYSTEM ring and, after collection, in SQLite.
+Ordinary lifecycle, recovery and collection messages go to SYSTEM first.
+When a message cannot be recorded, the daemon makes one external attempt.
+Operator errors such as a database outage or a consistency failure also go
+directly to the operator, even when the local record succeeds.
+
+| Execution mode | Secondary destination |
+| --- | --- |
+| Foreground on any platform | Inherited standard error, including redirection by the shell or supervisor |
+| Linux background | Local [syslog](https://man7.org/linux/man-pages/man3/syslog.3.html), facility `daemon`, identity `logweaverd`. On systems that collect it in the journal, try `journalctl -t logweaverd`. |
+| macOS background | Local [syslog](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man3/syslog.3.html). Search Console for `logweaverd`. Visibility depends on system logging policy. |
+| Windows background or service | Event Viewer → Windows Logs → Application. Filter by source `LogWeaver`, event ID 1. |
+
+For formatted Windows descriptions, register the [event source](https://learn.microsoft.com/en-us/windows/win32/eventlog/event-sources)
+at deployment with an `EventMessageFile` resource for ID 1 accepting one
+insertion string (`%1`). Service registration alone does not supply that
+resource. With an [unregistered source](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-registereventsourcew)
+Windows can use the Application log, but Event Viewer may lack a description.
+Check event details for the message. The daemon never installs a source or
+changes system logging settings.
+
+External delivery runs synchronously after releasing storage. The OS may
+filter or discard a message even if the call succeeds. If both destinations
+are unavailable, lifecycle notices, repair details, collector reports and
+operator errors can be lost. Startup replies, service status and exit codes
+remain independent. See [ADR 0005](docs/adr/0005-standalone-daemon-diagnostic-delivery.md).
+
 ## Collection settings
 
 Place [logweaverd.conf](examples/logweaverd.conf) next to `logweaver.conf`.
@@ -346,9 +375,9 @@ retries with a fresh copy. Storage format v6 is unchanged.
 After an actual repair, the recovering process tries to record a SYSTEM
 event with the reason, affected rings, counts and counter changes. Reports
 never evict survivors. The client silently drops unavailable diagnostics.
-Check the returned status. A failed repair leaves recovery pending. Only the
-standalone daemon retains standard-error fallback for these reports.
-See [local client diagnostics](docs/adr/0004-local-client-diagnostics.md).
+Check the returned status. A failed repair leaves recovery pending. See
+[local client diagnostics](docs/adr/0004-local-client-diagnostics.md) and
+[daemon destinations](#where-to-find-daemon-diagnostics).
 
 ## Build and install the client
 

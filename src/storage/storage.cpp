@@ -8,6 +8,7 @@
 #include "../ringbuffer/storageformat.hpp"
 
 #include <array>
+#include <cstring>
 #include <fstream>
 #include <limits>
 #include <stdexcept>
@@ -178,12 +179,31 @@ namespace logweaver::impl {
 
     } // namespace
 
-    Storage Storage::open_default(RecoveryDiagnostics diagnostics)
+    void RecoveryReport::capture(std::string_view text) noexcept
+    {
+        constexpr auto limit = sizeof(message) - 1;
+        auto size = text.size();
+        if (size > limit) {
+            size = limit - 3;
+            while (size && (static_cast<unsigned char>(text[size]) & 0xc0) == 0x80)
+                --size;
+        }
+        if (size)
+            std::memcpy(message, text.data(), size);
+        if (size < text.size()) {
+            std::memcpy(message + size, "...", 3);
+            size += 3;
+        }
+        message[size] = '\0';
+        kind = Kind::unavailable;
+    }
+
+    Storage Storage::open_default(RecoveryReport* report)
     {
         const auto paths = platform::resolve_paths();
         fs::create_directories(paths.data_dir);
         return Storage{CanonicalPath{canonical_path(paths.data_dir / data_filename),
-                                     paths.config_dir / "logweaver.conf"}, {}, std::nullopt, diagnostics};
+                                     paths.config_dir / "logweaver.conf"}, {}, std::nullopt, report};
     }
 
     Storage Storage::open_default(RingBuffers::Sizes sizes, std::optional<SeverityMapping> mapping)
@@ -200,14 +220,14 @@ namespace logweaver::impl {
     }
 
     Storage::Storage(const fs::path& path, RingBuffers::Sizes sizes, std::optional<SeverityMapping> mapping,
-                     RecoveryDiagnostics diagnostics)
-        : Storage(CanonicalPath{canonical_path(path)}, sizes, mapping, diagnostics)
+                     RecoveryReport* report)
+        : Storage(CanonicalPath{canonical_path(path)}, sizes, mapping, report)
     {}
 
     Storage::Storage(CanonicalPath path, RingBuffers::Sizes sizes, std::optional<SeverityMapping> mapping,
-                     RecoveryDiagnostics diagnostics)
+                     RecoveryReport* report)
         : mutex_(NamedMutex::File{lock_path(path.value)}),
-          sizes_(sizes.begin(), sizes.end()), mapping_(mapping), diagnostics_(diagnostics)
+          sizes_(sizes.begin(), sizes.end()), mapping_(mapping)
     {
         if (!sizes_.empty() && mapping_ && !valid_mapping(*mapping_, sizes_.size()))
             throw std::invalid_argument("Invalid severity mapping");
@@ -233,7 +253,7 @@ namespace logweaver::impl {
 
         buffers_ = RingBuffers{file_.bytes()};
         guard.require_recovery();
-        recover();
+        recover(0, report);
 
         // Validation or repair succeeded. A caller supplying a different
         // configuration does not make the file inconsistent.
@@ -300,16 +320,16 @@ namespace logweaver::impl {
         return false;
     }
 
-    void Storage::verify(counter_t floor)
+    void Storage::verify(counter_t floor, RecoveryReport* report)
     {
         auto guard = mutex_.lock();
         check_lock(guard);
         guard.require_recovery();
-        recover(floor);
+        recover(floor, report);
         guard.complete_recovery();
     }
 
-    void Storage::recover(counter_t floor)
+    void Storage::recover(counter_t floor, RecoveryReport* output)
     {
         const auto error = buffers_.validate();
         if (error == RingError::none) {
@@ -325,29 +345,39 @@ namespace logweaver::impl {
         auto available = buffers_.total_count();
         std::vector<RepairResult> details;
         CollectionRepair result;
+        const auto check_repair = [&](RingError status) {
+            if (status != RingError::none) {
+                result.error = status;
+                throw StorageError(status, true);
+            }
+        };
         try {
             if (error == RingError::unsupported_version)
-                check(error);
+                check_repair(error);
             try {
                 details.resize(buffers_.repair_count(sizes_));
             } catch (...) {
                 // Per-ring details are optional. Repair still returns totals.
             }
             result = buffers_.repair(sizes_, mapping_, details);
-            check(result.error);
+            check_repair(result.error);
             if (!available && result.discarded_known)
                 available = result.recovered + result.discarded;
-            check(buffers_.advance_counter(floor));
+            check_repair(buffers_.advance_counter(floor));
         } catch (...) {
-            if (!recovery_failed_ && diagnostics_.failed)
-                diagnostics_.failed(error, result);
+            if (!recovery_failed_ && output) {
+                output->kind = RecoveryReport::Kind::failed;
+                output->reason = error;
+                output->error = result.error;
+                output->checked = result.buffers;
+            }
             recovery_failed_ = true;
             throw;
         }
         recovery_failed_ = false;
-        const auto report_repair = [this](std::string_view message) noexcept {
-            if (!report(buffers_, message) && diagnostics_.unavailable)
-                diagnostics_.unavailable(message);
+        const auto report_repair = [this, output](std::string_view message) noexcept {
+            if (!report(buffers_, message) && output)
+                output->capture(message);
         };
         try {
             const auto reason = [error] {
@@ -381,17 +411,20 @@ namespace logweaver::impl {
         }
     }
 
-    Storage::Access::Access(Storage& storage)
+    inline Storage::Access::Access(Storage& storage, RecoveryReport* report)
         : guard_(storage.mutex_.lock()), buffers_(storage.buffers_)
     {
         check_lock(guard_);
         if (was_abandoned()) {
-            storage.recover();
+            storage.recover(0, report);
             guard_.complete_recovery();
         }
 #ifdef LOGWEAVER_STORAGE_TESTING
         fault::storage_checkpoint("locked", storage.file_.bytes());
 #endif
     }
+
+    Storage::Access Storage::lock() { return Access(*this, nullptr); }
+    Storage::Access Storage::lock(RecoveryReport& report) { return Access(*this, &report); }
 
 } // namespace logweaver::impl

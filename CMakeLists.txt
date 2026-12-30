@@ -128,6 +128,7 @@ if(LOGWEAVER_BUILD_DAEMON)
             src/daemon/collector.cpp
             src/daemon/collector.hpp
             src/daemon/diagnostics.hpp
+            src/daemon/output.hpp
             src/daemon/daemonconfig.cpp
             src/daemon/daemonconfig.hpp
             src/daemon/database.cpp

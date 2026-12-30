@@ -12,6 +12,7 @@
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <syslog.h>
 #include <unistd.h>
 #ifdef __linux__
 #include <sys/syscall.h>
@@ -21,6 +22,19 @@
 namespace logweaver::impl::daemon {
 
     namespace {
+
+        bool system_log(void*, Level level, const char* message) noexcept
+        {
+            const int priority = level == Level::error ? LOG_ERR :
+                                 level == Level::warning ? LOG_WARNING : LOG_INFO;
+            syslog(LOG_DAEMON | priority, "%s", message);
+            return true; // syslog has no delivery acknowledgement.
+        }
+
+        Destination destination_for(Execution mode) noexcept
+        {
+            return target_for(mode) == Target::local_syslog ? Destination{nullptr, system_log} : Destination{};
+        }
 
         [[noreturn]] void fail(const char* operation)
         {
@@ -188,7 +202,7 @@ namespace logweaver::impl::daemon {
 
     namespace {
 
-        int serve(Run run, int& startup)
+        int serve(Run run, int& startup, Destination output)
         {
             install_signals();
             const auto path = control_path();
@@ -202,12 +216,15 @@ namespace logweaver::impl::daemon {
             if (flock(lock.fd, LOCK_EX | LOCK_NB) < 0) {
                 if (errno != EWOULDBLOCK)
                     fail("lock instance");
-                std::fputs("logweaverd is already running\n", stderr);
+                if (startup < 0)
+                    std::fputs("logweaverd is already running\n", stderr);
+                else
+                    output.write(Level::error, "already running");
                 return already_running;
             }
 
             Host::State state{path.string() + ".stop", startup};
-            Host instance{state};
+            Host instance{state, output};
             return run(instance);
         }
 
@@ -266,12 +283,16 @@ namespace logweaver::impl::daemon {
                 close(channel[0]);
                 int startup = 3;
                 int result = failure;
+                const auto output = destination_for(Execution::posix_background);
                 try {
                     detach(channel[1]);
-                    result = serve(run, startup);
+                    // Detachment closes inherited descriptors above fd 3.
+                    openlog("logweaverd", LOG_PID, LOG_DAEMON);
+                    result = serve(run, startup, output);
                 } catch (const std::exception& error) {
-                    std::fprintf(stderr, "logweaverd: %s\n", error.what());
+                    output.write(Level::error, error.what());
                 }
+                closelog();
                 if (startup >= 0)
                     notify(startup, result);
                 _exit(result);
@@ -300,7 +321,7 @@ namespace logweaver::impl::daemon {
         if (command == Command::background)
             return background(run);
         int startup = -1;
-        return serve(run, startup);
+        return serve(run, startup, destination_for(Execution::foreground));
     }
 
 } // namespace logweaver::impl::daemon

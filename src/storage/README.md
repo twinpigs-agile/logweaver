@@ -294,9 +294,24 @@ existing ownership. Optional detail allocation, formatting, process lookup
 or local insertion can fail. Use available totals or a short message when
 possible, otherwise drop the report without reserving a counter or retrying.
 No client path writes to external streams. A repair failure propagates
-unchanged. The daemon opts into external fallback at open, suppresses
-repeated recovery failures until success and preserves collector fallback.
-See [ADR 0004](../../docs/adr/0004-local-client-diagnostics.md).
+unchanged. See [ADR 0004](../../docs/adr/0004-local-client-diagnostics.md).
+
+The daemon supplies an independent result for each open, verification or
+acquisition. At most one repair runs in that scope. Storage copies an
+unavailable report or records the failure codes and number of rings checked.
+The daemon creates the pending result before acquiring the guard. The guard
+releases first, even if construction fails. Only then can the daemon call
+the [selected destination](../../README.md#where-to-find-daemon-diagnostics).
+Repeated failures on that storage instance stay silent until successful
+validation or repair.
+
+A separate enclosing collector or lifecycle message follows any pending
+recovery report. There is no queue. The recovery copy and bounded daemon
+messages each hold up to 1,023 bytes plus a terminator. On overflow the
+writer keeps a complete UTF-8 prefix of at most 1,020 bytes and appends
+`...`. A fallback label counts toward the formatted message limit.
+Delivery failure ends the attempt without acquiring storage again.
+See [ADR 0005](../../docs/adr/0005-standalone-daemon-diagnostic-delivery.md).
 
 The next owner validates and repairs before granting access after abandonment
 or an explicit `require_recovery()`. If recovery throws, the obligation passes

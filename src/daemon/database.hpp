@@ -29,6 +29,9 @@ namespace logweaver::impl::daemon {
     public:
         using std::runtime_error::runtime_error;
 
+        // The application must not repeat the collector's operator notice.
+        bool reported{};
+
         ConsistencyError(const char* reason, std::size_t ring, counter_t counter,
                          std::uint32_t expected, std::uint32_t actual)
             : std::runtime_error(std::string(reason) + " ring=" + std::to_string(ring) +

@@ -8,7 +8,6 @@
 #include "../platform/process.hpp"
 #include "../storage/storage.hpp"
 
-#include <cstdio>
 #include <optional>
 #include <stop_token>
 
@@ -19,34 +18,37 @@ namespace logweaver::impl::daemon {
 
         class Diagnostics {
         public:
-            explicit Diagnostics(Storage& storage) noexcept : storage_(storage) {}
+            Diagnostics(Storage& storage, Destination output) noexcept : storage_{storage, output} {}
 
-            void write(std::string_view message, bool allow_eviction = true) noexcept
+            void write(const char* message, bool allow_eviction = true, bool operator_error = false) noexcept
             {
+                bool inserted{};
                 try {
-                    const auto error = append(message, allow_eviction);
-                    if (error == RingError::buffer_too_small)
-                        std::fprintf(stderr, "logweaverd: %.*s\n", static_cast<int>(message.size()), message.data());
-                    else if (error == RingError::record_too_large)
-                        std::fputs("logweaverd: diagnostic record exceeds system ring capacity\n", stderr);
-                    else if (error != RingError::none)
-                        std::fprintf(stderr, "logweaverd: diagnostic write failed (ring error %d)\n",
-                                     static_cast<int>(error));
-                } catch (const std::exception& error) {
-                    std::fprintf(stderr, "logweaverd: diagnostic write failed: %s\n", error.what());
+                    inserted = append(message, allow_eviction) == RingError::none;
                 } catch (...) {
-                    // Diagnostics must never change the application's exit status.
+                    // The append scope, including any recovery, has unwound.
                 }
+                if (operator_error || !inserted)
+                    storage_.destination.write(operator_error ? Level::error : Level::info, message);
             }
 
             void failure_message(const char* message) noexcept
             {
-                std::fprintf(stderr, "logweaverd: %s\n", message);
-                write(message);
+                write(message, true, true);
+            }
+
+            void failure(const std::exception& error) noexcept
+            {
+                // Failed repairs already have a deferred, suppressed report.
+                // Do not reacquire storage to describe that failure again.
+                if (const auto* storage = dynamic_cast<const StorageError*>(&error);
+                    storage && storage->during_repair())
+                    return;
+                failure_message(error.what());
             }
 
         private:
-            Storage& storage_;
+            DiagnosticStorage storage_;
 
             RingError append(std::string_view message, bool allow_eviction)
             {
@@ -86,8 +88,9 @@ namespace logweaver::impl::daemon {
 
         struct Application {
             // Storage outlives diagnostics and all subsequent components.
-            Storage storage = Storage::open_default(recovery_diagnostics);
-            Diagnostics log{storage};
+            Storage& storage;
+            Destination destination;
+            Diagnostics log{storage, destination};
             DaemonConfig config;
             std::unique_ptr<Database> database;
             std::optional<Collector> collector;
@@ -111,7 +114,7 @@ namespace logweaver::impl::daemon {
             void connect()
             {
                 database = open_database(config);
-                collector.emplace(storage, *database);
+                collector.emplace(storage, *database, destination);
             }
 
             void disconnect(const DatabaseError& error)
@@ -121,8 +124,8 @@ namespace logweaver::impl::daemon {
                 database.reset();
                 if (!unavailable) {
                     unavailable = true;
-                    const auto message = std::string("database unavailable: ") + error.what();
-                    log.failure_message(message.c_str());
+                    const Message message("database unavailable: %s", error.what());
+                    log.failure_message(message.text);
                 }
             }
 
@@ -160,18 +163,19 @@ namespace logweaver::impl::daemon {
 
     } // namespace
 
-    int run_application(Host& host)
+    static int run_with_storage(Host& host, Storage& storage)
     {
-        Application app;
+        Application app{storage, host.destination};
         std::stop_source stop;
         try {
             host.prepare();
             app.start();
         } catch (const ConsistencyError& error) {
-            std::fprintf(stderr, "logweaverd: synchronization stopped: %s\n", error.what());
+            if (!error.reported)
+                host.destination.write(Level::error, Message("synchronization stopped: %s", error.what()).text);
             return failure;
         } catch (const std::exception& error) {
-            app.log.failure_message(error.what());
+            app.log.failure(error);
             return failure;
         }
 
@@ -185,15 +189,32 @@ namespace logweaver::impl::daemon {
             }
         } catch (const ConsistencyError& error) {
             // Collector already attempted a non-evicting SYSTEM diagnostic.
-            std::fprintf(stderr, "logweaverd: synchronization stopped: %s\n", error.what());
+            if (!error.reported)
+                host.destination.write(Level::error, Message("synchronization stopped: %s", error.what()).text);
             result = failure;
         } catch (const std::exception& error) {
-            app.log.failure_message(error.what());
+            app.log.failure(error);
             result = failure;
         }
         // Run shutdown on this thread, never from a signal or SCM handler.
         stop.request_stop();
         return result;
+    }
+
+    int run_application(Host& host)
+    {
+        PendingRecovery opening(host.destination);
+        try {
+            auto storage = Storage::open_default(&opening.report);
+            opening.deliver();
+            return run_with_storage(host, storage);
+        } catch (...) {
+            // The opening guard has already released. A failed repair has
+            // its own detailed report. Other errors use the host's channel.
+            if (opening.report.kind == RecoveryReport::Kind::failed)
+                return failure;
+            throw;
+        }
     }
 
 } // namespace logweaver::impl::daemon

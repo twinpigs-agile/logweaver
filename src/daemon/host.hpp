@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
+#include "output.hpp"
+
 #include <chrono>
 #include <filesystem>
 #include <string_view>
@@ -24,6 +26,7 @@ namespace logweaver::impl::daemon {
     struct Host {
         struct State;
         State& state;
+        Destination destination;
 
         void prepare();
         void ready();

@@ -599,3 +599,12 @@ The executions support the reviewed bounds and finite progress arguments.
 They do not cover all possible interrupted states, real large-file limits,
 mixed-width sharing, Linux 32-bit, ARM64, macOS or native Windows sanitizers.
 The operating system must still provide stable memory and working exclusion.
+
+## Phase 3D follow-up
+
+The daemon now carries copied recovery text or numeric fields across
+unlock. A blocked test destination allowed a second participant to acquire
+the same storage and write before delivery completed. See
+[ADR 0005](adr/0005-standalone-daemon-diagnostic-delivery.md) and
+[storage recovery](../openspec/specs/storage-recovery/spec.md).
+This change leaves the reviewed local buffer algorithms unchanged.

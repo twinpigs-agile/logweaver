@@ -11,6 +11,7 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <map>
 #include <optional>
 #include <set>
@@ -37,6 +38,45 @@ namespace logweaver::impl::daemon {
         static_assert(std::has_virtual_destructor_v<Database>);
 
         struct DatabaseFailure : std::exception {};
+
+        using namespace std::chrono_literals;
+
+        // Probe from another thread so even a recursive Windows mutex cannot
+        // hide a delivery under ownership. Preserve any abandoned marker.
+        struct Capture {
+            explicit Capture(const fs::path& path) : marker(NamedMutex::File{path.string() + ".lw-lock"}) {}
+
+            NamedMutex marker;
+            std::future<bool> probe;
+            std::vector<std::string> messages;
+            std::vector<Level> levels;
+            bool available{true};
+            bool released{true};
+
+            Destination destination() noexcept
+            {
+                return {this, [](void* context, Level level, const char* message) noexcept {
+                    auto& self = *static_cast<Capture*>(context);
+                    try {
+                        self.messages.emplace_back(message);
+                        self.levels.push_back(level);
+                        if (self.released) {
+                            self.probe = std::async(std::launch::async, [&self] {
+                                return self.marker.lock().owns_lock();
+                            });
+                            // On regression, let the callback return before
+                            // joining the blocked participant at teardown.
+                            self.released = self.probe.wait_for(5s) == std::future_status::ready &&
+                                            self.probe.get();
+                        }
+                        return self.available;
+                    } catch (...) {
+                        self.released = false;
+                        return false;
+                    }
+                }};
+            }
+        };
 
         class FakeDatabase final : public Database {
         public:
@@ -563,10 +603,239 @@ namespace logweaver::impl::daemon {
     }
 
 
+    TEST_F(CollectorTest, LocalDiagnosticKeepsSurvivorsWithoutExternalCopy)
+    {
+        Storage data(path, sizes);
+        append(data, {0});
+        Capture capture(path);
+        DiagnosticStorage log{data, capture.destination()};
+        log.report("local only");
+        EXPECT_TRUE(capture.messages.empty());
+        auto access = data.lock();
+        ASSERT_EQ(access->validate(), RingError::none);
+        ASSERT_EQ(access->buffer(0)->count(), 2u);
+        EXPECT_EQ(access->buffer(0)->first()->record.message(), "x");
+        const auto latest = access->buffer(0)->last()->record;
+        EXPECT_EQ(latest.severity(), Severity::system);
+        EXPECT_EQ(latest.message(), "local only");
+        EXPECT_EQ(latest.counter(), 2u);
+    }
+
+    TEST_F(CollectorTest, FullSystemFallbackDoesNotEvictRetryOrChangeCounter)
+    {
+        Storage data(path, sizes);
+        append(data, {0, 0, 0, 0, 0, 0});
+        MappedFile file;
+        ASSERT_TRUE(file.open(path));
+        std::vector<std::byte> before;
+        {
+            auto access = data.lock();
+            before.assign(file.bytes().begin(), file.bytes().end());
+        }
+        for (bool available : {true, false}) {
+            Capture capture(path);
+            capture.available = available;
+            DiagnosticStorage log{data, capture.destination()};
+            log.report("full %s");
+            ASSERT_EQ(capture.messages.size(), 1u);
+            EXPECT_TRUE(capture.messages.front().ends_with("full %s"));
+            EXPECT_TRUE(capture.released);
+            auto access = data.lock();
+            EXPECT_FALSE(access.was_abandoned());
+            EXPECT_TRUE(std::ranges::equal(file.bytes(), before));
+            EXPECT_EQ(access->counter(), 6u);
+        }
+        EXPECT_EQ(data.lock()->write(1, {}).counter, 7u);
+    }
+
+    TEST_F(CollectorTest, RecoveryPrecedesEnclosingReportAfterRelease)
+    {
+        constexpr std::array<std::uint64_t, 2> small{RingBuffer::minimum_size, 4096};
+        Storage data(path, small);
+        MappedFile file;
+        ASSERT_TRUE(file.open(path));
+        {
+            auto access = data.lock();
+            ASSERT_TRUE(access->write(1, {.message = "survivor"}));
+            file.bytes().front() ^= std::byte{1};
+            access.require_recovery();
+        }
+        Capture capture(path);
+        capture.available = false;
+        DiagnosticStorage log{data, capture.destination()};
+        log.report("second");
+        ASSERT_EQ(capture.messages.size(), 2u);
+        EXPECT_NE(capture.messages[0].find("storage repaired"), std::string::npos);
+        EXPECT_TRUE(capture.messages[1].ends_with("second"));
+        EXPECT_TRUE(capture.released);
+        auto access = data.lock();
+        EXPECT_FALSE(access.was_abandoned());
+        EXPECT_EQ(access->validate(), RingError::none);
+        EXPECT_EQ(access->buffer(1)->first()->record.message(), "survivor");
+        EXPECT_EQ(access->write(1, {}).counter, 2u);
+    }
+
+    TEST_F(CollectorTest, FailedAccessDefersAndSuccessfulValidationResetsSuppression)
+    {
+        Storage data(path, sizes);
+        MappedFile file;
+        ASSERT_TRUE(file.open(path));
+        Capture capture(path);
+        DiagnosticStorage log{data, capture.destination()};
+        for (unsigned attempt : {1u, 2u}) {
+            std::vector<std::byte> backup;
+            {
+                auto access = data.lock();
+                backup.assign(file.bytes().begin(), file.bytes().end());
+                for (auto side : {0, 1})
+                    std::ranges::fill(storage::metadata_bytes(file.bytes(), side), std::byte{});
+                access.require_recovery();
+            }
+            try {
+                static_cast<void>(log.lock());
+                FAIL() << "missing identity granted access";
+            } catch (const StorageError& error) {
+                EXPECT_EQ(error.error(), RingError::metadata_lost);
+                EXPECT_TRUE(error.during_repair());
+            }
+            EXPECT_THROW(log.verify(), StorageError);
+            ASSERT_EQ(capture.messages.size(), attempt);
+            EXPECT_TRUE(capture.messages.back().starts_with("storage recovery failed reason="));
+            EXPECT_EQ(capture.levels.back(), Level::error);
+            EXPECT_TRUE(capture.released);
+            {
+                auto guard = capture.marker.lock();
+                ASSERT_EQ(guard.status(), NamedMutex::Acquisition::abandoned);
+                std::ranges::copy(backup, file.bytes().begin());
+            }
+            EXPECT_NO_THROW(log.verify());
+        }
+    }
+
+    TEST_F(CollectorTest, PendingOpenOutlivesBothConstructorExitPaths)
+    {
+        constexpr std::array<std::uint64_t, 1> small{RingBuffer::minimum_size};
+        Storage owner(path, small);
+        MappedFile file;
+        ASSERT_TRUE(file.open(path));
+        Capture capture(path);
+        const auto reopen = [&] {
+            PendingRecovery pending(capture.destination());
+            Storage opened(path, {}, std::nullopt, &pending.report);
+            EXPECT_TRUE(capture.messages.empty());
+            EXPECT_EQ(opened.lock()->validate(), RingError::none);
+        };
+        {
+            auto access = owner.lock();
+            file.bytes().front() ^= std::byte{1};
+        }
+        EXPECT_NO_THROW(reopen());
+        ASSERT_EQ(capture.messages.size(), 1u);
+        EXPECT_NE(capture.messages.front().find("storage repaired"), std::string::npos);
+        {
+            auto access = owner.lock();
+            for (auto side : {0, 1})
+                std::ranges::fill(storage::metadata_bytes(file.bytes(), side), std::byte{});
+        }
+        EXPECT_THROW(reopen(), StorageError);
+        ASSERT_EQ(capture.messages.size(), 2u);
+        EXPECT_EQ(capture.levels.back(), Level::error);
+        EXPECT_TRUE(capture.released);
+    }
+
+    TEST_F(CollectorTest, SlowDestinationAllowsAnotherOwnerToWrite)
+    {
+        constexpr std::array<std::uint64_t, 2> small{RingBuffer::minimum_size, 4096};
+        Storage data(path, small);
+        Storage other(path);
+        struct Gate {
+            std::promise<void> entered;
+            std::promise<void> resume;
+        } gate;
+        auto entered = gate.entered.get_future();
+        DiagnosticStorage log{data, {&gate, [](void* context, Level, const char*) noexcept {
+            auto& sync = *static_cast<Gate*>(context);
+            sync.entered.set_value();
+            return sync.resume.get_future().wait_for(10s) == std::future_status::ready;
+        }}};
+        auto sender = std::async(std::launch::async, [&] { log.report("blocked"); });
+        const auto started = entered.wait_for(5s);
+        auto writer = std::async(std::launch::async, [&] { return other.lock()->write(1, {}); });
+        const auto progress = writer.wait_for(5s);
+        const auto blocked = sender.wait_for(0s);
+        gate.resume.set_value();
+        sender.get();
+        EXPECT_EQ(started, std::future_status::ready);
+        EXPECT_EQ(progress, std::future_status::ready);
+        EXPECT_EQ(blocked, std::future_status::timeout);
+        EXPECT_EQ(writer.get().counter, 1u);
+    }
+
+    TEST_F(CollectorTest, PendingTextOwnsUtf8PrefixAndExactFit)
+    {
+        Capture capture(path);
+        {
+            PendingRecovery pending(capture.destination());
+            const auto prepare = [&] {
+                const auto text = std::string(1019, 'x') + "\xe2\x82\xac" + "more";
+                pending.report.capture(text);
+            };
+            prepare();
+            EXPECT_TRUE(capture.messages.empty());
+        }
+        ASSERT_EQ(capture.messages.size(), 1u);
+        const std::string prefix = "SYSTEM diagnostic unavailable: ";
+        EXPECT_EQ(capture.messages.front(), prefix + std::string(1020 - prefix.size(), 'x') + "...");
+        RecoveryReport clipped;
+        clipped.capture(std::string(1019, 'x') + "\xe2\x82\xac" + "more");
+        EXPECT_EQ(std::string(clipped.message), std::string(1019, 'x') + "...");
+        RecoveryReport exact;
+        exact.capture(std::string(1023, 'a'));
+        EXPECT_EQ(std::string(exact.message), std::string(1023, 'a'));
+    }
+
+    TEST(DiagnosticRoutingTest, ExecutionModesSelectLocalDestinations)
+    {
+        EXPECT_EQ(target_for(Execution::foreground), Target::standard_error);
+        EXPECT_EQ(target_for(Execution::posix_background), Target::local_syslog);
+        EXPECT_EQ(target_for(Execution::windows_background), Target::event_log);
+        EXPECT_EQ(target_for(Execution::windows_service), Target::event_log);
+    }
+
+    TEST_F(CollectorTest, RollbackAndCollisionReportsFollowCommitAndRelease)
+    {
+        constexpr std::array<std::uint64_t, 2> small{RingBuffer::minimum_size, 4096};
+        Storage data(path, small);
+        const auto id = data.lock()->metadata()->storage_uuid;
+        Capture capture(path);
+        capture.available = false;
+        Collector collector(data, db, capture.destination());
+        append(data, {1});
+        const auto crc = data.lock()->buffer(1)->first()->record.crc();
+        db.committed.events[{id.high, id.low, 1}] = crc ^ 1;
+        db.committed.events[{id.high, id.low, 12}] = 1;
+        db.fail_store = 1;
+        EXPECT_THROW(collector.collect_once(), DatabaseFailure);
+        EXPECT_TRUE(capture.messages.empty());
+        db.fail_store.reset();
+        collector.collect_once();
+        ASSERT_EQ(capture.messages.size(), 2u);
+        EXPECT_TRUE(capture.messages[0].ends_with("counter rollback: global=1 checkpoint=1 persisted=12 restored=12"));
+        EXPECT_NE(capture.messages[1].find("event identity collision: phase=store"), std::string::npos);
+        EXPECT_NE(capture.messages[1].find("collisions=1"), std::string::npos);
+        EXPECT_TRUE(capture.released);
+        EXPECT_EQ(data.lock()->counter(), 12u);
+        EXPECT_EQ(db.saved(id, 1), 1u);
+        EXPECT_EQ(db.event_crc(id, 1), crc ^ 1);
+        collector.collect_once();
+        EXPECT_EQ(capture.messages.size(), 2u);
+    }
+
     TEST_F(CollectorTest, DaemonReportsUnavailableRecoveryAndSuppressesRepeatedFailures)
     {
         constexpr std::array<std::uint64_t, 1> small{RingBuffer::minimum_size};
-        Storage data(path, small, std::nullopt, recovery_diagnostics);
+        Storage data(path, small);
+        DiagnosticStorage reporting{data, {}};
         MappedFile file;
         ASSERT_TRUE(file.open(path));
         {
@@ -574,7 +843,7 @@ namespace logweaver::impl::daemon {
             file.bytes().front() ^= std::byte{1};
         }
         testing::internal::CaptureStderr();
-        EXPECT_NO_THROW(data.verify());
+        EXPECT_NO_THROW(reporting.verify());
         const auto report = testing::internal::GetCapturedStderr();
         EXPECT_NE(report.find("SYSTEM diagnostic unavailable: storage repaired"), report.npos);
         {
@@ -586,8 +855,8 @@ namespace logweaver::impl::daemon {
             access.require_recovery();
         }
         testing::internal::CaptureStderr();
-        EXPECT_THROW(data.verify(), StorageError);
-        EXPECT_THROW(data.verify(), StorageError);
+        EXPECT_THROW(reporting.verify(), StorageError);
+        EXPECT_THROW(reporting.verify(), StorageError);
         const auto failure = testing::internal::GetCapturedStderr();
         EXPECT_NE(failure.find("storage recovery failed"), failure.npos);
         EXPECT_EQ(failure.find("storage recovery failed"), failure.rfind("storage recovery failed"));
@@ -618,7 +887,8 @@ namespace logweaver::impl::daemon {
     {
         Storage storage(path, sizes);
         const auto id = storage.lock()->metadata()->storage_uuid;
-        Collector collector(storage, db);
+        Capture capture(path);
+        Collector collector(storage, db, capture.destination());
         append(storage, {1});
         db.committed.checkpoints[{id.high, id.low, 0}] = {1, 22};
         db.committed.checkpoints[{id.high, id.low, 2}] = {1, 23};
@@ -626,6 +896,34 @@ namespace logweaver::impl::daemon {
         db.committed.checkpoints.clear();
         EXPECT_THROW(collector.collect_once(), ConsistencyError);
         EXPECT_EQ(db.saved(id, 1), 0u);
+        ASSERT_EQ(capture.messages.size(), 1u);
+        EXPECT_EQ(capture.levels.front(), Level::error);
+        EXPECT_TRUE(capture.messages.front().starts_with("synchronization stopped: contradictory checkpoints"));
+        EXPECT_TRUE(capture.released);
+    }
+
+    TEST_F(CollectorTest, FailedReconciliationPreservesConsistencyError)
+    {
+        Storage storage(path, sizes);
+        const auto id = storage.lock()->metadata()->storage_uuid;
+        Capture capture(path);
+        capture.available = false;
+        Collector collector(storage, db, capture.destination());
+        append(storage, {1});
+        db.committed.checkpoints[{id.high, id.low, 0}] = {1, 22};
+        db.committed.checkpoints[{id.high, id.low, 2}] = {1, 23};
+        db.on_read = [] { throw std::runtime_error("unavailable floor"); };
+        try {
+            collector.collect_once();
+            FAIL() << "contradictory checkpoints must stop collection";
+        } catch (const ConsistencyError& error) {
+            EXPECT_STREQ(error.what(), "contradictory checkpoints ring=2 counter=1 expected_crc=22 actual_crc=23");
+            EXPECT_TRUE(error.reported);
+        }
+        ASSERT_EQ(capture.messages.size(), 1u);
+        EXPECT_TRUE(capture.messages.front().ends_with("reconciliation failed: unavailable floor"));
+        EXPECT_TRUE(capture.released);
+        EXPECT_EQ(storage.lock()->counter(), 1u);
     }
 
     TEST_F(CollectorTest, CorruptCheckpointIsRepairedBeforeFirstPass)

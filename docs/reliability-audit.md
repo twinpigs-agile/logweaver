@@ -155,3 +155,12 @@ with ADR 0002 was identified in scope. The results do not certify every
 interruption state, target or native synchronization ABI. Mixed-width
 coordination, other operating systems and ARM64 need separate execution
 before reporting those combinations as verified.
+
+## Phase 3D follow-up
+
+The external callbacks described in Phase 3C have been removed. Storage
+now only returns an owned recovery outcome to an interested caller.
+The daemon reports after release under
+[ADR 0005](adr/0005-standalone-daemon-diagnostic-delivery.md).
+The [client policy](adr/0004-local-client-diagnostics.md) and the earlier
+evidence about client behavior remain applicable.

@@ -15,6 +15,9 @@ research notes and carry no decision status.
 | 0002 | 2026-12-30 | [Client failure isolation](0002-client-failure-isolation.md) | Accepted |
 | 0003 | 2026-12-30 | [Supported memory model](0003-supported-memory-model.md) | Accepted |
 | 0004 | 2026-12-30 | [Local client diagnostics](0004-local-client-diagnostics.md) | Accepted |
+| 0005 | 2026-12-30 | [Standalone daemon diagnostic delivery](0005-standalone-daemon-diagnostic-delivery.md) | Accepted |
+
+[ADR 0005](0005-standalone-daemon-diagnostic-delivery.md) replaces only the daemon fallback destination in [ADR 0004](0004-local-client-diagnostics.md). The client policy remains in force.
 
 ## When to write an ADR
 

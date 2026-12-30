@@ -1,7 +1,6 @@
 // File: src/daemon/collector.cpp
 // SPDX-License-Identifier: GPL-3.0-only
 #include "collector.hpp"
-#include "diagnostics.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -9,8 +8,20 @@
 
 namespace logweaver::impl::daemon {
 
-    Collector::Collector(Storage& storage, Database& database)
-        : storage_(storage), database_(database)
+    namespace {
+        struct CounterText {
+            char value[24]{"invalid"};
+
+            explicit CounterText(std::optional<counter_t> counter) noexcept
+            {
+                if (counter)
+                    std::snprintf(value, sizeof value, "%llu", static_cast<unsigned long long>(*counter));
+            }
+        };
+    } // namespace
+
+    Collector::Collector(Storage& storage, Database& database, Destination destination)
+        : storage_{storage, destination}, database_(database)
     {
         // Storage keeps its identity and partition for the mapping's lifetime.
         // Allocate both the ring descriptors and the copy buffer outside the lock.
@@ -51,7 +62,7 @@ namespace logweaver::impl::daemon {
         buffer_ = std::make_unique_for_overwrite<std::byte[]>(rings_.back().capacity);
         try {
             restore();
-        } catch (const ConsistencyError& error) {
+        } catch (ConsistencyError& error) {
             stop(error);
             throw;
         }
@@ -65,10 +76,14 @@ namespace logweaver::impl::daemon {
         const auto global = storage_.lock()->counter();
         if (!global || *global < persisted) {
             storage_.verify(persisted);
-            auto access = storage_.lock();
-            report_or_fallback(*access, "counter rollback: global=" +
-                (global ? std::to_string(*global) : "invalid") + " checkpoint=" + std::to_string(checkpoint) +
-                " persisted=" + std::to_string(persisted) + " restored=" + std::to_string(access->counter().value()));
+            const auto restored = storage_.lock()->counter();
+            char message[256];
+            std::snprintf(message, sizeof message,
+                          "counter rollback: global=%s checkpoint=%llu persisted=%llu restored=%llu",
+                          CounterText(global).value,
+                          static_cast<unsigned long long>(checkpoint), static_cast<unsigned long long>(persisted),
+                          static_cast<unsigned long long>(restored.value_or(0)));
+            storage_.report(message);
         }
         if (checkpoint > persisted)
             throw ConsistencyError("checkpoint=" + std::to_string(checkpoint) +
@@ -136,29 +151,31 @@ namespace logweaver::impl::daemon {
             ring, static_cast<unsigned long long>(conflicts.first_counter),
             static_cast<unsigned>(conflicts.persisted_crc), static_cast<unsigned>(conflicts.incoming_crc),
             conflicts.collisions, startup ? "persisted history retained" : "incoming event discarded");
-        try {
-            auto access = storage_.lock();
-            report_or_fallback(*access, message);
-        } catch (...) {
-            unavailable(message);
-        }
+        storage_.report(message);
     }
 
 
-    void Collector::stop(const ConsistencyError& error)
+    void Collector::stop(ConsistencyError& error)
     {
         stopped_ = true;
         try {
             const auto maximum = database_.maximum_counter(storage_id_);
             const auto previous = storage_.lock()->counter();
             storage_.verify(maximum);
-            auto access = storage_.lock();
-            report_or_fallback(*access, std::string("synchronization stopped: ") + error.what() +
-                " persisted=" + std::to_string(maximum) +
-                " counter=" + (previous ? std::to_string(*previous) : "invalid") +
-                "->" + std::to_string(access->counter().value()));
+            const auto restored = storage_.lock()->counter();
+            const Message message("synchronization stopped: %s persisted=%llu counter=%s->%llu",
+                                  error.what(), static_cast<unsigned long long>(maximum),
+                                  CounterText(previous).value,
+                                  static_cast<unsigned long long>(restored.value_or(0)));
+            storage_.report(message.text, true);
+            error.reported = true;
         } catch (const std::exception& failure) {
-            throw ConsistencyError(std::string(error.what()) + "; reconciliation failed: " + failure.what());
+            // Keep the original consistency error even if reconciliation
+            // failed. All database and storage scopes have unwound.
+            const Message message("synchronization stopped: %s; reconciliation failed: %s",
+                                  error.what(), failure.what());
+            storage_.destination.write(Level::error, message.text);
+            error.reported = true;
         }
     }
 
@@ -220,7 +237,7 @@ namespace logweaver::impl::daemon {
                 ring.reported = {};
             }
             restored_ = {};
-        } catch (const ConsistencyError& error) {
+        } catch (ConsistencyError& error) {
             stop(error);
             throw;
         }

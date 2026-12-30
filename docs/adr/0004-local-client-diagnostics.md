@@ -23,6 +23,7 @@ Clients can lose evidence of repair when SYSTEM is full or required information 
 
 ## Related decisions and specifications
 
+- Superseded by [ADR 0005](0005-standalone-daemon-diagnostic-delivery.md) only for the standalone daemon's fallback destination. The client policy remains Accepted.
 - [Client](../../openspec/specs/logging-client/spec.md) and [storage recovery](../../openspec/specs/storage-recovery/spec.md)
 - [Daemon hosting](../../openspec/specs/daemon-hosting/spec.md) and [collection](../../openspec/specs/event-collection/spec.md)
 - [Reliability audit](../reliability-audit.md)

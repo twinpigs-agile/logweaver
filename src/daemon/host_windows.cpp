@@ -18,6 +18,28 @@ namespace logweaver::impl::daemon {
 
     namespace {
 
+        bool event_log(void*, Level level, const char* message) noexcept
+        {
+            const Message bounded("%s", message);
+            wchar_t wide[sizeof bounded.text];
+            if (!MultiByteToWideChar(CP_UTF8, 0, bounded.text, -1, wide, static_cast<int>(std::size(wide))))
+                return false;
+            const auto source = RegisterEventSourceW(nullptr, L"LogWeaver");
+            if (!source)
+                return false;
+            const WORD type = level == Level::error ? EVENTLOG_ERROR_TYPE :
+                              level == Level::warning ? EVENTLOG_WARNING_TYPE : EVENTLOG_INFORMATION_TYPE;
+            const wchar_t* strings[]{wide};
+            const bool sent = ReportEventW(source, type, 0, 1, nullptr, 1, 0, strings, nullptr) != FALSE;
+            DeregisterEventSource(source);
+            return sent;
+        }
+
+        Destination destination_for(Execution mode) noexcept
+        {
+            return target_for(mode) == Target::event_log ? Destination{nullptr, event_log} : Destination{};
+        }
+
         [[noreturn]] void fail(const char* operation)
         {
             throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), operation);
@@ -194,7 +216,7 @@ namespace logweaver::impl::daemon {
 
     namespace {
 
-        int serve(Run run, Startup* startup = nullptr)
+        int serve(Run run, Destination output, Startup* startup = nullptr)
         {
             const auto path = control_path();
             std::filesystem::create_directories(path.parent_path());
@@ -204,37 +226,38 @@ namespace logweaver::impl::daemon {
                                     nullptr, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, nullptr)};
             if (file.value == INVALID_HANDLE_VALUE) {
                 if (GetLastError() == ERROR_SHARING_VIOLATION) {
-                    std::fputs("logweaverd is already running\n", stderr);
+                    if (!startup && !service)
+                        std::fputs("logweaverd is already running\n", stderr);
+                    else
+                        output.write(Level::error, "already running");
                     return already_running;
                 }
                 fail("open instance lock");
             }
             Host::State state{file.value, startup};
-            Host instance{state};
+            Host instance{state, output};
             return run(instance);
         }
 
         void WINAPI service_main(DWORD, wchar_t** argv)
         {
+            const auto output = destination_for(Execution::windows_service);
             service = RegisterServiceCtrlHandlerExW(argv[0], service_control, nullptr);
-            if (!service)
+            if (!service) {
+                output.write(Level::error, "cannot register service control handler");
                 return;
+            }
             try {
                 report_service(SERVICE_START_PENDING);
-                service_result = serve(service_run);
+                service_result = serve(service_run, output);
             } catch (const std::exception& error) {
-                // Storage itself may have failed to open. A service has no
-                // console on which to explain its startup exit code.
-                if (const auto source = RegisterEventSourceA(nullptr, "LogWeaver")) {
-                    const char* message = error.what();
-                    ReportEventA(source, EVENTLOG_ERROR_TYPE, 0, 1, nullptr, 1, 0, &message, nullptr);
-                    DeregisterEventSource(source);
-                }
+                output.write(Level::error, error.what());
                 service_result = failure;
             }
             try {
                 report_service(SERVICE_STOPPED, service_result);
-            } catch (...) {
+            } catch (const std::exception& error) {
+                output.write(Level::error, error.what());
                 service_result = failure;
             }
         }
@@ -338,7 +361,8 @@ namespace logweaver::impl::daemon {
         struct Completion {
             ~Completion() { SetEvent(finished); }
         } completion;
-        return serve(run, startup);
+        const auto mode = startup ? Execution::windows_background : Execution::foreground;
+        return serve(run, destination_for(mode), startup);
     }
 
     int host(Command command, Run run)
@@ -372,6 +396,7 @@ namespace logweaver::impl::daemon {
             }
             return result;
         } catch (const std::exception& error) {
+            destination_for(Execution::windows_background).write(Level::error, error.what());
             if (startup.pipe.value)
                 startup.report(failure, error.what());
             return failure;
