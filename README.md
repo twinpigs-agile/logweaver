@@ -357,9 +357,10 @@ identifier in each source file specifies its license.
 | Scope | License |
 | --- | --- |
 | Client library (`logweaver::client`), public C and C++ headers, client examples and `examples/logweaver.conf` | [Apache-2.0](LICENSE-APACHE) |
-| Shared implementation in `src/` outside `src/daemon/`, including serialization, ring buffers, storage, INI parsing and platform support | [Apache-2.0](LICENSE-APACHE) |
+| Shared implementation in `src/` outside `src/daemon/` and `src/query/`, including serialization, ring buffers, storage, INI parsing and platform support | [Apache-2.0](LICENSE-APACHE) |
 | Client and shared implementation tests, shared CMake and Conan build files, profiles and client package configuration | [Apache-2.0](LICENSE-APACHE) |
 | LogWeaver Core including `logweaverd`, `src/daemon/`, collector, database backends, daemon tests and `examples/logweaverd.conf` | [GPL-3.0-only](LICENSE-GPL) |
+| WeaveQL query module in `src/query/` and its tests in `tests/query/` | [GPL-3.0-only](LICENSE-GPL) |
 | Repository maintenance scripts and other LogWeaver code without a more specific license | [GPL-3.0-only](LICENSE-GPL) |
 
 The Apache-2.0 client library may be **statically or dynamically linked
