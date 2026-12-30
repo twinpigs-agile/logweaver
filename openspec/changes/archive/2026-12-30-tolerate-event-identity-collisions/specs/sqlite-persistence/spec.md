@@ -42,7 +42,7 @@ The event key SHALL be (storage_id, counter) independent of event time and ring.
 
 ### Requirement: Authoritative collision outcomes
 
-For each incoming identity SQLite SHALL honor the surviving event or exact checkpoint CRC from any ring, including after expiration. Matching input is silent. Differing input contributes to a committed collision summary. Neither changes the original event or recreates an expired identity. Contradictory durable evidence, malformed keys or CRCs and disappearance of a conflicting row within a transaction SHALL remain errors.
+SQLite SHALL honor a surviving event or available exact checkpoint CRC from any ring, including evidence supplied by the current collector after expiration. Matching input is silent. Differing input contributes to a committed collision summary. While such evidence exists neither input changes or recreates the event. Contradictory durable evidence, malformed keys or CRCs and disappearance of a conflicting row within a transaction SHALL remain errors.
 
 #### Scenario: Mixed batch
 

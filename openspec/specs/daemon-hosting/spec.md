@@ -65,7 +65,7 @@ POSIX SIGINT, SIGTERM and the protected control FIFO, Windows standalone console
 
 ### Requirement: Collection and outage scheduling
 
-After successful connection the application thread SHALL collect immediately, run [maintenance](../event-retention/spec.md) after successful collection and wait the configured interval between passes. On a transient database failure including initial connection failure it SHALL disconnect, wait the interval, reopen and restore checkpoints. It attempts one outage diagnostic per episode and one recovery diagnostic after a successful cycle. Unresolved consistency failures stop synchronization.
+On connection the application thread SHALL collect immediately, run retention maintenance after successful collection and wait the configured interval between passes. A transient database failure, including initial open, SHALL cause disconnect, interval wait, reopen and checkpoint restore. Attempt one outage report per episode and one recovery report after a successful cycle. Durable contradictions stop synchronization. Incoming collisions permit normal operation.
 
 #### Scenario: Database initially inaccessible
 
@@ -79,5 +79,10 @@ After successful connection the application thread SHALL collect immediately, ru
 
 #### Scenario: Fatal consistency error
 
-- **WHEN** checkpoint verification detects a conflicting identity during startup
+- **WHEN** a database event contradicts a durable checkpoint during startup
 - **THEN** startup fails without an outage retry loop
+
+#### Scenario: Reused incoming identity
+
+- **WHEN** reconciliation or a collection pass detects a live event conflicting with durable history
+- **THEN** the daemon stays operational, performs maintenance and collects subsequent events without disconnecting or announcing an outage

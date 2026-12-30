@@ -40,7 +40,7 @@ On connection the collector SHALL compare the global counter with the durable fl
 
 ### Requirement: Unresolved collisions
 
-On every connection the collector SHALL compare all live identities through the durable floor against surviving events and exact checkpoint CRCs across rings. A differing incoming CRC SHALL preserve durable history and permit collection. Contradictory durable CRCs SHALL stop synchronization, attempt floor reconciliation and report the discrepancy without evicting records.
+On every connection the collector SHALL compare live identities through the durable floor with surviving rows and exact checkpoint CRCs across rings. It SHALL retain that evidence in memory through an uninterrupted first pass. Incoming conflicts preserve history and allow collection. Contradictory durable CRCs SHALL stop synchronization, attempt floor reconciliation and report the discrepancy without evicting records.
 
 #### Scenario: Rollback hides a conflict
 
@@ -56,6 +56,16 @@ On every connection the collector SHALL compare all live identities through the 
 
 - **WHEN** two durable checkpoints disagree about the CRC of the same identity
 - **THEN** synchronization fails even without a surviving event
+
+#### Scenario: Expired identity during an uninterrupted pass
+
+- **WHEN** A advances from 1 to 2 after expiration and B presents a conflicting 1 in the same initial pass
+- **THEN** the remembered CRC protects 1 and B can advance without recreating the expired row
+
+#### Scenario: Reconstruction after the last durable CRC disappears
+
+- **WHEN** A commits 2, B fails before committing 1 and the collector is rebuilt without a row or exact checkpoint for 1
+- **THEN** B's 1 may be accepted as new if above B's checkpoint and no surviving history is overwritten
 
 ## ADDED Requirements
 

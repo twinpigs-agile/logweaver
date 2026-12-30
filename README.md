@@ -321,6 +321,14 @@ can still be unread. An exact checkpoint in any ring provides evidence even
 after expiration. Once both the event and its exact CRC are gone, a reused
 identity below a checkpoint may be indistinguishable from an expired retry.
 
+For example, after expiration, ring A's checkpoint may be the only durable
+evidence for counter 1. The collector remembers that CRC during the first
+pass, even if A advances to 2 before ring B presents a conflicting 1.
+If B's transaction fails and the collector is rebuilt, that temporary
+evidence is lost. With no surviving row or exact checkpoint and B's own
+checkpoint still below 1, B's event can then be accepted as new. This
+does not overwrite a surviving event or prevent further collection.
+
 On each connection the collector reconciles the global counter against
 the maximum surviving event or checkpoint for the storage UUID. It raises
 a rolled-back counter under the storage lock, even after complete expiration.

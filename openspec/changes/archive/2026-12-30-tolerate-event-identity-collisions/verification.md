@@ -3,7 +3,7 @@
 | Dimension | Result |
 | --- | --- |
 | Completeness | 5/5 tracked tasks complete. All six modified requirements and two additions have implementation evidence. |
-| Correctness | Reviewed 25 scenarios against the collector, SQLite backend, daemon and regression tests. |
+| Correctness | Reviewed 27 scenarios, including two evidence-lifetime cases detailed below. |
 | Coherence | Consistent with the proposal, design, existing transaction and locking conventions and Accepted ADR 0001. |
 
 ## Evidence
@@ -33,6 +33,17 @@ follow successful commit. Storage layout, writer behavior and schema are unchang
 - Ubuntu 24.04 Debug in WSL with Conan dependencies, CMake and Ninja passed 340 CTest cases.
 - Checked the ADR index, relative links and project diff. No ADR awaits approval.
 
-No critical issues or warnings found. The change remains open for review.
+## Accepted recovery limit
+
+`FirstPassKeepsExpiredEvidenceWhileSmallerRingAdvances` covers an uninterrupted
+pass. Independent review also reproduced the interrupted case. After expiration,
+A's checkpoint at 1 detects a conflicting 1 in B. A commits 2, B fails before
+commit and disconnect destroys the collector. Its saved CRC was the last copy.
+On reconnect B's 1 may be new to the remaining evidence and above B's own
+checkpoint. This permits reuse only in the absence of authoritative evidence.
+Surviving events remain protected and collection continues. The interrupted
+case follows from `Collector::restore`, `collect_once` and `Application::disconnect`.
+It is separate from the automated uninterrupted-pass test.
+
 The offline copy tests simulate rollback. They cannot establish physical
 power-loss durability or recover evidence already lost to retention.
