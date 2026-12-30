@@ -59,3 +59,21 @@ border bytes give evidence about writes at those boundaries and cannot
 detect an out-of-range read. The cases observe ring errors directly.
 Translation to public client statuses and the standard-error fallback lie
 outside these buffer unit tests. Full compliance with ADR 0002 remains open.
+
+## Phase 3A follow-up — 2026-12-30
+
+The [local buffer access review](local-buffer-access-review.md) traces
+extent checks from the mapping through ring selection, frames, recovery
+and independent copies. It found no confirmed local bounds or termination
+gap on the reviewed paths under the stated assumptions. Physical scans
+advance within fixed intervals and collection repair permits one exhaustive
+retry per ring. Borrowed views require stable storage and representable
+pointer differences.
+
+The wider review adds evidence beyond the 12 Phase 2 cases. Existing client
+tests observe storage errors without reformatting and successful logging
+after recovery. The tiny-system-ring test observes one fallback across two
+verifications while preserving the ordinary record. The selected 242 tests
+passed on rerun. Six additional local-buffer cases are proposed for Phase 3B.
+Target size limits and diagnostic delivery remain open. The Phase 2 findings
+above describe the evidence available at that stage.
