@@ -1,0 +1,83 @@
+# Storage recovery Specification
+
+## Purpose
+
+Recover after interrupted publication, owner death and damaged v6 bytes. These guarantees concern recoverable local state, without a promise of surviving arbitrary power loss or total destruction.
+
+## Requirements
+
+### Requirement: Identity and configuration authority
+
+Repair SHALL retain the storage UUID. It may restore one damaged replica from the other and select a newer clock generation only for compatible identities and configuration fingerprints. Conflicting identities, missing trustworthy identity or recognized unsupported versions prevent recovery. If neither partition copy is usable, supplied original sizes and a surviving, supplied or default all-zero mapping must reproduce the bound configuration generation and checksum.
+
+#### Scenario: Edge overwritten
+
+- **WHEN** one end of storage is destroyed while the other metadata copies remain valid
+- **THEN** the intact copies permit reconstruction under the original UUID
+
+#### Scenario: Both tables lost
+
+- **WHEN** the proposed fallback has the correct total but a different partition fingerprint
+- **THEN** repair rejects it
+
+#### Scenario: No identity
+
+- **WHEN** both UUID-bearing copies are invalid
+- **THEN** repair fails without inventing a UUID
+
+### Requirement: Physical reconstruction
+
+Repair SHALL preserve healthy rings and rebuild damaged rings independently from complete, structurally decodable, positive-counter, CRC-valid records. Mutable link damage alone does not disqualify a payload. Accepted frames exclude their interiors from the scan. Survivors must form one strictly increasing sequence after rotation. Repair rebuilds reciprocal links and skips damaged frames without packing away holes.
+
+#### Scenario: Broken adjacent links
+
+- **WHEN** a valid payload loses both mutable links
+- **THEN** recovery can relink it with its surviving neighbors
+
+#### Scenario: Embedded record
+
+- **WHEN** a valid event contains another encoded record inside its blob
+- **THEN** scanning the accepted outer frame does not add the inner bytes as an event
+
+#### Scenario: Ambiguous order
+
+- **WHEN** accepted candidates repeat a counter or require two rotations
+- **THEN** repair fails instead of choosing an arbitrary order
+
+#### Scenario: Local damage
+
+- **WHEN** a bad CRC separates valid records in ring A and B is healthy
+- **THEN** A retains a traversable hole and B retains its own history
+
+### Requirement: Monotonic restart and bounded repair
+
+Recovery SHALL preserve the maximum available reservation, ring watermark and surviving counter, including pending publications. It must restore agreeing replicas and validate the result. Interrupted repair must remain retryable. The low-level recovery path uses no heap. Exhausting a bounded CRC scan SHALL NOT authorize erasing a ring. Collection repair retries exhaustively with at most quadratic worst-case byte processing.
+
+#### Scenario: Lost tail
+
+- **WHEN** the highest surviving event is 9 and a valid pending state reserved 12
+- **THEN** the next normal reservation exceeds 12 even across another interrupted repair
+
+#### Scenario: Overlapping candidates
+
+- **WHEN** a normal scan exhausts its CRC budget before reaching a valid record
+- **THEN** the collection retries the search and retains the recoverable record
+
+#### Scenario: Healthy input
+
+- **WHEN** repair is repeated on a validated ring
+- **THEN** its bytes and counter remain unchanged
+
+### Requirement: Recovery diagnostics
+
+After an actual storage repair, Storage SHALL attempt a system diagnostic under existing ownership without evicting survivors. The normal report includes reason, affected rings, available, recovered and discarded counts, unknown counts when necessary, and counter change. Insertion failure falls back to standard error without recursive recovery. Failed repairs propagate and are reported to standard error with repeated failures suppressed per instance until recovery.
+
+#### Scenario: Writer discovers corruption
+
+- **WHEN** the next writer repairs a damaged ring with room for the report
+- **THEN** a system event describes the recovery before ordinary access continues
+
+#### Scenario: Tiny system ring
+
+- **WHEN** the recovery report cannot fit without eviction
+- **THEN** the fallback is used and recovered records are preserved

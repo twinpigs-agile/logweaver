@@ -3,6 +3,7 @@
 #include "collector.hpp"
 
 #include <algorithm>
+#include <cstdio>
 
 
 namespace logweaver::impl::daemon {
@@ -56,62 +57,89 @@ namespace logweaver::impl::daemon {
     }
 
 
+    counter_t Collector::reconcile(counter_t checkpoint)
+    {
+        // The durable floor survives expiration of the entire event history.
+        const auto persisted = database_.maximum_counter(storage_id_);
+        const auto global = storage_.lock()->counter();
+        if (!global || *global < persisted) {
+            storage_.verify(persisted);
+            auto access = storage_.lock();
+            Storage::report(*access, "counter rollback: global=" +
+                (global ? std::to_string(*global) : "invalid") + " checkpoint=" + std::to_string(checkpoint) +
+                " persisted=" + std::to_string(persisted) + " restored=" + std::to_string(access->counter().value()));
+        }
+        if (checkpoint > persisted)
+            throw ConsistencyError("checkpoint=" + std::to_string(checkpoint) +
+                                   " exceeds maximum persisted counter=" + std::to_string(persisted));
+        return persisted;
+    }
+
+
     void Collector::restore()
     {
         counter_t highest{};
         for (auto& ring : rings_) {
             const auto saved = database_.checkpoint(storage_id_, ring.index);
             ring.cursor = {saved.counter, invalid_offset};
-            ring.checkpoint_crc = saved.record_crc;
+            restored_.add(ring.index, saved);
             highest = std::max(highest, saved.counter);
         }
 
-        // The durable floor survives expiration of the entire event history.
-        const auto persisted = database_.maximum_counter(storage_id_);
-        const auto global = storage_.lock()->counter();
-        const bool rollback = !global || *global < persisted;
-        if (rollback) {
-            storage_.verify(persisted);
-            auto access = storage_.lock();
-            Storage::report(*access, "counter rollback: global=" +
-                (global ? std::to_string(*global) : "invalid") + " checkpoint=" + std::to_string(highest) +
-                " persisted=" + std::to_string(persisted) + " restored=" + std::to_string(access->counter().value()));
-        }
-        if (highest > persisted)
-            throw ConsistencyError("checkpoint=" + std::to_string(highest) +
-                                   " exceeds maximum persisted counter=" + std::to_string(persisted));
+        const auto persisted = reconcile(highest);
+        if (!persisted)
+            return;
 
+        // A contradiction within the database has no safe winner.
         for (const auto& ring : rings_) {
-            const auto committed = ring.cursor.counter;
-            if (!persisted)
-                continue;
-            if (committed) {
-                const auto crc = database_.event_crc(storage_id_, committed);
-                if (crc && *crc != ring.checkpoint_crc)
-                    throw ConsistencyError("checkpoint CRC mismatch", ring.index, committed,
-                                           ring.checkpoint_crc, *crc);
-            }
-            // Validate our own copy. This also checks a checkpoint at the
-            // tail, where snapshot_after(committed) would copy nothing.
-            const auto live = snapshot(ring, {});
-            for (const auto record : live.newest_first()) {
-                const auto counter = record.counter();
-                if (counter == committed && record.crc() != ring.checkpoint_crc)
-                    throw ConsistencyError("checkpoint CRC mismatch", ring.index, counter,
-                                           ring.checkpoint_crc, record.crc());
-                if (counter == committed) {
-                    if (!rollback)
-                        break;
-                    continue;
-                }
-                // Check unread identities below the floor, and older live
-                // history on rollback or when the checkpoint is absent.
-                if (counter > persisted)
-                    continue;
+            const auto counter = ring.cursor.counter;
+            if (counter) {
                 const auto crc = database_.event_crc(storage_id_, counter);
-                if (crc && *crc != record.crc())
-                    throw ConsistencyError("event identity collision", ring.index, counter, *crc, record.crc());
+                const auto expected = restored_.find(counter);
+                if (crc && expected && *crc != *expected)
+                    throw ConsistencyError("checkpoint CRC mismatch", ring.index, counter, *expected, *crc);
             }
+        }
+
+        for (auto& ring : rings_) {
+            // A matching tail cannot rule out an earlier counter reuse,
+            // even when a previous connection already restored the floor.
+            StoreResult conflicts;
+            for (const auto record : snapshot(ring, {})) {
+                const auto counter = record.counter();
+                if (counter > persisted)
+                    break;
+                auto crc = restored_.find(counter);
+                if (!crc)
+                    crc = database_.event_crc(storage_id_, counter);
+                if (crc) {
+                    conflicts.compare(record, *crc);
+                    if (counter > ring.cursor.counter)
+                        ring.reported.compare(record, *crc);
+                }
+            }
+            if (conflicts.collisions)
+                report(ring.index, conflicts, true);
+        }
+    }
+
+
+    void Collector::report(std::size_t ring, const StoreResult& conflicts, bool startup) noexcept
+    {
+        char message[384];
+        std::snprintf(message, sizeof message,
+            "event identity collision: phase=%s storage=%016llx%016llx ring=%zu counter=%llu "
+            "persisted_crc=%u incoming_crc=%u collisions=%zu %s; collection continues",
+            startup ? "reconciliation" : "store",
+            static_cast<unsigned long long>(storage_id_.high), static_cast<unsigned long long>(storage_id_.low),
+            ring, static_cast<unsigned long long>(conflicts.first_counter),
+            static_cast<unsigned>(conflicts.persisted_crc), static_cast<unsigned>(conflicts.incoming_crc),
+            conflicts.collisions, startup ? "persisted history retained" : "incoming event discarded");
+        try {
+            auto access = storage_.lock();
+            Storage::report(*access, message);
+        } catch (...) {
+            std::fprintf(stderr, "logweaver: SYSTEM diagnostic unavailable: %s\n", message);
         }
     }
 
@@ -181,9 +209,16 @@ namespace logweaver::impl::daemon {
                 const auto records = snapshot(ring, ring.cursor);
                 if (records.empty())
                     continue;
-                database_.store(storage_id_, ring.index, records);
+                const auto result = database_.store(storage_id_, ring.index, records, restored_);
                 ring.cursor = records.cursor();
+                if (result.collisions && result != ring.reported) {
+                    // Unexpected durable history may also raise the floor.
+                    reconcile(ring.cursor.counter);
+                    report(ring.index, result, false);
+                }
+                ring.reported = {};
             }
+            restored_ = {};
         } catch (const ConsistencyError& error) {
             stop(error);
             throw;

@@ -363,28 +363,103 @@ namespace logweaver::impl::daemon {
         EXPECT_EQ(Sql(path).counters(), "1,2,3");
         Sql(path).exec("UPDATE events SET record_crc=(record_crc+1)%4294967296 WHERE counter=3");
         EXPECT_THROW(reopened.store(id, 0, records), ConsistencyError);
+        EXPECT_THROW(reopened.store(id, 0, snapshot({{}}, 3)), ConsistencyError);
+        EXPECT_EQ(reopened.checkpoint(id, 0), (Checkpoint{3, crc}));
+        EXPECT_FALSE(reopened.event_crc(id, 4));
         Sql(path).exec(("UPDATE events SET record_crc=" + std::to_string(crc) + " WHERE counter=3").c_str());
-        EXPECT_THROW(reopened.store(id, 0, snapshot({{.time_base = maximum, .message = "different"}}, 2)),
-                     ConsistencyError);
+        const auto conflict = snapshot({{.time_base = maximum, .message = "different"}}, 2);
+        EXPECT_EQ(reopened.store(id, 0, conflict), (StoreResult{1, 3, crc, conflict.back().crc()}));
         EXPECT_EQ(reopened.checkpoint(id, 0), (Checkpoint{3, crc}));
     }
 
-    TEST_F(SQLiteTest, LocalCollisionsCannotPublishCheckpoint)
+    TEST_F(SQLiteTest, CollisionAtStartPreservesOriginalRingAndCommitsSuffix)
     {
         SQLiteDatabase db(directory);
         db.store(id, 1, snapshot({{.message = "original"}}));
         const auto saved = db.checkpoint(id, 1);
-        EXPECT_THROW(db.store(id, 1, snapshot({{.message = "conflict"}, {}})), ConsistencyError);
-        EXPECT_THROW(db.store(id, 2, snapshot({{.message = "other ring"}})), ConsistencyError);
-        EXPECT_THROW(db.store(id, 2, snapshot({{.pid = maximum}})), ConsistencyError);
-        EXPECT_EQ(db.checkpoint(id, 1), saved);
-        EXPECT_EQ(db.checkpoint(id, 2), Checkpoint{});
-        EXPECT_EQ(Sql(path).scalar("SELECT message FROM events"), "original");
-        EXPECT_EQ(db.maximum_counter(id), 1u);
-        Sql(path).exec("UPDATE events SET record_crc=record_crc+1");
+        const auto mixed = snapshot({{.message = "conflict"}, {}});
+        EXPECT_EQ(db.store(id, 1, mixed), (StoreResult{1, 1, saved.record_crc, mixed.front().crc()}));
+        EXPECT_EQ(db.checkpoint(id, 1), (Checkpoint{2, mixed.back().crc()}));
+        EXPECT_EQ(db.store(id, 2, snapshot({{.message = "other ring"}})).collisions, 1u);
+        EXPECT_EQ(db.store(id, 2, snapshot({{.pid = maximum}})).collisions, 1u);
+        EXPECT_EQ(db.checkpoint(id, 2), saved);
+        EXPECT_EQ(db.store(id, 3, snapshot({{.message = "original"}})), StoreResult{});
+        EXPECT_EQ(db.checkpoint(id, 3), saved);
+        EXPECT_EQ(Sql(path).scalar("SELECT message FROM events WHERE counter=1 AND ring=1"), "original");
+        EXPECT_EQ(db.maximum_counter(id), 2u);
+        Sql(path).exec("UPDATE events SET record_crc=(record_crc+1)%4294967296 WHERE counter=1");
         EXPECT_THROW(db.store(id, 1, snapshot({{.message = "original"}})), ConsistencyError);
-        EXPECT_EQ(db.checkpoint(id, 1), saved);
+        EXPECT_EQ(db.checkpoint(id, 2), saved);
     }
+
+
+    TEST_F(SQLiteTest, MixedSnapshotCommitsOnlyValidRowsAndReportsAfterAtomicPublication)
+    {
+        SQLiteDatabase db(directory);
+        db.store(id, 0, snapshot({{.message = "old-102"}}, 101));
+        const auto crc = db.checkpoint(id, 0).record_crc;
+        db.store(id, 0, snapshot({{.message = "old-104"}}, 103));
+        const auto records = snapshot({{}, {}, {}, {}, {}}, 100);
+        Sql file(path);
+        file.exec("CREATE TRIGGER fail BEFORE INSERT ON checkpoints BEGIN SELECT RAISE(ABORT,'fail'); END");
+        EXPECT_THROW(db.store(id, 1, records), DatabaseError);
+        EXPECT_EQ(file.counters(), "102,104");
+        EXPECT_EQ(db.checkpoint(id, 1), Checkpoint{});
+        file.exec("DROP TRIGGER fail");
+        const StoreResult expected{2, 102, crc, (*std::next(records.begin())).crc()};
+        EXPECT_EQ(db.store(id, 1, records), expected);
+        const Checkpoint saved{105, records.back().crc()};
+        EXPECT_EQ(db.checkpoint(id, 1), saved);
+        SQLiteDatabase retry(directory);
+        EXPECT_EQ(retry.store(id, 1, records), expected);
+        EXPECT_EQ(retry.store(id, 1, snapshot({{}}, 101)).collisions, 1u);
+        EXPECT_EQ(retry.checkpoint(id, 1), saved);
+        EXPECT_EQ(file.counters(), "101,102,103,104,105");
+        EXPECT_EQ(file.scalar("SELECT message FROM events WHERE ring=0 AND counter=102"), "old-102");
+        EXPECT_EQ(file.scalar("SELECT message FROM events WHERE ring=0 AND counter=104"), "old-104");
+        EXPECT_EQ(file.integer("SELECT count(*) FROM events WHERE ring=1"), 3);
+    }
+
+
+    TEST_F(SQLiteTest, AllConflictsAndExpiredCrossRingTailsUseOneAuthoritativeCrc)
+    {
+        SQLiteDatabase db(directory, {.retention_days = 1});
+        db.store(id, 0, snapshot({{}, {}, {}}));
+        const auto saved = db.checkpoint(id, 0);
+        const auto conflict = snapshot({{.message = "a"}, {.message = "b"}, {.message = "c"}});
+        EXPECT_EQ(db.store(id, 1, conflict).collisions, 3u);
+        EXPECT_EQ(db.checkpoint(id, 1), saved);
+        EXPECT_EQ(db.store(id, 1, conflict).collisions, 3u);
+        EXPECT_EQ(Sql(path).integer("SELECT count(*) FROM events WHERE ring=0"), 3);
+        db.maintain();
+        EXPECT_EQ(db.store(id, 1, conflict).collisions, 1u);
+        EXPECT_EQ(db.store(id, 2, snapshot({{.message = "other"}}, 2)).collisions, 1u);
+        EXPECT_EQ(db.checkpoint(id, 2), saved);
+        EXPECT_EQ(db.store(id, 3, snapshot({{}}, 2)), StoreResult{});
+        EXPECT_EQ(db.checkpoint(id, 3), saved);
+        EXPECT_TRUE(Sql(path).counters().empty());
+        Sql(path).exec("UPDATE checkpoints SET record_crc=(record_crc+1)%4294967296 WHERE ring=1");
+        EXPECT_THROW(db.store(id, 2, snapshot({{}}, 2)), ConsistencyError);
+        EXPECT_EQ(db.checkpoint(id, 2), saved);
+    }
+
+
+    TEST_F(SQLiteTest, MalformedEvidenceAndMissingIdentityRemainErrors)
+    {
+        SQLiteDatabase db(directory);
+        Sql file(path);
+        file.exec("CREATE TRIGGER vanish BEFORE INSERT ON events BEGIN SELECT RAISE(IGNORE); END");
+        EXPECT_THROW(db.store(id, 1, snapshot({{}})), ConsistencyError);
+        EXPECT_EQ(db.checkpoint(id, 1), Checkpoint{});
+        file.exec("DROP TRIGGER vanish");
+        db.store(id, 1, snapshot({{}}));
+        file.exec("UPDATE checkpoints SET record_crc=4294967296");
+        EXPECT_THROW(db.store(id, 1, snapshot({{}})), ConsistencyError);
+        file.exec("UPDATE checkpoints SET counter=-1,record_crc=0");
+        EXPECT_THROW(db.store(id, 1, snapshot({{}})), ConsistencyError);
+        EXPECT_EQ(file.counters(), "1");
+    }
+
 
     TEST_F(SQLiteTest, IdentityIsIndependentOfEventTimestamp)
     {
@@ -396,8 +471,8 @@ namespace logweaver::impl::daemon {
         EXPECT_EQ(db.event_crc(other, 1), db.checkpoint(other, 0).record_crc);
         EXPECT_FALSE(db.event_crc(id, 2));
         EXPECT_THROW(static_cast<void>(db.event_crc(id, maximum)), std::overflow_error);
-        EXPECT_THROW(db.store(id, 2, snapshot({{.time_base = day}})), ConsistencyError);
-        EXPECT_EQ(db.checkpoint(id, 2), Checkpoint{});
+        EXPECT_EQ(db.store(id, 2, snapshot({{.time_base = day}})).collisions, 1u);
+        EXPECT_EQ(db.checkpoint(id, 2), saved);
         SQLiteDatabase reopened(directory);
         EXPECT_EQ(reopened.event_crc(id, 1), saved.record_crc);
         EXPECT_EQ(reopened.event_crc(other, 1), db.checkpoint(other, 0).record_crc);
@@ -587,7 +662,7 @@ namespace logweaver::impl::daemon {
         }
         SQLiteDatabase db(directory);
         EXPECT_EQ(Sql(path).counters(), "2");
-        EXPECT_THROW(db.store(id, 0, snapshot({{}, {.message = "different"}})), ConsistencyError);
+        EXPECT_EQ(db.store(id, 0, snapshot({{}, {.message = "different"}})).collisions, 1u);
         EXPECT_EQ(db.checkpoint(id, 0), saved);
         db.store(id, 0, snapshot({{}, {.time_base = limit}}));
         EXPECT_EQ(db.checkpoint(id, 0), saved);
@@ -613,7 +688,7 @@ namespace logweaver::impl::daemon {
     }
 
 
-    TEST_F(SQLiteTest, CompleteExpirationSurvivesRestartAndRejectsCheckpointCollision)
+    TEST_F(SQLiteTest, CompleteExpirationSurvivesRestartAndReportsCheckpointCollision)
     {
         const auto records = snapshot({{}, {}}, limit - 2);
         const Checkpoint saved{limit, records.back().crc()};
@@ -628,7 +703,7 @@ namespace logweaver::impl::daemon {
         EXPECT_EQ(reopened.maximum_counter(other), 0u);
         EXPECT_EQ(reopened.checkpoint(id, 0), saved);
         reopened.store(id, 0, records);
-        EXPECT_THROW(reopened.store(id, 0, snapshot({{.message = "collision"}}, limit - 1)), ConsistencyError);
+        EXPECT_EQ(reopened.store(id, 0, snapshot({{.message = "collision"}}, limit - 1)).collisions, 1u);
         EXPECT_EQ(reopened.checkpoint(id, 0), saved);
         EXPECT_TRUE(Sql(path).counters().empty());
     }
@@ -718,9 +793,162 @@ namespace logweaver::impl::daemon {
         db.maintain();
         ASSERT_FALSE(db.event_crc(uuid, 1));
         Sql(path).exec("UPDATE checkpoints SET record_crc=(record_crc+1)%4294967296");
-        EXPECT_THROW((Collector{storage, db}), ConsistencyError);
-        EXPECT_NE(storage.lock()->buffer(0)->last()->record.message().find("checkpoint CRC mismatch"),
+        const auto saved = db.checkpoint(uuid, 1);
+        Collector collector(storage, db);
+        EXPECT_NE(storage.lock()->buffer(0)->last()->record.message().find("event identity collision"),
                   std::string_view::npos);
+        collector.collect_once();
+        EXPECT_EQ(db.checkpoint(uuid, 1), saved);
+        EXPECT_FALSE(db.event_crc(uuid, 1));
+    }
+
+
+    TEST_F(SQLiteTest, RepeatedReconciliationFindsOlderConflictWithOrWithoutLiveCheckpoint)
+    {
+        constexpr std::array<std::uint64_t, 3> sizes{8192, 4096, 4096};
+        for (bool present : {true, false}) {
+            SCOPED_TRACE(present);
+            const auto live = root / (present ? "present.lw" : "absent.lw");
+            const auto folder = directory / (present ? "present" : "absent");
+            Uuid uuid;
+            Checkpoint saved;
+            std::uint32_t original{};
+            {
+                Storage storage(live, sizes);
+                uuid = storage.lock()->metadata()->storage_uuid;
+                ASSERT_TRUE(storage.lock()->write(1, {.message = "one"}));
+                if (present)
+                    ASSERT_TRUE(storage.lock()->write(1, {.message = "two"}));
+                else
+                    storage.verify(2);
+                SQLiteDatabase db(folder);
+                db.store(uuid, 1, snapshot({{.message = "one"}, {.message = "two"}}));
+                db.store(uuid, 2, snapshot({{.message = "three"}}, 2));
+                saved = db.checkpoint(uuid, 1);
+                if (present)
+                    ASSERT_EQ(storage.lock()->buffer(1)->last()->record.crc(), saved.record_crc);
+                Sql(folder / "logweaver.db").exec("UPDATE events SET record_crc=(record_crc+1)%4294967296 "
+                                                 "WHERE counter=1");
+                original = db.event_crc(uuid, 1).value();
+                ASSERT_EQ(storage.lock()->counter(), 2u);
+            }
+            for (unsigned start = 1; start <= 2; ++start) {
+                Storage storage(live);
+                SQLiteDatabase db(folder);
+                Collector collector(storage, db);
+                EXPECT_EQ(db.event_crc(uuid, 1), original);
+                EXPECT_EQ(db.checkpoint(uuid, 1), saved);
+                EXPECT_EQ(Sql(folder / "logweaver.db").counters(), "1,2,3");
+                auto access = storage.lock();
+                EXPECT_GT(access->counter().value(), 3u);
+                const auto system = access->buffer(0);
+                ASSERT_TRUE(system);
+                unsigned reports{};
+                for (const auto record : *system) {
+                    if (record.message().starts_with("event identity collision")) {
+                        ++reports;
+                        EXPECT_NE(record.message().find("phase=reconciliation"), std::string_view::npos);
+                        EXPECT_NE(record.message().find("ring=1 counter=1"), std::string_view::npos);
+                    }
+                }
+                EXPECT_EQ(reports, start);
+            }
+        }
+    }
+
+
+    TEST_F(SQLiteTest, WritersReuseCountersBeforeRecoveryWithAndWithoutRetention)
+    {
+        constexpr std::array<std::uint64_t, 3> sizes{16384, 4096, 4096};
+        for (bool expire : {false, true}) {
+            SCOPED_TRACE(expire);
+            const auto folder = root / (expire ? "expired" : "surviving");
+            ASSERT_TRUE(fs::create_directory(folder));
+            const auto live = folder / "events.lw";
+            const auto stale = folder / "offline.lw";
+            const auto file = folder / "logweaver.db";
+            Uuid uuid;
+            Checkpoint saved;
+            {
+                Storage storage(live, sizes);
+                uuid = storage.lock()->metadata()->storage_uuid;
+                ASSERT_TRUE(storage.lock()->write(1, {.message = "first"}));
+            }
+            fs::copy_file(live, stale);
+            {
+                Storage storage(live);
+                ASSERT_TRUE(storage.lock()->write(1, {.message = "original two"}));
+                ASSERT_TRUE(storage.lock()->write(1, {.message = "original three"}));
+                ASSERT_TRUE(storage.lock()->write(2, {.message = "four"}));
+                SQLiteDatabase db(folder, {.retention_days = 1});
+                Collector(storage, db).collect_once();
+                saved = db.checkpoint(uuid, 1);
+                ASSERT_EQ(saved.counter, 3u);
+                if (expire)
+                    db.maintain();
+                EXPECT_EQ(db.maximum_counter(uuid), 4u);
+            }
+            fs::copy_file(stale, live, fs::copy_options::overwrite_existing);
+            counter_t next{};
+            {
+                Storage storage(live);
+                ASSERT_EQ(storage.lock()->write(1, {.message = "reused two"}).counter, 2u);
+                ASSERT_EQ(storage.lock()->write(1, {.message = "reused three"}).counter, 3u);
+                ASSERT_EQ(storage.lock()->validate(), RingError::none);
+                SQLiteDatabase db(folder);
+                Collector collector(storage, db);
+                EXPECT_GT(storage.lock()->counter().value(), 4u);
+                collector.collect_once();
+                EXPECT_EQ(db.checkpoint(uuid, 1), saved);
+                const auto report = Sql(file).scalar("SELECT message FROM events WHERE message LIKE "
+                                                     "'event identity collision:%'");
+                EXPECT_NE(report.find(expire ? "counter=3 " : "counter=2 "), report.npos);
+                EXPECT_NE(report.find(expire ? "collisions=1 " : "collisions=2 "), report.npos);
+                next = storage.lock()->write(1, {.message = "after recovery"}).counter;
+                ASSERT_GT(next, 4u);
+                collector.collect_once();
+                collector.collect_once();
+                EXPECT_EQ(db.checkpoint(uuid, 1).counter, next);
+            }
+            Storage storage(live);
+            SQLiteDatabase db(folder);
+            Collector restarted(storage, db);
+            restarted.collect_once();
+            const auto floor = storage.lock()->counter();
+            restarted.collect_once();
+            EXPECT_EQ(storage.lock()->counter(), floor);
+            EXPECT_EQ(db.checkpoint(uuid, 1).counter, next);
+            Sql sql(file);
+            EXPECT_EQ(sql.integer("SELECT count(*) FROM events WHERE message LIKE 'reused%'"), 0);
+            EXPECT_EQ(sql.integer("SELECT count(*) FROM events WHERE message='after recovery'"), 1);
+            EXPECT_EQ(sql.integer("SELECT count(*) FROM events WHERE counter<=4"), expire ? 0 : 4);
+            if (!expire) {
+                EXPECT_EQ(db.event_crc(uuid, 3), saved.record_crc);
+                EXPECT_EQ(sql.scalar("SELECT message FROM events WHERE counter=2"), "original two");
+                EXPECT_EQ(sql.scalar("SELECT message FROM events WHERE counter=3"), "original three");
+            }
+        }
+    }
+
+
+    TEST_F(SQLiteTest, FirstPassKeepsExpiredEvidenceWhileSmallerRingAdvances)
+    {
+        constexpr std::array<std::uint64_t, 3> sizes{16384, 2048, 4096};
+        Storage storage(root / "events.lw", sizes);
+        const auto uuid = storage.lock()->metadata()->storage_uuid;
+        SQLiteDatabase db(directory, {.retention_days = 1});
+        db.store(uuid, 1, snapshot({{.message = "expired"}}));
+        const auto saved = db.checkpoint(uuid, 1);
+        db.maintain();
+        ASSERT_TRUE(storage.lock()->write(2, {.message = "conflicting"}));
+        ASSERT_TRUE(storage.lock()->write(1, {.message = "new"}));
+        Collector collector(storage, db);
+        collector.collect_once();
+        collector.collect_once();
+        EXPECT_EQ(db.checkpoint(uuid, 1).counter, 2u);
+        EXPECT_EQ(db.checkpoint(uuid, 2), saved);
+        EXPECT_FALSE(db.event_crc(uuid, 1));
+        EXPECT_EQ(Sql(path).integer("SELECT count(*) FROM events WHERE message LIKE 'event identity collision:%'"), 1);
     }
 
 

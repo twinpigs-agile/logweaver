@@ -25,7 +25,8 @@ namespace logweaver::impl::daemon {
         Checkpoint checkpoint(Uuid storage_id, std::size_t ring) override;
         [[nodiscard]] counter_t maximum_counter(Uuid storage_id) override;
         [[nodiscard]] std::optional<std::uint32_t> event_crc(Uuid storage_id, counter_t counter) override;
-        void store(Uuid storage_id, std::size_t ring, const RingSnapshot& snapshot) override;
+        StoreResult store(Uuid storage_id, std::size_t ring, const RingSnapshot& snapshot,
+                          const CheckpointCrcs& restored = {}) override;
         bool maintain() override;
 
     private:

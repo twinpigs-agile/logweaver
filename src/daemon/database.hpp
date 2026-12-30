@@ -5,6 +5,7 @@
 #include "../clockmetadata.hpp"
 #include "../ringbuffer/ringsnapshot.hpp"
 
+#include <map>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -22,7 +23,8 @@ namespace logweaver::impl::daemon {
         bool operator==(const Checkpoint&) const = default;
     };
 
-    // Retrying unchanged input cannot resolve a conflicting identity.
+    // Incoming conflicts are ordinary outcomes. Inconsistent durable
+    // evidence, on the other hand, cannot be resolved by retrying.
     class ConsistencyError : public std::runtime_error {
     public:
         using std::runtime_error::runtime_error;
@@ -34,6 +36,51 @@ namespace logweaver::impl::daemon {
                                  " expected_crc=" + std::to_string(expected) +
                                  " actual_crc=" + std::to_string(actual))
         {}
+    };
+
+    // Exact evidence for one storage UUID, including expired rows.
+    class CheckpointCrcs {
+    public:
+        void add(std::size_t ring, Checkpoint saved)
+        {
+            if (!saved.counter)
+                return;
+            const auto [it, inserted] = values_.emplace(saved.counter, saved.record_crc);
+            if (!inserted && it->second != saved.record_crc)
+                throw ConsistencyError("contradictory checkpoints", ring, saved.counter,
+                                       it->second, saved.record_crc);
+        }
+
+        [[nodiscard]] std::optional<std::uint32_t> find(counter_t counter) const
+        {
+            const auto it = values_.find(counter);
+            if (it == values_.end())
+                return std::nullopt;
+            return it->second;
+        }
+
+    private:
+        std::map<counter_t, std::uint32_t> values_;
+    };
+
+    struct StoreResult {
+        std::size_t collisions{};
+        counter_t first_counter{};
+        std::uint32_t persisted_crc{};
+        std::uint32_t incoming_crc{};
+
+        void compare(const Record& record, std::uint32_t persisted)
+        {
+            if (persisted == record.crc())
+                return;
+            if (++collisions == 1) {
+                first_counter = record.counter();
+                persisted_crc = persisted;
+                incoming_crc = record.crc();
+            }
+        }
+
+        bool operator==(const StoreResult&) const = default;
     };
 
     // Reopen the backend and reload committed checkpoints before retrying.
@@ -57,9 +104,12 @@ namespace logweaver::impl::daemon {
         [[nodiscard]] virtual std::optional<std::uint32_t> event_crc(Uuid storage_id, counter_t counter) = 0;
 
         // Commit a borrowed, validated snapshot and its checkpoint atomically.
-        // Never regress a checkpoint or reinsert rows at or below it.
-        // Throw ConsistencyError on detected collisions and DatabaseError on outages.
-        virtual void store(Uuid storage_id, std::size_t ring, const RingSnapshot& snapshot) = 0;
+        // Count discarded conflicts only on commit. Advance through them
+        // using the durable CRC. Never regress or resurrect a committed row.
+        // Retain exact checkpoint evidence from this UUID's reconciliation
+        // until every ring has had a chance to process its live history.
+        virtual StoreResult store(Uuid storage_id, std::size_t ring, const RingSnapshot& snapshot,
+                                  const CheckpointCrcs& restored = {}) = 0;
 
         // Perform one bounded unit of work after a successful pass.
         // Return true if another unit may be useful now.

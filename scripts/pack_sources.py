@@ -4,14 +4,14 @@
 
 import subprocess
 
-from add_source_paths import ROOT, replace_bytes, source_files
+from add_source_paths import ROOT, SOURCE_PATHS, project_files, replace_bytes
 
 
-def source_changes():
+def file_changes(pathspecs):
     # Treat renames as deletion of the old path and addition of the new one.
     status = subprocess.check_output(
         ["git", "--no-optional-locks", "status", "--porcelain=v1", "-z",
-         "--untracked-files=all", "--no-renames", "--", "*.cpp", "*.hpp"],
+         "--untracked-files=all", "--no-renames", "--", *pathspecs],
         cwd=ROOT,
     )
     changes = {}
@@ -25,17 +25,21 @@ def source_changes():
     return changes
 
 
-def main():
-    changes = source_changes()
+def text_section(path, name):
+    source = path.read_text(encoding="utf-8-sig")
+    if not source.endswith("\n"):
+        source += "\n"
+    return f"===== BEGIN FILE: {name} =====\n{source}===== END FILE: {name} =====\n"
+
+
+def pack_files(pathspecs, full_name, changes_name, label, section_for=text_section):
+    changes = file_changes(pathspecs)
     sections = []
     changed = {name: f"===== DELETED FILE: {name} =====\n"
                for name, code in changes.items() if "D" in code}
-    for path in source_files():
+    for path in project_files(pathspecs):
         name = path.relative_to(ROOT).as_posix()
-        source = path.read_text(encoding="utf-8-sig")
-        if not source.endswith("\n"):
-            source += "\n"
-        section = f"===== BEGIN FILE: {name} =====\n{source}===== END FILE: {name} =====\n"
+        section = section_for(path, name)
         sections.append(section)
         if name in changes:
             code = changes[name]
@@ -45,12 +49,12 @@ def main():
     build = ROOT / "build"
     build.mkdir(exist_ok=True)
     for output, entries in (
-        (build / "logweaver-sources.txt", sections),
-        (build / "logweaver-changes.txt", [changed[name] for name in sorted(changed)]),
+        (build / full_name, sections),
+        (build / changes_name, [changed[name] for name in sorted(changed)]),
     ):
         replace_bytes(output, "\n".join(entries).encode("utf-8"))
-        print(f"Packed {len(entries)} source files into {output}")
+        print(f"Packed {len(entries)} {label} files into {output}")
 
 
 if __name__ == "__main__":
-    main()
+    pack_files(SOURCE_PATHS, "logweaver-sources.txt", "logweaver-changes.txt", "source")

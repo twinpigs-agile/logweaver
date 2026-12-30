@@ -12,13 +12,14 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
 PREFIX = b"// File: "
+SOURCE_PATHS = ("*.cpp", "*.hpp")
 
 
-def source_files():
-    """Include new sources while respecting the project's Git exclusions."""
+def project_files(pathspecs):
+    """Include untracked files while respecting the project's Git exclusions."""
     names = subprocess.check_output(
         ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard",
-         "--", "*.cpp", "*.hpp"],
+         "--", *pathspecs],
         cwd=ROOT,
     )
     for name in sorted(set(names.decode("utf-8").split("\0"))):
@@ -26,7 +27,7 @@ def source_files():
         if not path.is_file() or path.is_symlink() or not path.resolve().is_relative_to(ROOT):
             continue
         if "\n" in name or "\r" in name:
-            raise ValueError(f"Cannot put a multiline filename in a source comment: {name!r}")
+            raise ValueError(f"Cannot use a multiline filename: {name!r}")
         yield path
 
 
@@ -64,6 +65,6 @@ def add_path(path):
 
 
 if __name__ == "__main__":
-    files = list(source_files())
+    files = list(project_files(SOURCE_PATHS))
     changed = sum(add_path(path) for path in files)
     print(f"Updated {changed} of {len(files)} source files.")

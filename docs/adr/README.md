@@ -1,0 +1,85 @@
+# Architecture decision records
+
+An ADR records one significant choice, the context in which it was made and
+its consequences. [OpenSpec specifications](../../openspec/specs/) describe
+the behavior the system must provide. Link the two where they overlap.
+
+## Decision index
+
+[Retrospective candidates](candidates.md) are
+research notes and carry no decision status.
+
+| ID | Date | Title and link | Status |
+| --- | --- | --- | --- |
+| 0001 | 2026-12-30 | [Tolerate incoming event identity collisions](0001-tolerate-event-identity-collisions.md) | Accepted |
+
+## When to write an ADR
+
+Write one when a change establishes or revises a constraint that other
+components, deployments or future changes must respect. Consider these areas.
+
+- Component boundaries, public APIs and ABI compatibility.
+- Binary formats, compatibility policy, storage and persistence models.
+- Synchronization, ownership, resource lifetimes and recovery after failure.
+- Integrity and durability guarantees, or significant performance trade-offs
+  such as work permitted under the storage mutex.
+- Query semantics and execution architecture, network protocols and
+  distributed behavior.
+- Major dependencies and platform abstractions.
+
+Routine fixes, local refactors, small optimizations, ordinary implementation
+choices and individual tests need no ADR unless they change such a decision.
+
+## Creating a record
+
+1. Check the index and relevant specifications. Copy the [template](template.md)
+   to `docs/adr/NNNN-descriptive-decision-title.md` using a lowercase kebab-case
+   title. Start at `0001` and use the next sequential four-digit ID. Check for
+   concurrent additions before merging. Never reuse an ID, even after rejection.
+2. Use the actual recording date in `YYYY-MM-DD` form. For a retrospective
+   record, distinguish the recording date from any documented historical date.
+   Cite evidence or explicit author direction. Leave unknown rationale, dates
+   and alternatives unknown. An existing implementation alone cannot establish
+   why a choice was made or that the author approved it.
+3. Append a linked row in recording order and remove the empty-index notice
+   on the first addition. Keep the ID, date, title and status in sync. Keep
+   older rows in place when status changes.
+
+## Lifecycle
+
+| Status | Meaning |
+| --- | --- |
+| Proposed | Awaiting review. This is the default for new records. |
+| Accepted | Explicitly approved by the project author. Applies within its stated scope. |
+| Rejected | Considered and declined. Keep the record and any documented reason. |
+| Deprecated | No longer applicable, with no direct replacement. |
+| Superseded | Replaced by an accepted successor. Link to the successor. |
+
+Record explicit author approval before marking a decision Accepted. A decision
+already approved by the author may be recorded directly as Accepted. Preserve
+the original decision and rationale after acceptance. Minor editorial fixes,
+status updates and relationship links are permitted. Never silently change
+the meaning of a historical record.
+
+For a replacement, create a new ADR explaining the changed circumstances and
+rationale. Link it to the predecessor as a proposed replacement. The existing
+decision remains in force during review. On acceptance, mark the predecessor
+Superseded, add reciprocal **Supersedes** and **Superseded by** links, and
+update both index entries. A rejected replacement leaves its predecessor in force.
+
+## Working with OpenSpec
+
+- **Proposal.** Identify architectural impact and cite relevant ADRs, if any.
+- **Design.** Review applicable decisions. In `design.md`, identify choices
+  needing a new record and link to the proposed ADRs. Keep change-specific
+  implementation details in the design and durable rationale in the ADR.
+- **Implementation.** Follow accepted decisions. Flag conflicts explicitly
+  and document any proposed replacement before departing from a decision.
+- **Verification.** Compare the implementation, affected specifications and
+  applicable ADRs. Check index entries and both directions of replacement
+  links. Report proposed records awaiting author approval. Completing or
+  archiving a change does not establish acceptance.
+
+The [project configuration](../../openspec/config.yaml) carries these rules
+across changes. Keep durable links pointed at the ADRs and capability specs,
+since OpenSpec moves change directories on archival.

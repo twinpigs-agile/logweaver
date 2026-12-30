@@ -112,11 +112,28 @@ namespace logweaver::impl::daemon {
                 return it == committed.checkpoints.end() ? 0 : it->second.counter;
             }
 
-            void store(Uuid id, std::size_t ring, const RingSnapshot& snapshot) override
+            StoreResult store(Uuid id, std::size_t ring, const RingSnapshot& snapshot,
+                              const CheckpointCrcs& restored = {}) override
             {
                 if (on_store)
                     on_store();
-                ASSERT_FALSE(snapshot.empty());
+                if (snapshot.empty())
+                    return {};
+                auto evidence = restored;
+                for (const auto& [key, saved] : committed.checkpoints) {
+                    const auto [high, low, source] = key;
+                    if (id != Uuid{high, low} || !saved.counter)
+                        continue;
+                    if (source != ring && (saved.counter < snapshot.front().counter() ||
+                                           saved.counter > snapshot.cursor().counter))
+                        continue;
+                    const auto row = committed.events.find({high, low, saved.counter});
+                    if (row != committed.events.end() && row->second != saved.record_crc)
+                        throw ConsistencyError("checkpoint CRC mismatch", source, saved.counter,
+                                               saved.record_crc, row->second);
+                    evidence.add(source, saved);
+                }
+                StoreResult result;
                 const auto address = reinterpret_cast<std::uintptr_t>(snapshot.front().raw().data());
                 Attempt attempt{id, ring, snapshot.cursor(), snapshot.full(), address, {}};
                 auto transaction = committed;
@@ -124,19 +141,23 @@ namespace logweaver::impl::daemon {
                 for (auto record : snapshot) {
                     EXPECT_TRUE(check_integrity(record));
                     attempt.counters.push_back(record.counter());
-                    if (record.counter() == progress.counter && record.crc() != progress.record_crc)
-                        throw ConsistencyError("checkpoint CRC mismatch", ring, record.counter(),
-                                               progress.record_crc, record.crc());
-                    const Key key{id.high, id.low, record.counter()};
+                    const auto counter = record.counter();
+                    const Key key{id.high, id.low, counter};
+                    auto original = evidence.find(counter);
                     const auto it = transaction.events.find(key);
-                    if (it != transaction.events.end() && it->second != record.crc())
-                        throw ConsistencyError("event identity collision", ring, record.counter(), it->second, record.crc());
-                    if (record.counter() > progress.counter)
+                    if (it != transaction.events.end()) {
+                        if (original && *original != it->second)
+                            throw ConsistencyError("checkpoint CRC mismatch", ring, counter, *original, it->second);
+                        original = it->second;
+                    }
+                    if (original)
+                        result.compare(record, *original);
+                    else if (counter > progress.counter)
                         transaction.events.emplace(key, record.crc());
+                    if (counter > progress.counter)
+                        progress = {counter, original.value_or(record.crc())};
                 }
                 EXPECT_EQ(attempt.counters.back(), attempt.cursor.counter);
-                if (attempt.cursor.counter > progress.counter)
-                    progress = {attempt.cursor.counter, snapshot.back().crc()};
                 attempts.push_back(std::move(attempt));
 
                 if (fail_store == ring && !fail_after_commit)
@@ -144,6 +165,7 @@ namespace logweaver::impl::daemon {
                 committed = std::move(transaction);
                 if (fail_store == ring)
                     throw DatabaseFailure{};
+                return result;
             }
         };
 
@@ -376,7 +398,7 @@ namespace logweaver::impl::daemon {
     }
 
 
-    TEST_F(CollectorTest, EvictedCheckpointIsNormalButDifferentLiveCrcStopsCollection)
+    TEST_F(CollectorTest, EvictedCheckpointIsNormalButContradictoryDurableCrcStopsCollection)
     {
         Storage storage(path, sizes);
         const auto id = storage.lock()->metadata()->storage_uuid;
@@ -439,15 +461,16 @@ namespace logweaver::impl::daemon {
         db.committed.events[{id.high, id.low, 1}] = crc ^ 1;
         db.committed.events[{id.high, id.low, 7}] = 12;
         db.committed.checkpoints[{id.high, id.low, 1}] = {7, 12};
-        EXPECT_THROW((Collector{storage, db}), ConsistencyError);
-        EXPECT_THROW((Collector{storage, db}), ConsistencyError);
+        EXPECT_NO_THROW((Collector{storage, db}));
+        EXPECT_NO_THROW((Collector{storage, db}));
+        EXPECT_EQ(db.event_crc(id, 1), crc ^ 1);
         EXPECT_TRUE(db.attempts.empty());
         EXPECT_GE(storage.lock()->counter().value(), 7u);
         EXPECT_EQ(storage.lock()->buffer(1)->first()->record.crc(), crc);
         EXPECT_EQ(db.saved(id, 1), 7u);
     }
 
-    TEST_F(CollectorTest, IdentityCollisionStopsFurtherPassesAndProtectsLiveRecords)
+    TEST_F(CollectorTest, IdentityCollisionPreservesLiveRecordsAndAllowsFurtherPasses)
     {
         Storage storage(path, sizes);
         const auto id = storage.lock()->metadata()->storage_uuid;
@@ -456,12 +479,117 @@ namespace logweaver::impl::daemon {
         const auto crc = storage.lock()->buffer(1)->first()->record.crc();
         db.committed.events[{id.high, id.low, 1}] = crc ^ 1;
         db.committed.events[{id.high, id.low, 90}] = 1;
-        EXPECT_THROW(collector.collect_once(), ConsistencyError);
+        append(storage, {2});
+        collector.collect_once();
         const auto global = storage.lock()->counter();
         ASSERT_GE(*global, 90u);
-        EXPECT_THROW(collector.collect_once(), ConsistencyError);
+        const auto attempts = db.attempts.size();
+        collector.collect_once();
+        EXPECT_EQ(db.attempts.size(), attempts);
         EXPECT_EQ(storage.lock()->counter(), global);
         EXPECT_EQ(storage.lock()->buffer(1)->first()->record.crc(), crc);
+        EXPECT_EQ(db.checkpoint(id, 1), (Checkpoint{1, crc ^ 1}));
+        EXPECT_EQ(db.saved(id, 2), 2u);
+        append(storage, {1});
+        collector.collect_once();
+        EXPECT_EQ(db.saved(id, 1), *global + 1);
+        EXPECT_EQ(db.attempts.back().counters, Counters{*global + 1});
+    }
+
+
+    TEST_F(CollectorTest, StoreFailurePublishesNeitherDiagnosticNorCursorAndLostAckIsRetryable)
+    {
+        constexpr std::array<std::uint64_t, 2> large{8192, 4096};
+        Storage storage(path, large);
+        const auto id = storage.lock()->metadata()->storage_uuid;
+        Collector collector(storage, db);
+        append(storage, {1, 1});
+        const auto crc = storage.lock()->buffer(1)->last()->record.crc();
+        db.committed.events[{id.high, id.low, 2}] = crc ^ 1;
+        db.fail_store = 1;
+        EXPECT_THROW(collector.collect_once(), DatabaseFailure);
+        EXPECT_EQ(db.saved(id, 1), 0u);
+        EXPECT_FALSE(db.event_crc(id, 1));
+        EXPECT_EQ(storage.lock()->buffer(0)->count(), 0u);
+        db.fail_after_commit = true;
+        EXPECT_THROW(collector.collect_once(), DatabaseFailure);
+        EXPECT_EQ(db.checkpoint(id, 1), (Checkpoint{2, crc ^ 1}));
+        EXPECT_EQ(storage.lock()->buffer(0)->count(), 0u);
+        db.fail_store.reset();
+        collector.collect_once();
+        ASSERT_GE(db.attempts.size(), 3u);
+        EXPECT_EQ(db.attempts[2].counters, (Counters{1, 2}));
+        EXPECT_EQ(db.event_crc(id, 2), crc ^ 1);
+        const auto report = storage.lock()->buffer(0)->last();
+        ASSERT_TRUE(report);
+        const auto message = report->record.message();
+        EXPECT_NE(message.find("phase=store storage="), message.npos);
+        EXPECT_NE(message.find("ring=1 counter=2"), message.npos);
+        EXPECT_NE(message.find("persisted_crc=" + std::to_string(crc ^ 1)), message.npos);
+        EXPECT_NE(message.find("incoming_crc=" + std::to_string(crc)), message.npos);
+        EXPECT_NE(message.find("collisions=1 incoming event discarded"), message.npos);
+        collector.collect_once();
+        EXPECT_EQ(storage.lock()->buffer(0)->count(), 1u);
+    }
+
+
+    TEST_F(CollectorTest, SystemCollisionsAreAggregatedWithoutFeedbackOrImmediateRepeat)
+    {
+        constexpr std::array<std::uint64_t, 1> large{128 * 1024};
+        Storage storage(path, large);
+        const auto id = storage.lock()->metadata()->storage_uuid;
+        {
+            auto access = storage.lock();
+            for (int i = 0; i < 500; ++i)
+                ASSERT_TRUE(access->write_system({.message = "live"}, false));
+            const auto system = access->buffer(0);
+            ASSERT_TRUE(system);
+            for (const auto record : *system)
+                db.committed.events[{id.high, id.low, record.counter()}] = record.crc() ^ 1;
+        }
+        Collector collector(storage, db);
+        ASSERT_EQ(storage.lock()->buffer(0)->count(), 501u);
+        const auto last = storage.lock()->buffer(0)->last();
+        ASSERT_TRUE(last);
+        EXPECT_NE(last->record.message().find("collisions=500"), std::string_view::npos);
+        EXPECT_NE(last->record.message().find("phase=reconciliation"), std::string_view::npos);
+        collector.collect_once();
+        collector.collect_once();
+        collector.collect_once();
+        EXPECT_EQ(storage.lock()->counter(), 501u);
+        EXPECT_EQ(db.saved(id, 0), 501u);
+        EXPECT_EQ(db.attempts.size(), 1u);
+    }
+
+
+    TEST_F(CollectorTest, FullSystemRingCannotLoseRecordsToCollisionReports)
+    {
+        Storage storage(path, sizes);
+        const auto id = storage.lock()->metadata()->storage_uuid;
+        append(storage, {0, 0, 0, 0, 0, 0, 1});
+        const auto crc = storage.lock()->buffer(0)->first()->record.crc();
+        db.committed.events[{id.high, id.low, 1}] = crc ^ 1;
+        Collector collector(storage, db);
+        collector.collect_once();
+        EXPECT_EQ(storage.lock()->counter(), 7u);
+        EXPECT_EQ(storage.lock()->buffer(0)->first()->record.crc(), crc);
+        EXPECT_EQ(db.saved(id, 0), 6u);
+        EXPECT_EQ(db.saved(id, 1), 7u);
+        EXPECT_EQ(db.event_crc(id, 1), crc ^ 1);
+    }
+
+
+    TEST_F(CollectorTest, ContradictoryDurableMetadataStillStopsFurtherPasses)
+    {
+        Storage storage(path, sizes);
+        const auto id = storage.lock()->metadata()->storage_uuid;
+        Collector collector(storage, db);
+        append(storage, {1});
+        db.committed.checkpoints[{id.high, id.low, 0}] = {1, 22};
+        db.committed.checkpoints[{id.high, id.low, 2}] = {1, 23};
+        EXPECT_THROW(collector.collect_once(), ConsistencyError);
+        db.committed.checkpoints.clear();
+        EXPECT_THROW(collector.collect_once(), ConsistencyError);
         EXPECT_EQ(db.saved(id, 1), 0u);
     }
 

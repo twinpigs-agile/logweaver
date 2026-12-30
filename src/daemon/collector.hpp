@@ -25,18 +25,21 @@ namespace logweaver::impl::daemon {
             std::size_t index{};
             std::size_t capacity{};
             ReadCursor cursor{};
-            std::uint32_t checkpoint_crc{};
+            StoreResult reported{};
         };
 
         SnapshotResult acquire(const Ring& ring, ReadCursor committed);
         RingSnapshot snapshot(const Ring& ring, ReadCursor committed);
         void restore();
+        counter_t reconcile(counter_t checkpoint);
+        void report(std::size_t ring, const StoreResult& conflicts, bool startup) noexcept;
         void stop(const ConsistencyError& error);
 
         Storage& storage_;
         Database& database_;
         Uuid storage_id_{};
         std::vector<Ring> rings_;
+        CheckpointCrcs restored_;
         std::unique_ptr<std::byte[]> buffer_;
         bool stopped_{};
     };

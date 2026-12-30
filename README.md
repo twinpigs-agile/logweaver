@@ -242,7 +242,8 @@ prevent startup. SQLite waits up to 100 ms for short-lived locks.
 The daemon reports the first failure, reopens SQLite
 and reloads the committed checkpoints on retry. It reports recovery once
 after a complete pass succeeds. During a prolonged outage the rings can
-evict unread records.
+evict unread records. An incoming identity collision does not start an
+outage. The daemon continues the pass and stays connected.
 
 Shutdown interrupts the wait and lets a running pass finish. No final
 pass is started. The next launch collects surviving records including
@@ -261,8 +262,12 @@ The daemon inserts each validated snapshot directly into `events` and
 updates its ring's checkpoint in the same transaction. A failed transaction
 leaves both unchanged. On retry, a primary key conflict on
 `(storage_id, counter)` triggers a comparison of the original record CRC.
-A match is an idempotent retry. A mismatch stops synchronization and
-produces a diagnostic, even if the two timestamps differ.
+A match is a silent, idempotent retry. If the incoming CRC differs,
+the daemon keeps the existing event and its original ring, discards the
+conflicting input and continues with later events in the same transaction.
+Neither the timestamp nor the ring changes the identity. After commit,
+the collector reports collisions in a bounded SYSTEM diagnostic per
+affected ring, with a representative counter, both CRCs and a count.
 
 The `utc_ns` index orders events by `time_base + monotonic_ns`, in
 nanoseconds since the Unix epoch. The `ring` column
@@ -302,22 +307,33 @@ never runs a full `VACUUM`, so deleting events need not shrink the file.
 
 ### Recovery
 
-Each ring's checkpoint records the last committed counter and its CRC
-indefinitely. Since the checkpoint and events commit together, a retry
-checks the CRCs of surviving rows and never reinserts missing events at
-or below that ring's checkpoint. A missing row in this range is accepted
-regardless of how it was deleted. A lower counter in another ring may
-still be unread.
+Recovery after unexpected power loss is best effort. Individual events
+can be lost. The mapped file can lag behind SQLite even when both are
+structurally valid. Writers may reuse counters before the daemon reconnects.
+Normal writes require neither a database query nor a synchronous file flush.
+Restoring an old mapped file is unsupported.
 
-On startup and reconnection, the collector checks checkpoint CRCs against
-available events and live checkpoint records. A conflicting CRC stops
-synchronization with a diagnostic. For each storage UUID, the highest
-counter across all checkpoints and surviving events sets the minimum
-global counter, even after every event expires. The collector raises a
-rolled-back counter under the storage lock. The collector checks
-snapshots outside the lock and immediately validates and repairs the live
-mapping on corruption, then retries with a fresh copy. Storage format v6
-is unchanged.
+Each ring retains a checkpoint indefinitely. It records the greatest
+processed counter, including duplicates and discarded collisions, with the
+authoritative CRC from committed history. A retry never recreates missing
+events at or below that ring's checkpoint. A lower counter in another ring
+can still be unread. An exact checkpoint in any ring provides evidence even
+after expiration. Once both the event and its exact CRC are gone, a reused
+identity below a checkpoint may be indistinguishable from an expired retry.
+
+On each connection the collector reconciles the global counter against
+the maximum surviving event or checkpoint for the storage UUID. It raises
+a rolled-back counter under the storage lock, even after complete expiration.
+It checks live history through that floor, including records older than a
+matching checkpoint, and reports incoming conflicts without blocking startup.
+This takes one scan of the copied history and up to one indexed event lookup
+per relevant record plus checkpoint checks. Ordinary passes use incremental
+snapshots. Contradictory durable CRCs, such as a checkpoint disagreeing with
+its own database event, still stop synchronization.
+
+The collector checks snapshots outside the lock. If it detects corruption,
+it immediately validates the live mapping, repairs it if necessary and
+retries with a fresh copy. Storage format v6 is unchanged.
 
 After a repair, the recovering process writes a SYSTEM record with the reason,
 affected rings, counts and counter changes. If reporting would evict a live
@@ -348,6 +364,11 @@ For static linking from C, enable C++ as a project language so the linker
 can include the C++ runtime. The shared library exposes the two functions
 in [logger.h](include/logweaver/logger.h). The [C++ wrapper](include/logweaver/logger.hpp)
 calls that same ABI.
+
+## Architecture decisions
+
+See the [architecture decision index](docs/adr/README.md) for the decision
+history and how it relates to OpenSpec changes.
 
 ## Licensing
 

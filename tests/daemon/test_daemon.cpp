@@ -413,6 +413,36 @@ namespace logweaver::impl {
             EXPECT_EQ(count_events(database, "message LIKE 'database unavailable:%'"), 2);
         }
 
+        TEST_F(DaemonTest, ReusedIdentityDoesNotInterruptCollectionOrStartAnOutage)
+        {
+            std::ofstream(config) << "[collector]\ninterval_ms=30\n";
+            ASSERT_EQ(Process(home, "", client).wait(), 0);
+            {
+                Process first(home, "--foreground");
+                ASSERT_TRUE(committed(database, 1, 3));
+                ASSERT_EQ(Process(home, "--stop").wait(), 0);
+                ASSERT_EQ(first.wait(), 0);
+            }
+            // Keep the checkpoint at 2 intact, but simulate different
+            // committed history for the older live identity.
+            const auto file = database / "logweaver.db";
+            Sql(file).exec("UPDATE events SET record_crc=(record_crc+1)%4294967296 WHERE counter=1");
+            const auto crc = Sql(file).integer("SELECT record_crc FROM events WHERE counter=1");
+            Process resumed(home, "--foreground");
+            ASSERT_TRUE(status_is(home, 0));
+            ASSERT_TRUE(committed(database, 1, 6));
+            ASSERT_EQ(Process(home, "", client).wait(), 0);
+            ASSERT_TRUE(committed(database, 0, 8));
+            EXPECT_EQ(Process(home, "--status").wait(), 0);
+            ASSERT_EQ(Process(home, "--stop").wait(), 0);
+            ASSERT_EQ(resumed.wait(), 0);
+            EXPECT_EQ(Sql(file).integer("SELECT record_crc FROM events WHERE counter=1"), crc);
+            EXPECT_EQ(count_events(database, "tag='example'"), 4);
+            EXPECT_EQ(count_events(database, "message LIKE 'event identity collision:%'"), 1);
+            EXPECT_EQ(count_events(database, "message LIKE 'database unavailable:%'"), 0);
+            EXPECT_EQ(count_events(database, "message='database recovered'"), 0);
+        }
+
         TEST_F(DaemonTest, InconsistentCheckpointStopsBeforeReadinessWithoutRetrying)
         {
             ASSERT_EQ(Process(home, "", client).wait(), 0);

@@ -1,0 +1,41 @@
+schema: spec-driven
+skillsScope: project
+
+context: |
+  Write English artifacts and code comments. Follow existing C++20 conventions,
+  logweaver for public C++ APIs and logweaver::impl for internals. Preserve SPDX boundaries.
+  LogWeaver records local events in shared memory-mapped v6 rings, ordered by one counter.
+  Windows, Linux and macOS use native primitives in src/platform and native daemon hosts.
+  The C ABI and C++ client use no database or third-party runtime. Keep normal writes and
+  ring operations allocation-free. The daemon collects snapshots into SQLite. WeaveQL
+  currently provides IR and static analysis independent of storage and execution.
+  Build with CMake, Conan and Ninja. Use GoogleTest via CTest, including fault injection
+  and real multiprocess tests where relevant. OpenSpec is development tooling only.
+  Consult docs/adr/README.md for architectural decisions and their lifecycle.
+  Only explicit project author approval permits Accepted status. Otherwise use Proposed.
+
+rules:
+  proposal:
+    - Identify affected capabilities and observable changes. Internal refactors preserving contracts need no artificial deltas.
+    - Assess architectural significance and identify relevant ADRs, if any.
+  specs:
+    - Provide specification deltas for changed behavior with testable success, failure and boundary scenarios.
+    - For WeaveQL distinguish representation, type rules, nullability, scope and diagnostics from execution.
+  design:
+    - Review applicable ADRs before choosing a design. Identify significant decisions requiring new ADRs and draft them during design using docs/adr/template.md.
+    - Link related ADRs from design.md and summarize their impact without copying their full content.
+    - Address versioning, compatibility and interrupted recovery for binary layout changes.
+    - For concurrency changes specify synchronization, ownership, invalidation and lifetime.
+    - For hot paths describe allocation, complexity and work under the storage mutex.
+  tasks:
+    - Add or update relevant tests for changed contracts and run applicable suites and strict OpenSpec validation.
+    - Include verification of affected implementation, specifications and ADRs, their index and cross-references. Identify Proposed ADRs awaiting author acceptance.
+
+operations:
+  apply:
+    guidance:
+      - Follow applicable Accepted ADRs. Explicitly flag conflicts and document any replacement in a linked successor ADR with its rationale.
+      - Before completion, compare implementation, specifications and applicable ADRs. Check index entries and cross-references and report Proposed ADRs awaiting acceptance.
+  archive:
+    guidance:
+      - Verify consistency of the implementation, specifications and applicable ADRs. Check the ADR index and reciprocal successor links. Report outstanding Proposed ADRs without changing their status on archive.

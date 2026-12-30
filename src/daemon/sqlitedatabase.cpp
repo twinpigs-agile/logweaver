@@ -69,6 +69,15 @@ namespace logweaver::impl::daemon {
             ) HAVING MAX(value) IS NOT NULL
         )";
 
+        // Read the ring's progress and only those other checkpoints
+        // that could identify an input record, even after retention.
+        constexpr auto relevant_checkpoints = R"(
+            SELECT c.ring, c.counter, c.record_crc, e.record_crc
+            FROM checkpoints c LEFT JOIN events e
+              ON e.storage_id=c.storage_id AND e.counter=c.counter
+            WHERE c.storage_id=? AND (c.ring=? OR c.counter BETWEEN ? AND ?)
+        )";
+
         constexpr auto insert_event = R"(
             INSERT INTO events (storage_id, counter, ring, received_ns, time_base, monotonic_ns, utc_ns,
                                 hostname, process, pid, tid, severity, tag, message, format, blob, record_crc)
@@ -212,6 +221,11 @@ namespace logweaver::impl::daemon {
                 return static_cast<counter_t>(value);
             }
 
+            bool is_null(int column) const
+            {
+                return sqlite3_column_type(stmt_, column) == SQLITE_NULL;
+            }
+
             std::uint32_t crc(int column = 0) const
             {
                 const auto value = sqlite3_column_int64(stmt_, column);
@@ -312,6 +326,7 @@ namespace logweaver::impl::daemon {
         SQLiteSettings settings;
         Connection db;
         Statement read;
+        Statement progress;
         Statement maximum;
         Statement lookup;
         Statement insert;
@@ -325,6 +340,7 @@ namespace logweaver::impl::daemon {
         Impl(const fs::path& directory, SQLiteSettings options)
             : settings(options), db(open_file(directory / "logweaver.db")),
               read(prepare(db.get(), "SELECT counter, record_crc FROM checkpoints WHERE storage_id=? AND ring=?")),
+              progress(prepare(db.get(), relevant_checkpoints)),
               maximum(prepare(db.get(), counter_floor)),
               lookup(prepare(db.get(), "SELECT record_crc FROM events WHERE storage_id=? AND counter=?")),
               insert(prepare(db.get(), insert_event)), advance(prepare(db.get(), advance_checkpoint))
@@ -419,44 +435,80 @@ namespace logweaver::impl::daemon {
     }
 
 
-    void SQLiteDatabase::store(Uuid id, std::size_t ring, const RingSnapshot& snapshot)
+    StoreResult SQLiteDatabase::store(Uuid id, std::size_t ring, const RingSnapshot& snapshot,
+                                      const CheckpointCrcs& restored)
     {
         if (snapshot.empty())
-            return;
+            return {};
 
+        const auto first = snapshot.front().counter();
         const auto last = checked_key(snapshot.cursor().counter, "counter");
         const auto index = checked_key(ring, "ring");
         const auto received = reception_time();
         Transaction transaction(impl_->db.get(), "BEGIN IMMEDIATE");
-        const auto saved = checkpoint(id, ring);
-        for (const auto record : snapshot) {
-            const auto counter = record.counter();
-            if (counter == saved.counter && record.crc() != saved.record_crc)
-                throw ConsistencyError("checkpoint CRC mismatch", ring, counter, saved.record_crc, record.crc());
-
-            // A retry may overlap the committed prefix. Verify surviving
-            // rows, but never recreate a missing row from that prefix.
-            const bool committed = counter <= saved.counter;
-            if (!committed && impl_->append(id, index, received, record))
-                continue;
-            const auto original = event_crc(id, counter);
-            if (!original && !committed)
-                throw ConsistencyError("Missing SQLite identity counter=" + std::to_string(counter));
-            if (original && *original != record.crc())
-                throw ConsistencyError("event identity collision", ring, counter, *original, record.crc());
+        CheckpointCrcs evidence;
+        counter_t committed{};
+        {
+            Execution query(impl_->progress);
+            query.uuid(id);
+            query.number(2, index);
+            query.number(3, checked_key(first, "counter"));
+            query.number(4, last);
+            while (query.next()) {
+                const auto source = query.integer(0);
+                if (source < 0)
+                    throw ConsistencyError("Invalid SQLite ring");
+                const Checkpoint saved{query.counter(1), query.crc(2)};
+                // Never replace a contradictory checkpoint with a clean
+                // suffix, even when the old counter is outside the input.
+                const auto source_ring = static_cast<std::size_t>(source);
+                if (!query.is_null(3) && query.crc(3) != saved.record_crc)
+                    throw ConsistencyError("checkpoint CRC mismatch", source_ring, saved.counter,
+                                           saved.record_crc, query.crc(3));
+                if (source == index)
+                    committed = saved.counter;
+                if (saved.counter >= first && saved.counter <= snapshot.cursor().counter)
+                    evidence.add(source_ring, saved);
+            }
         }
 
-        if (snapshot.cursor().counter > saved.counter) {
+        StoreResult result;
+        auto tail_crc = snapshot.back().crc();
+        for (const auto record : snapshot) {
+            const auto counter = record.counter();
+            const auto exact = restored.find(counter);
+            const auto current = evidence.find(counter);
+            const bool fresh = counter > committed && !exact && !current;
+            if (fresh && impl_->append(id, index, received, record))
+                continue;
+
+            // Only a retry, an exact checkpoint or an INSERT conflict
+            // needs a row lookup. A committed prefix may have expired.
+            const auto original = current ? current : event_crc(id, counter);
+            if (!original && fresh)
+                throw ConsistencyError("Missing SQLite identity counter=" + std::to_string(counter));
+            if (original && exact && *original != *exact)
+                throw ConsistencyError("checkpoint CRC mismatch", ring, counter, *exact, *original);
+            if (original || exact) {
+                const auto authoritative = original ? *original : *exact;
+                result.compare(record, authoritative);
+                if (counter == snapshot.cursor().counter)
+                    tail_crc = authoritative;
+            }
+        }
+
+        if (snapshot.cursor().counter > committed) {
             Execution update(impl_->advance);
             update.uuid(id);
             update.number(2, index);
             update.number(3, last);
-            update.number(4, snapshot.back().crc());
+            update.number(4, tail_crc);
             update.run();
             if (!sqlite3_changes(impl_->db.get()))
                 throw DatabaseError("SQLite checkpoint update failed");
         }
         transaction.commit();
+        return result;
     }
 
 
