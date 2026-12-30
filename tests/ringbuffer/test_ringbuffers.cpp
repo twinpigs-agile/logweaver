@@ -200,6 +200,21 @@ namespace logweaver::impl {
     }
 
 
+    TEST_F(CollectionTest, FullSystemRingDeclinesDiagnosticWithoutEviction)
+    {
+        ASSERT_TRUE(rings.write(0, {}));
+        const auto before = memory;
+        EXPECT_EQ(rings.write_system({}, false).error, RingError::buffer_too_small);
+        EXPECT_EQ(memory, before);
+
+        const auto next = rings.write(0, {});
+        ASSERT_TRUE(next);
+        EXPECT_EQ(next.counter, 2u);
+        EXPECT_EQ(next.evicted, 1u);
+        EXPECT_EQ(rings.validate(), RingError::none);
+    }
+
+
     TEST_F(CollectionTest, CounterGapsWithDecreasingTimestamps)
     {
         constexpr std::array<std::size_t, 9> order{2, 3, 3, 4, 2, 4, 4, 3, 2};

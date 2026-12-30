@@ -383,6 +383,44 @@ namespace logweaver::impl {
     }
 
 
+    TEST(RingBufferBoundaryTest, PendingWriteWithIncompleteFinalPayload)
+    {
+        constexpr auto frame = record_size + 2;
+        std::array<std::byte, header_size + 2 * frame + 2> memory{};
+        memory.front() = memory.back() = std::byte{0x5A};
+        auto region = MutableBlob{memory}.subspan(1, header_size + 2 * frame);
+        RingBuffer ring{region};
+        ASSERT_EQ(ring.initialize(), RingError::none);
+        ASSERT_TRUE(ring.write({.message = "AA"}));
+        const auto original = memory;
+        ASSERT_TRUE(ring.write({.message = "BB"}));
+
+        // Keep the second reservation and header. The earlier committed
+        // state, links and final payload byte still have their old values.
+        std::copy_n(original.begin() + 1, RingState::serialized_size + frame, region.begin());
+        fixture::records(region).back() = std::byte{};
+        const auto interrupted = memory;
+        EXPECT_EQ(ring.validate(), RingError::recovery_required);
+        EXPECT_EQ(ring.write({.message = "CC"}).error, RingError::recovery_required);
+        EXPECT_EQ(memory, interrupted);
+
+        const auto result = ring.repair();
+        ASSERT_TRUE(result);
+        EXPECT_EQ(result.recovered, 1u);
+        ASSERT_EQ(ring.validate(), RingError::none);
+        const auto survivor = ring.first();
+        ASSERT_TRUE(survivor);
+        EXPECT_EQ(survivor->record.message(), "AA");
+        const auto next = ring.write({.message = "CC"});
+        ASSERT_TRUE(next);
+        EXPECT_EQ(next.counter, 3u);
+        EXPECT_EQ(next.evicted, 0u);
+        EXPECT_EQ(ring.validate(), RingError::none);
+        EXPECT_EQ(memory.front(), std::byte{0x5A});
+        EXPECT_EQ(memory.back(), std::byte{0x5A});
+    }
+
+
     TEST(RingBufferBoundaryTest, RepeatedWrap)
     {
         std::array<
@@ -594,6 +632,31 @@ namespace logweaver::impl {
         ASSERT_TRUE(restored);
 
         EXPECT_EQ(restored->count, 2u);
+    }
+
+
+    TEST_F(RingBufferTest, TailWithOneByteTooLittleForHeader)
+    {
+        ASSERT_TRUE(write("A"));
+        ASSERT_TRUE(write("B"));
+
+        auto committed = MutableBlob{memory}.first(RingState::serialized_size);
+        const offset_t last = fixture::records(memory).size() - record_size + 1;
+        write_at(committed, RingState::Layout::offset<&RingState::last>(), last);
+        fixture::checksum<RingState>(committed);
+
+        // Only the pending state remains usable.
+        const auto before = memory;
+        EXPECT_EQ(ring.validate(), RingError::recovery_required);
+        EXPECT_EQ(write("C").error, RingError::recovery_required);
+        EXPECT_EQ(memory, before);
+        const auto result = ring.repair();
+        ASSERT_TRUE(result);
+        EXPECT_EQ(result.recovered, 2u);
+        ASSERT_EQ(ring.validate(), RingError::none);
+        const auto next = write("C");
+        ASSERT_TRUE(next);
+        EXPECT_EQ(next.counter, 3u);
     }
 
 
