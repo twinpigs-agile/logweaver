@@ -68,6 +68,10 @@ namespace logweaver::impl::daemon {
                 if (on_read)
                     on_read();
                 counter_t maximum{};
+                for (const auto& [key, checkpoint] : committed.checkpoints) {
+                    if (id == Uuid{std::get<0>(key), std::get<1>(key)})
+                        maximum = std::max(maximum, checkpoint.counter);
+                }
                 for (const auto& [key, crc] : committed.events) {
                     const auto [high, low, counter] = key;
                     if (id == Uuid{high, low})
@@ -84,6 +88,12 @@ namespace logweaver::impl::daemon {
                 if (it == committed.events.end())
                     return std::nullopt;
                 return it->second;
+            }
+
+            bool maintain() override
+            {
+                ADD_FAILURE() << "Maintenance belongs to the application loop";
+                return false;
             }
 
             Checkpoint checkpoint(Uuid id, std::size_t ring) override
@@ -110,17 +120,23 @@ namespace logweaver::impl::daemon {
                 const auto address = reinterpret_cast<std::uintptr_t>(snapshot.front().raw().data());
                 Attempt attempt{id, ring, snapshot.cursor(), snapshot.full(), address, {}};
                 auto transaction = committed;
+                auto& progress = transaction.checkpoints[{id.high, id.low, ring}];
                 for (auto record : snapshot) {
                     EXPECT_TRUE(check_integrity(record));
                     attempt.counters.push_back(record.counter());
-                    auto [it, inserted] = transaction.events.emplace(
-                        Key{id.high, id.low, record.counter()}, record.crc());
-                    if (!inserted && it->second != record.crc())
+                    if (record.counter() == progress.counter && record.crc() != progress.record_crc)
+                        throw ConsistencyError("checkpoint CRC mismatch", ring, record.counter(),
+                                               progress.record_crc, record.crc());
+                    const Key key{id.high, id.low, record.counter()};
+                    const auto it = transaction.events.find(key);
+                    if (it != transaction.events.end() && it->second != record.crc())
                         throw ConsistencyError("event identity collision", ring, record.counter(), it->second, record.crc());
+                    if (record.counter() > progress.counter)
+                        transaction.events.emplace(key, record.crc());
                 }
                 EXPECT_EQ(attempt.counters.back(), attempt.cursor.counter);
-                if (attempt.cursor.counter > saved(id, ring))
-                    transaction.checkpoints[{id.high, id.low, ring}] = {attempt.cursor.counter, snapshot.back().crc()};
+                if (attempt.cursor.counter > progress.counter)
+                    progress = {attempt.cursor.counter, snapshot.back().crc()};
                 attempts.push_back(std::move(attempt));
 
                 if (fail_store == ring && !fail_after_commit)

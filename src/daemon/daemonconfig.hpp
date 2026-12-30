@@ -15,6 +15,7 @@ namespace logweaver::impl::daemon {
         std::string driver{"sqlite"};
         std::filesystem::path directory{"database"};
         SQLiteSettings sqlite;
+        std::chrono::milliseconds maintenance_budget{50};
         std::chrono::milliseconds interval{1000};
 
         [[nodiscard]] static DaemonConfig load(const platform::Paths& paths);

@@ -50,21 +50,20 @@ namespace logweaver::impl::daemon {
         [[nodiscard]]
         virtual Checkpoint checkpoint(Uuid storage_id, std::size_t ring) = 0;
 
-        // Include durable events whose checkpoint publication failed.
+        // The durable counter floor includes expired events.
         [[nodiscard]] virtual counter_t maximum_counter(Uuid storage_id) = 0;
 
-        // Reconcile a suspected rollback or partial commit. Report conflicting
-        // persisted copies of the same identity as a ConsistencyError.
+        // Only surviving events have a row. Checkpoints outlive retention.
         [[nodiscard]] virtual std::optional<std::uint32_t> event_crc(Uuid storage_id, counter_t counter) = 0;
 
-        // Events may commit in multiple transactions. Publish the ring's
-        // checkpoint only after every event is durable. Never regress it.
-        // A failure can leave committed events, including an uncertain commit.
-        // An unchanged retry is idempotent. Compare original CRCs on key
-        // conflicts. A partitioned backend may enforce uniqueness locally.
+        // Commit a borrowed, validated snapshot and its checkpoint atomically.
+        // Never regress a checkpoint or reinsert rows at or below it.
         // Throw ConsistencyError on detected collisions and DatabaseError on outages.
-        // The validated snapshot and its bytes are borrowed only for this call.
         virtual void store(Uuid storage_id, std::size_t ring, const RingSnapshot& snapshot) = 0;
+
+        // Perform one bounded unit of work after a successful pass.
+        // Return true if another unit may be useful now.
+        virtual bool maintain() = 0;
     };
 
     [[nodiscard]] std::unique_ptr<Database> open_database(const DaemonConfig& config);

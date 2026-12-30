@@ -56,13 +56,13 @@ namespace logweaver::impl::daemon {
                 if (path.has_root_path() && !path.is_absolute())
                     ini.invalid("directory must be absolute or relative to the data directory");
                 config.directory = paths.data_dir / path;
-            } else if (key == "max_open_databases") {
-                const auto count = ini.number(value);
-                if (!count || count > std::numeric_limits<std::size_t>::max())
-                    ini.invalid("max_open_databases must be a positive size");
-                config.sqlite.max_open_databases = static_cast<std::size_t>(count);
-            } else if (key == "max_idle_events") {
-                config.sqlite.max_idle_events = ini.number(value);
+            } else if (key == "retention_days") {
+                config.sqlite.retention_days = ini.number(value);
+            } else if (key == "maintenance_budget_ms") {
+                const auto ms = ini.number(value);
+                if (!ms || ms > std::numeric_limits<int>::max())
+                    ini.invalid("maintenance_budget_ms must be in the range 1..2147483647");
+                config.maintenance_budget = std::chrono::milliseconds(ms);
             } else {
                 ini.invalid("unknown database setting " + std::string(key));
             }

@@ -11,8 +11,7 @@
 namespace logweaver::impl::daemon {
 
     struct SQLiteSettings {
-        std::size_t max_open_databases{16}; // Partition files, excluding metadata.db.
-        std::uint64_t max_idle_events{1000};
+        std::uint64_t retention_days{};
     };
 
 
@@ -26,11 +25,8 @@ namespace logweaver::impl::daemon {
         Checkpoint checkpoint(Uuid storage_id, std::size_t ring) override;
         [[nodiscard]] counter_t maximum_counter(Uuid storage_id) override;
         [[nodiscard]] std::optional<std::uint32_t> event_crc(Uuid storage_id, counter_t counter) override;
-
-        // Exceptional maintenance after an out-of-band restore of partition files.
-        void rebuild_catalog();
-
         void store(Uuid storage_id, std::size_t ring, const RingSnapshot& snapshot) override;
+        bool maintain() override;
 
     private:
         struct Impl;

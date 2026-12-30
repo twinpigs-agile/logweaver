@@ -125,12 +125,22 @@ namespace logweaver::impl::daemon {
                 }
             }
 
-            void collect()
+            bool collect(Host& host)
             {
+                using namespace std::chrono;
                 try {
                     if (!collector)
                         connect();
                     collector->collect_once();
+
+                    // Finish each transaction before checking the budget or
+                    // acting on a stop. No new pass starts during shutdown.
+                    const auto start = steady_clock::now();
+                    do {
+                        if (host.wait_for_stop(milliseconds::zero()))
+                            return false;
+                    } while (database->maintain() && steady_clock::now() - start < config.maintenance_budget);
+
                     if (unavailable) {
                         log.write("database recovered");
                         unavailable = false;
@@ -138,6 +148,7 @@ namespace logweaver::impl::daemon {
                 } catch (const DatabaseError& error) {
                     disconnect(error);
                 }
+                return true;
             }
 
             void shutdown() noexcept
@@ -168,8 +179,7 @@ namespace logweaver::impl::daemon {
         try {
             host.ready();
             auto delay = app.unavailable ? app.config.interval : std::chrono::milliseconds{};
-            while (!host.wait_for_stop(delay)) {
-                app.collect();
+            while (!host.wait_for_stop(delay) && app.collect(host)) {
                 delay = app.config.interval;
             }
         } catch (const ConsistencyError& error) {

@@ -45,6 +45,27 @@ namespace logweaver::impl::daemon {
             return std::string(value, static_cast<std::size_t>(sqlite3_column_bytes(raw, 0)));
         }
 
+        std::string plan(const char* sql)
+        {
+            const auto explain = std::string("EXPLAIN QUERY PLAN ") + sql;
+            sqlite3_stmt* raw{};
+            if (sqlite3_prepare_v2(db_.get(), explain.c_str(), -1, &raw, nullptr) != SQLITE_OK)
+                throw std::runtime_error(sqlite3_errmsg(db_.get()));
+            const std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> stmt(raw, sqlite3_finalize);
+            std::string result;
+            int code;
+            while ((code = sqlite3_step(raw)) == SQLITE_ROW) {
+                const auto* detail = sqlite3_column_text(raw, 3);
+                if (!detail)
+                    throw std::runtime_error("Missing SQLite query plan detail");
+                result += reinterpret_cast<const char*>(detail);
+                result += '\n';
+            }
+            if (code != SQLITE_DONE)
+                throw std::runtime_error(sqlite3_errmsg(db_.get()));
+            return result;
+        }
+
         std::string counters()
         {
             return scalar("SELECT coalesce(group_concat(counter), '') FROM (SELECT counter FROM events ORDER BY counter)");

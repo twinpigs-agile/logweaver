@@ -66,7 +66,7 @@ namespace logweaver::impl::daemon {
             highest = std::max(highest, saved.counter);
         }
 
-        // Events may have committed without any checkpoint at all.
+        // The durable floor survives expiration of the entire event history.
         const auto persisted = database_.maximum_counter(storage_id_);
         const auto global = storage_.lock()->counter();
         const bool rollback = !global || *global < persisted;
@@ -85,6 +85,12 @@ namespace logweaver::impl::daemon {
             const auto committed = ring.cursor.counter;
             if (!persisted)
                 continue;
+            if (committed) {
+                const auto crc = database_.event_crc(storage_id_, committed);
+                if (crc && *crc != ring.checkpoint_crc)
+                    throw ConsistencyError("checkpoint CRC mismatch", ring.index, committed,
+                                           ring.checkpoint_crc, *crc);
+            }
             // Validate our own copy. This also checks a checkpoint at the
             // tail, where snapshot_after(committed) would copy nothing.
             const auto live = snapshot(ring, {});
@@ -93,20 +99,18 @@ namespace logweaver::impl::daemon {
                 if (counter == committed && record.crc() != ring.checkpoint_crc)
                     throw ConsistencyError("checkpoint CRC mismatch", ring.index, counter,
                                            ring.checkpoint_crc, record.crc());
-                if (!rollback && counter == committed)
-                    break;
-                // Check a possible partial commit even if the global counter
-                // has already been restored. A retry could route a conflicting
-                // event to a different file. Also check older live history
-                // when the checkpoint itself is missing or storage rolled back.
+                if (counter == committed) {
+                    if (!rollback)
+                        break;
+                    continue;
+                }
+                // Check unread identities below the floor, and older live
+                // history on rollback or when the checkpoint is absent.
                 if (counter > persisted)
                     continue;
                 const auto crc = database_.event_crc(storage_id_, counter);
                 if (crc && *crc != record.crc())
                     throw ConsistencyError("event identity collision", ring.index, counter, *crc, record.crc());
-                if (!crc && counter <= committed)
-                    throw ConsistencyError("unpersisted live event ring=" + std::to_string(ring.index) +
-                        " counter=" + std::to_string(counter) + " below checkpoint=" + std::to_string(committed));
             }
         }
     }

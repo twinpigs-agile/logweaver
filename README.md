@@ -223,8 +223,8 @@ the following defaults.
 [database]
 driver = sqlite
 directory = database
-max_open_databases = 16
-max_idle_events = 1000
+retention_days = 0
+maintenance_budget_ms = 50
 
 [collector]
 interval_ms = 1000
@@ -232,9 +232,9 @@ interval_ms = 1000
 
 Relative directories resolve under the LogWeaver data directory. Absolute
 paths are also supported. The daemon creates the database directory on
-demand. Use a positive daily file limit, a nonnegative idle event limit
-and a collection interval from 1 to 2147483647 milliseconds. Unsupported
-drivers, duplicate or unknown settings and invalid values prevent startup.
+demand. Both millisecond settings accept values from 1 to 2147483647.
+`retention_days` is a nonnegative integer. Unsupported drivers, duplicate
+or unknown settings and invalid values prevent startup.
 
 The first pass runs immediately. After each pass or database failure the
 daemon waits for the configured interval. A database outage does not
@@ -250,15 +250,22 @@ the previous shutdown diagnostic.
 
 ## SQLite event storage
 
-The internal [SQLiteDatabase](src/daemon/sqlitedatabase.hpp) accepts a
-directory and optional `SQLiteSettings`. It keeps up to 16 daily connections
-by default, closing the least recently used first. A file also closes after
-more than 1000 other events without a use. Set `max_open_databases` and
-`max_idle_events` to change these limits. The metadata connection is separate.
+The daemon stores events and per-ring checkpoints in `logweaver.db` in the
+configured directory. SQLite uses write-ahead logging (WAL) with
+`synchronous=FULL`. A separate reader can keep its view of the database
+while the daemon commits new events. SQLite manages the companion
+`-wal` and `-shm` files. Use the SQLite backup API for live backups.
+There is no migration from the previous layout.
 
-Each event goes to the UTC date of `time_base + monotonic_ns`, in nanoseconds
-since the Unix epoch. The `events` table in each `YYYY-MM-DD.db` has a primary
-key on `(storage_id, counter)` and an index on `utc_ns`. The `ring` column
+The daemon inserts each validated snapshot directly into `events` and
+updates its ring's checkpoint in the same transaction. A failed transaction
+leaves both unchanged. On retry, a primary key conflict on
+`(storage_id, counter)` triggers a comparison of the original record CRC.
+A match is an idempotent retry. A mismatch stops synchronization and
+produces a diagnostic, even if the two timestamps differ.
+
+The `utc_ns` index orders events by `time_base + monotonic_ns`, in
+nanoseconds since the Unix epoch. The `ring` column
 stores the source ring index. All events in a snapshot share a single
 `received_ns` sample of Unix time in nanoseconds. The UUID is a 16-byte blob,
 high half first, both halves big-endian. Text fields retain their original
@@ -272,66 +279,45 @@ lists the invalid fields and original values. Invalid components are stored
 as zero. Representable source fields and the attachment are preserved.
 
 If the event time is invalid, the diagnostic uses `received_ns` for its UTC
-time and file date. Every row carries the original record's `record_crc`,
-including replacement diagnostics. These numeric conversion diagnostics stay
-in SQLite. Use a fresh database directory for this schema.
+time. Every row carries the original record's `record_crc`, including
+replacement diagnostics. These numeric conversion diagnostics stay in SQLite.
 
-Ordinary inserts go directly to the daily file. A local primary key conflict
-causes a CRC comparison. A match makes the retry idempotent. A mismatch stops
-synchronization. This also applies to replacement diagnostics with valid
-event times. Successful inserts require no identity lookup or registration.
+### Retention
 
-Only diagnostics with invalid event times use `reception_routed` in
-`metadata.db`. The diagnostic and its identity and original CRC commit
-together. A retry after midnight checks the saved CRC before skipping a
-duplicate.
+Automatic expiration is disabled by default. Set `retention_days` to a
+positive number to keep that many full UTC calendar days plus today.
+For example, with `retention_days = 7` on June 10, events from June 3
+00:00 UTC onward are kept. The cutoff is calculated once per UTC day.
+Cleanup uses `utc_ns`, so a late arrival can expire on the same pass.
 
-Each cached partition connection attaches `metadata.db` once. The backend
-keeps the minimum and maximum counters of the open transaction in memory.
-One UPSERT per partition commit extends the range in `partition_catalog`.
-This includes late arrivals and commits during LRU or idle eviction.
-Keep the database files together.
-SQLite uses disk rollback journals and full synchronization for atomic
-commits across attached files. Once all partition transactions have committed,
-the backend publishes the counter and CRC together in `checkpoints` for
-the storage UUID and ring.
+After a successful collection pass, the daemon uses the `utc_ns` index
+to select up to 5,000 of the oldest eligible event keys into a reusable
+buffer. It closes the query and deletes each event by primary key within
+the same transaction. An empty batch takes no writer lock.
 
-The catalog key is `(storage_id, partition_id)`. The partition ID is its
-start time in UTC Unix nanoseconds. Each row stores the inclusive
-`time_from` and exclusive `time_to` explicitly, independent of partition
-duration. The current files span UTC calendar days. The final partition
-includes `INT64_MAX` and uses SQL `NULL` for the unrepresentable upper
-bound. The membership test is
-`time_from <= t AND (time_to IS NULL OR t < time_to)`.
+The daemon checks for shutdown and enforces `maintenance_budget_ms` between
+batches. A single transaction can exceed the budget. The next pass collects
+new events before resuming cleanup. SQLite reuses freed pages. The daemon
+never runs a full `VACUUM`, so deleting events need not shrink the file.
 
-The singleton `catalog_state` tracks the row count and a checksum of the
-time and counter ranges. A normal open checks
-only metadata. A missing or inconsistent catalog triggers a transactional
-rebuild from the partition files. An empty or unreadable file aborts the
-rebuild. Call `SQLiteDatabase::rebuild_catalog()` after restoring or moving files
-outside the backend. A valid catalog cannot detect an out-of-band file
-change by itself. Rebuilding ranges does not recreate lost checkpoints or
-reception claims. Back up and restore `metadata.db` with the partition files.
+### Recovery
 
-**Cross-partition limitation.** The event primary keys enforce uniqueness within
-one file. If the same UUID and counter are reused with a changed timestamp
-that selects another day, an ordinary insert can succeed in both files.
-This also applies when an identity switches between event-time and
-reception-time routing. There is no global index of all events. Recovery
-checks every catalog range covering a suspect counter for that storage.
-An exact lookup in each candidate file handles overlapping ranges and
-counter gaps. Differing CRCs stop synchronization. Unrelated historical
-collisions can remain undetected.
+Each ring's checkpoint records the last committed counter and its CRC
+indefinitely. Since the checkpoint and events commit together, a retry
+checks the CRCs of surviving rows and never reinserts missing events at
+or below that ring's checkpoint. A missing row in this range is accepted
+regardless of how it was deleted. A lower counter in another ring may
+still be unread.
 
-At startup and reconnection, the collector checks surviving checkpoint
-records and reads the highest persisted counter from the catalog alone,
-including partial commits. Unread records within the persisted counter range are
-checked for possible partial commits before collection resumes.
-The collector raises a rolled-back global counter under the storage
-lock. Conflicting identities or unverified history below a checkpoint stop
-synchronization with a diagnostic. The collector checks snapshots outside
-the lock and immediately validates and repairs the live mapping on corruption,
-then retries once with a fresh copy. Storage format v6 is unchanged.
+On startup and reconnection, the collector checks checkpoint CRCs against
+available events and live checkpoint records. A conflicting CRC stops
+synchronization with a diagnostic. For each storage UUID, the highest
+counter across all checkpoints and surviving events sets the minimum
+global counter, even after every event expires. The collector raises a
+rolled-back counter under the storage lock. The collector checks
+snapshots outside the lock and immediately validates and repairs the live
+mapping on corruption, then retries with a fresh copy. Storage format v6
+is unchanged.
 
 After a repair, the recovering process writes a SYSTEM record with the reason,
 affected rings, counts and counter changes. If reporting would evict a live

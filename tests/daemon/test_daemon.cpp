@@ -148,9 +148,9 @@ namespace logweaver::impl {
             const auto query = "SELECT counter FROM checkpoints WHERE ring=" + std::to_string(ring);
             return eventually([&] {
                 try {
-                    return Sql(directory / "metadata.db").integer(query.c_str()) >= counter;
+                    return Sql(directory / "logweaver.db").integer(query.c_str()) >= counter;
                 } catch (const std::runtime_error&) {
-                    // The metadata file, schema or row may still be pending.
+                    // The database file, schema or row may still be pending.
                     return false;
                 }
             });
@@ -158,13 +158,8 @@ namespace logweaver::impl {
 
         sqlite3_int64 count_events(const fs::path& directory, const std::string& condition)
         {
-            sqlite3_int64 count{};
-            for (const auto& file : fs::directory_iterator(directory)) {
-                const auto& path = file.path();
-                if (path.extension() == ".db" && path.filename() != "metadata.db")
-                    count += Sql(path).integer(("SELECT count(*) FROM events WHERE " + condition).c_str());
-            }
-            return count;
+            return Sql(directory / "logweaver.db").integer(
+                ("SELECT count(*) FROM events WHERE " + condition).c_str());
         }
 
         std::size_t diagnostics(Storage& storage, std::string_view prefix)
@@ -237,8 +232,8 @@ namespace logweaver::impl {
                 EXPECT_EQ(settings.driver, "sqlite");
                 EXPECT_EQ(settings.directory, home / "data/database");
                 EXPECT_EQ(settings.interval, 1000ms);
-                EXPECT_EQ(settings.sqlite.max_open_databases, 16u);
-                EXPECT_EQ(settings.sqlite.max_idle_events, 1000u);
+                EXPECT_EQ(settings.sqlite.retention_days, 0u);
+                EXPECT_EQ(settings.maintenance_budget, 50ms);
             }
             ASSERT_EQ(Process(home, "", client).wait(), 0);
             Process server(home, "--foreground");
@@ -254,12 +249,12 @@ namespace logweaver::impl {
             std::ofstream(config, std::ios::binary) <<
                 "\xEF\xBB\xBF[collector]\r\n interval_ms = 42 ; ms\r\n[database]\r\n"
                 "driver = sqlite # comment\r\ndirectory = nested dir/logs\r\n"
-                "max_open_databases = 2\r\nmax_idle_events = 0\r\n";
+                "retention_days = 2\r\nmaintenance_budget_ms = 20\r\n";
             const auto settings = DaemonConfig::load({home, home / "data"});
             EXPECT_EQ(settings.interval, 42ms);
             EXPECT_EQ(settings.directory, home / "data/nested dir/logs");
-            EXPECT_EQ(settings.sqlite.max_open_databases, 2u);
-            EXPECT_EQ(settings.sqlite.max_idle_events, 0u);
+            EXPECT_EQ(settings.sqlite.retention_days, 2u);
+            EXPECT_EQ(settings.maintenance_budget, 20ms);
 
             const auto path = (home / u8"logs-\u03bb").u8string();
             std::ofstream(config) << "[database]\ndirectory=" << reinterpret_cast<const char*>(path.c_str());
@@ -272,8 +267,8 @@ namespace logweaver::impl {
                     "driver=sqlite", "[unknown]", "[collector]\ndriver=sqlite",
                     "[collector]\ninterval_ms=0", "[collector]\ninterval_ms=2147483648",
                     "[collector]\ninterval_ms=5ms", "[database]\ndirectory=",
-                    "[database]\nmax_open_databases=0", "[database]\nmax_idle_events=-1",
-                    "[database]\nmax_idle_events=18446744073709551616",
+                    "[database]\nmaintenance_budget_ms=0", "[database]\nretention_days=-1",
+                    "[database]\nretention_days=18446744073709551616", "[database]\nmaintenance_budget_ms=2147483648",
                     "[database]\nunknown=1", "[database]\n[database]",
                     "[database]\ndirectory=a\ndirectory=b"}) {
                 SCOPED_TRACE(invalid);
@@ -295,7 +290,7 @@ namespace logweaver::impl {
                 "[buffers]\n0=4K\n1=16K\n2=8K\n[routing]\nsystem=1\n"
                 "fatal=0\ncritical=0\nerror=0\nwarning=0\ninfo=0\ndebug=2\ntrace=2\n";
             std::ofstream(config) << "[collector]\ninterval_ms=30\n[database]\ndirectory=archive\n"
-                                     "max_open_databases=1\nmax_idle_events=2\n";
+                                     "retention_days=7\nmaintenance_budget_ms=5\n";
             const auto archive = home / "archive";
             Process first(home, "--foreground");
             ASSERT_TRUE(committed(archive, 1, 1));
@@ -313,12 +308,54 @@ namespace logweaver::impl {
             ASSERT_TRUE(committed(archive, 1, 7));
             ASSERT_EQ(Process(home, "--stop").wait(), 0);
             ASSERT_EQ(second.wait(), 0);
-            Sql metadata(archive / "metadata.db");
+            Sql metadata(archive / "logweaver.db");
             EXPECT_EQ(metadata.integer("SELECT counter FROM checkpoints WHERE ring=0"), 5);
             EXPECT_EQ(metadata.integer("SELECT counter FROM checkpoints WHERE ring=2"), 6);
             EXPECT_EQ(count_events(archive, "tag='example'"), 4);
             EXPECT_EQ(count_events(archive, "ring=1 AND message='stopped'"), 1);
             EXPECT_EQ(count_events(archive, "1"), 7);
+        }
+
+        TEST_F(DaemonTest, CleanupRunsAfterCollectionAndRechecksLateArrivals)
+        {
+            std::ofstream(config) << "[collector]\ninterval_ms=25\n[database]\nretention_days=1\n";
+            Process server(home, "--foreground");
+            ASSERT_TRUE(committed(database, 1, 1));
+            Storage storage(home / "events.lw");
+            for (counter_t round = 1; round <= 2; ++round) {
+                ASSERT_TRUE(storage.lock()->write(0, {.time_base = 1, .message = "expired"}));
+                ASSERT_TRUE(storage.lock()->write(0, {.time_base = 4'102'444'800'000'000'000ULL, .message = "keep"}));
+                ASSERT_TRUE(committed(database, 0, 1 + 2 * round));
+                ASSERT_TRUE(eventually([&] { return count_events(database, "message='expired'") == 0; }));
+                EXPECT_EQ(count_events(database, "message='keep'"), round);
+            }
+            ASSERT_EQ(Process(home, "--stop").wait(), 0);
+            EXPECT_EQ(server.wait(), 0);
+        }
+
+        TEST_F(DaemonTest, CleanupFailureDoesNotUndoCollectionOrPreventTheNextPass)
+        {
+            std::ofstream(config) << "[collector]\ninterval_ms=25\n[database]\nretention_days=1\n";
+            Process server(home, "--foreground");
+            ASSERT_TRUE(committed(database, 1, 1));
+            Storage storage(home / "events.lw");
+            Sql sql(database / "logweaver.db");
+            sql.exec("PRAGMA busy_timeout=2000;"
+                     "CREATE TRIGGER block BEFORE DELETE ON events BEGIN SELECT RAISE(ABORT,'busy'); END");
+            ASSERT_TRUE(storage.lock()->write(0, {.time_base = 1, .message = "expired"}));
+            ASSERT_TRUE(eventually([&] { return diagnostics(storage, "database unavailable:") == 1; }));
+            EXPECT_EQ(sql.integer("SELECT counter FROM checkpoints WHERE ring=0"), 2);
+            EXPECT_EQ(sql.integer("SELECT count(*) FROM events WHERE message='expired'"), 1);
+            ASSERT_TRUE(storage.lock()->write(0, {.time_base = 4'102'444'800'000'000'000ULL, .message = "new"}));
+            ASSERT_TRUE(committed(database, 0, 4));
+            EXPECT_EQ(sql.integer("SELECT count(*) FROM events WHERE message='new'"), 1);
+            EXPECT_EQ(diagnostics(storage, "database unavailable:"), 1u);
+            EXPECT_EQ(diagnostics(storage, "database recovered"), 0u);
+            sql.exec("DROP TRIGGER block");
+            ASSERT_TRUE(eventually([&] { return diagnostics(storage, "database recovered") == 1; }));
+            EXPECT_EQ(sql.integer("SELECT count(*) FROM events WHERE message='expired'"), 0);
+            ASSERT_EQ(Process(home, "--stop").wait(), 0);
+            EXPECT_EQ(server.wait(), 0);
         }
 
         TEST_F(DaemonTest, InitialDatabaseFailureRetriesWithoutFlooding)
@@ -343,17 +380,17 @@ namespace logweaver::impl {
             EXPECT_EQ(diagnostics(storage, "database recovered"), 1u);
         }
 
-        TEST_F(DaemonTest, RetriesPartialCommitsAndReportsEachOutageOnce)
+        TEST_F(DaemonTest, RetriesAtomicSnapshotsAndReportsEachOutageOnce)
         {
             std::ofstream(config) << "[collector]\ninterval_ms=40\n";
             Process server(home, "--foreground");
             ASSERT_TRUE(committed(database, 1, 1));
             Storage storage(home / "events.lw");
-            Sql metadata(database / "metadata.db");
+            Sql metadata(database / "logweaver.db");
             // Schema changes in this test can overlap the daemon's next retry.
             metadata.exec("PRAGMA busy_timeout=2000");
             for (std::size_t episode = 1; episode <= 2; ++episode) {
-                // Allow the daily transaction to commit but reject its checkpoint.
+                // Failure at the checkpoint must also roll back the event inserts.
                 metadata.exec("CREATE TRIGGER block BEFORE INSERT ON checkpoints WHEN NEW.ring=0 "
                               "BEGIN SELECT RAISE(ABORT,'offline'); END");
                 ASSERT_EQ(Process(home, "", client).wait(), 0);
@@ -363,6 +400,7 @@ namespace logweaver::impl {
                 EXPECT_EQ(diagnostics(storage, "database recovered"), episode - 1);
                 EXPECT_EQ(metadata.integer("SELECT coalesce(max(counter),0) FROM checkpoints WHERE ring=0"),
                           episode == 1 ? 0 : 3);
+                EXPECT_EQ(metadata.integer("SELECT count(*) FROM events WHERE ring=0"), (episode - 1) * 2);
                 metadata.exec("DROP TRIGGER block");
                 ASSERT_TRUE(committed(database, 1, 1 + 4 * episode));
                 EXPECT_EQ(diagnostics(storage, "database recovered"), episode);
@@ -382,7 +420,7 @@ namespace logweaver::impl {
             ASSERT_TRUE(committed(database, 1, 3));
             ASSERT_EQ(Process(home, "--stop").wait(), 0);
             ASSERT_EQ(server.wait(), 0);
-            Sql(database / "metadata.db").exec("UPDATE checkpoints SET record_crc=record_crc+1 WHERE ring=0");
+            Sql(database / "logweaver.db").exec("UPDATE checkpoints SET record_crc=record_crc+1 WHERE ring=0");
             EXPECT_EQ(Process(home, "--foreground").wait(), 1);
             EXPECT_EQ(Process(home, "--status").wait(), 3);
             EXPECT_EQ(count_events(database, "tag='example'"), 2);
