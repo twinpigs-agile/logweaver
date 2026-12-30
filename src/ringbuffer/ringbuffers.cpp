@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ringbuffers.hpp"
 #include "storageformat.hpp"
+#include "../platform/storageextent.hpp"
 
 #include <algorithm>
 #include <array>
@@ -361,11 +362,9 @@ namespace logweaver::impl {
     } // namespace
 
 
-    std::optional<std::size_t> RingBuffers::required_size(Sizes sizes) noexcept
+    std::optional<std::size_t> RingBuffers::required_size(Sizes sizes, std::size_t limit) noexcept
     {
-        constexpr auto limit = std::min<std::uintmax_t>(
-            maximum, std::numeric_limits<std::size_t>::max()
-        );
+        limit = std::min(limit, maximum_storage_size);
 
         if (!fits(limit, sizes.size()))
             return std::nullopt;
@@ -483,7 +482,9 @@ namespace logweaver::impl {
         if (configuration(buffer_, config) != RingError::none)
             return std::nullopt;
 
-        return config.count;
+        // read_config checked the descriptor and minimum ring footprint
+        // against the native window before this conversion.
+        return static_cast<std::size_t>(config.count);
     }
 
 

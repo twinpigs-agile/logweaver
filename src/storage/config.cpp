@@ -84,8 +84,7 @@ namespace logweaver::impl {
                 ini.invalid("buffer indices must be contiguous starting at zero");
             config.sizes.push_back(size);
         }
-        const auto total = RingBuffers::required_size(config.sizes);
-        if (!total || *total > std::numeric_limits<std::int64_t>::max())
+        if (!RingBuffers::required_size(config.sizes))
             ini.invalid("storage size overflow");
         if (std::ranges::find(routed, false) != routed.end())
             ini.invalid("all severities must be routed");

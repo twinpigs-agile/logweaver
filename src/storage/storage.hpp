@@ -25,6 +25,13 @@ namespace logweaver::impl {
         RingError error_;
     };
 
+    // Optional owner policy, installed before the first recovery. The client
+    // leaves both callbacks empty. They run under the lock and must not reenter.
+    struct RecoveryDiagnostics {
+        void (*unavailable)(std::string_view) noexcept{};
+        void (*failed)(RingError, const CollectionRepair&) noexcept{};
+    };
+
     // The file and its .lw-lock companion share a directory and lifetime.
     // Do not replace, resize or unlink either while any process has it open.
     // Each instance owns its mapping. Access and all borrowed views must end
@@ -40,11 +47,12 @@ namespace logweaver::impl {
         // An omitted mapping selects ring zero on creation and discovers the
         // persisted mapping on reopen. An explicit mapping must match.
         explicit Storage(const std::filesystem::path& path, RingBuffers::Sizes sizes = {},
-                         std::optional<SeverityMapping> mapping = std::nullopt);
+                         std::optional<SeverityMapping> mapping = std::nullopt,
+                         RecoveryDiagnostics diagnostics = {});
 
         // Open events.lw. Only creation reads logweaver.conf or uses defaults.
         [[nodiscard]]
-        static Storage open_default();
+        static Storage open_default(RecoveryDiagnostics diagnostics = {});
 
         // Explicit settings bypass logweaver.conf and must match an existing file.
         [[nodiscard]]
@@ -88,14 +96,17 @@ namespace logweaver::impl {
         void verify(counter_t floor = 0);
 
         // Caller already holds the mutex. Never recurse into lock or repair.
-        static void report(RingBuffers& buffers, std::string_view message) noexcept;
+        // False means the local SYSTEM report was dropped without eviction.
+        [[nodiscard]]
+        static bool report(RingBuffers& buffers, std::string_view message) noexcept;
 
     private:
         struct CanonicalPath {
             std::filesystem::path value;
             std::filesystem::path config_file{};
         };
-        Storage(CanonicalPath path, RingBuffers::Sizes sizes, std::optional<SeverityMapping> mapping);
+        Storage(CanonicalPath path, RingBuffers::Sizes sizes, std::optional<SeverityMapping> mapping,
+                RecoveryDiagnostics diagnostics);
         void recover(counter_t floor = 0);
 
         NamedMutex mutex_;
@@ -103,6 +114,7 @@ namespace logweaver::impl {
         RingBuffers buffers_{{}};
         std::vector<std::uint64_t> sizes_;
         std::optional<SeverityMapping> mapping_;
+        RecoveryDiagnostics diagnostics_;
         bool recovery_failed_{};
     };
 

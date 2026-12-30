@@ -79,6 +79,8 @@ namespace logweaver::impl {
     };
 
 
+    // Physical offset and borrowed record in one ring. Use only while
+    // that record and its placement remain unchanged under live access.
     struct RecordPosition {
 
         offset_t offset{invalid_offset};
@@ -87,7 +89,7 @@ namespace logweaver::impl {
     };
 
 
-    // Consumer-owned position of the last processed record in one ring.
+    // Copied values for one storage identity and ring. No memory is borrowed.
     // The counter is authoritative. The offset is only a hint and may be
     // omitted when restoring a checkpoint. Reset on storage replacement.
     struct ReadCursor {

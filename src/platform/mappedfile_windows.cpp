@@ -1,13 +1,13 @@
 // File: src/platform/mappedfile_windows.cpp
 // SPDX-License-Identifier: Apache-2.0
 #include "mappedfile.hpp"
+#include "storageextent.hpp"
 
 #define WIN32_LEAN_AND_MEAN
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
-#include <limits>
 
 
 namespace logweaver::impl {
@@ -34,7 +34,7 @@ namespace logweaver::impl {
     {
         if (!bytes_.empty())
             throw std::logic_error("File already mapped");
-        if (create_size > std::numeric_limits<LONGLONG>::max())
+        if (create_size > maximum_storage_size)
             throw std::length_error("Storage too large");
 
         Handle file{CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
@@ -58,7 +58,7 @@ namespace logweaver::impl {
         if (!GetFileInformationByHandle(file.value, &info) || !GetFileSizeEx(file.value, &length))
             fail("inspect storage");
         if (info.nNumberOfLinks != 1 || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
-            length.QuadPart <= 0 || static_cast<ULONGLONG>(length.QuadPart) > std::numeric_limits<std::size_t>::max())
+            length.QuadPart <= 0 || static_cast<ULONGLONG>(length.QuadPart) > maximum_storage_size)
             throw std::invalid_argument("Expected nonempty storage with a single file name");
 
         Handle mapping{CreateFileMappingW(file.value, nullptr, PAGE_READWRITE, 0, 0, nullptr)};

@@ -1,6 +1,11 @@
 // File: tests/storage/test_storage.cpp
 // SPDX-License-Identifier: Apache-2.0
+#if defined(_WIN32) && !defined(NOMINMAX)
+#define NOMINMAX
+#endif
 #include "../platform/process.hpp"
+#include "../ringbuffer/storage_fixture.hpp"
+#include "../../src/platform/storageextent.hpp"
 #include "../../src/storage/storage.hpp"
 #include "../../src/platform/paths.hpp"
 #include "../../src/platform/process.hpp"
@@ -43,6 +48,7 @@ namespace logweaver::impl {
         constexpr SeverityMapping configured_routes{0, 0, 0, 0, 1, 1, 1, 1};
 
         std::string_view interrupt_at;
+        std::size_t recovery_attempts{};
         std::byte* interrupt_store{};
 
         struct TouchTrace {
@@ -693,7 +699,55 @@ namespace logweaver::impl {
     }
 
 
-    TEST_F(StorageTest, TinySystemRingUsesFallbackWithoutTriggeringAnotherRepair)
+    TEST_F(StorageTest, RejectOversizedCreationBeforeOpeningFile)
+    {
+        MappedFile file;
+        EXPECT_THROW(static_cast<void>(file.open(path, maximum_storage_size + 1)), std::length_error);
+        EXPECT_FALSE(fs::exists(path));
+        const std::array<std::uint64_t, 1> oversized{maximum_storage_size};
+        EXPECT_THROW((Storage{path, oversized}), std::invalid_argument);
+        EXPECT_FALSE(fs::exists(path));
+        EXPECT_EQ(staging_count(), 0u);
+    }
+
+
+    TEST_F(StorageTest, RecoveryReportsLinkRepairOnceAndKeepsRecords)
+    {
+        Storage data(path, sizes);
+        MappedFile file;
+        ASSERT_TRUE(file.open(path));
+        {
+            auto access = data.lock();
+            for (auto message : {"one", "two", "three"})
+                ASSERT_TRUE(access->write(1, {.message = message}));
+            const auto tail = access->buffer(1)->last();
+            ASSERT_TRUE(tail);
+            auto bytes = fixture::records(fixture::ring(file.bytes(), sizes, 1));
+            bytes[tail->offset + RecordHeader::Layout::offset<&RecordHeader::next_inv>()] ^= std::byte{1};
+        }
+        const auto attempts = recovery_attempts;
+        data.verify();
+        auto access = data.lock();
+        EXPECT_FALSE(access.was_abandoned());
+        EXPECT_EQ(recovery_attempts, attempts + 1);
+        ASSERT_EQ(access->validate(), RingError::none);
+        EXPECT_EQ(access->counter(), 4u);
+        const auto ring = access->buffer(1);
+        ASSERT_EQ(ring->count(), 3u);
+        EXPECT_EQ(ring->first()->record.message(), "one");
+        EXPECT_EQ(ring->from_end(1)->record.message(), "two");
+        EXPECT_EQ(ring->last()->record.message(), "three");
+        ASSERT_EQ(access->buffer(0)->count(), 1u);
+        const auto report = access->buffer(0)->last()->record;
+        EXPECT_EQ(report.counter(), 4u);
+        EXPECT_EQ(report.severity(), Severity::system);
+        EXPECT_EQ(report.tag(), "logweaver");
+        EXPECT_EQ(report.message(), "storage repaired reason=record link available=3 recovered=3 discarded=0 "
+                                    "counter=3->3 affected_rings=1 ring=1 recovered=3 discarded=0");
+    }
+
+
+    TEST_F(StorageTest, TinySystemRingDropsReportSilentlyWithoutAnotherRepair)
     {
         constexpr std::array<std::uint64_t, 2> small{RingBuffer::minimum_size, 4096};
         Storage data(path, small);
@@ -704,18 +758,83 @@ namespace logweaver::impl {
             ASSERT_TRUE(file.open(path));
             file.bytes().front() ^= std::byte{1};
         }
+        const auto attempts = recovery_attempts;
+        testing::internal::CaptureStdout();
         testing::internal::CaptureStderr();
-        data.verify();
-        data.verify();
-        const auto fallback = testing::internal::GetCapturedStderr();
-        EXPECT_NE(fallback.find("SYSTEM diagnostic unavailable: storage repaired"), fallback.npos);
-        EXPECT_EQ(fallback.find("storage repaired"), fallback.rfind("storage repaired"));
+        EXPECT_NO_THROW(data.verify());
+        EXPECT_NO_THROW(data.verify());
+        EXPECT_EQ(testing::internal::GetCapturedStderr(), "");
+        EXPECT_EQ(testing::internal::GetCapturedStdout(), "");
         auto access = data.lock();
         EXPECT_FALSE(access.was_abandoned());
+        EXPECT_EQ(recovery_attempts, attempts + 1);
         EXPECT_EQ(access->validate(), RingError::none);
         EXPECT_EQ(access->counter(), 1u);
+        EXPECT_EQ(access->buffer(0)->count(), 0u);
         EXPECT_EQ(access->buffer(1)->first()->record.message(), "preserve");
+        EXPECT_EQ(access->write(1, {.message = "next"}).counter, 2u);
     }
+
+
+    TEST_F(StorageTest, FullSystemRingKeepsAllBytesUntilOrdinaryEviction)
+    {
+        constexpr std::array<std::uint64_t, 1> full{RingHeader::serialized_size + 2 * (length + 512)};
+        Storage data(path, full);
+        MappedFile file;
+        ASSERT_TRUE(file.open(path));
+        const auto region = fixture::ring(file.bytes(), full, 0);
+        const std::string first(512, 'a'), second(512, 'b');
+        std::vector<std::byte> before;
+        {
+            auto access = data.lock();
+            ASSERT_TRUE(access->write_system({.message = first}));
+            ASSERT_TRUE(access->write_system({.message = second}));
+            before.assign(region.begin(), region.end());
+            file.bytes().front() ^= std::byte{1};
+        }
+        testing::internal::CaptureStdout();
+        testing::internal::CaptureStderr();
+        EXPECT_NO_THROW(data.verify());
+        EXPECT_EQ(testing::internal::GetCapturedStderr(), "");
+        EXPECT_EQ(testing::internal::GetCapturedStdout(), "");
+        auto access = data.lock();
+        EXPECT_FALSE(access.was_abandoned());
+        ASSERT_EQ(access->validate(), RingError::none);
+        EXPECT_TRUE(std::ranges::equal(region, before));
+        EXPECT_EQ(access->counter(), 2u);
+        const auto ring = access->buffer(0);
+        EXPECT_EQ(ring->first()->record.message(), first);
+        EXPECT_EQ(ring->last()->record.message(), second);
+        const auto next = access->write(0, {.message = first});
+        ASSERT_TRUE(next);
+        EXPECT_EQ(next.evicted, 1u);
+        EXPECT_EQ(next.counter, 3u);
+        EXPECT_EQ(ring->first()->record.message(), second);
+        EXPECT_EQ(ring->last()->record.message(), first);
+        EXPECT_EQ(access->validate(), RingError::none);
+    }
+
+    TEST(StorageReportTest, MissingMetadataLeavesOriginalFailureAndBytesIntact)
+    {
+        std::vector<std::byte> memory(*RingBuffers::required_size(sizes));
+        RingBuffers buffers(memory);
+        ASSERT_EQ(buffers.initialize(sizes, fixture::metadata), RingError::none);
+        ASSERT_TRUE(buffers.write(1, {.message = "keep"}));
+        for (auto side : {0, 1})
+            std::ranges::fill(storage::metadata_bytes(MutableBlob{memory}, side), std::byte{});
+        const auto before = memory;
+        const auto result = buffers.write(1, {.message = "declined"});
+        ASSERT_EQ(result.error, RingError::metadata_lost);
+        testing::internal::CaptureStdout();
+        testing::internal::CaptureStderr();
+        const auto inserted = Storage::report(buffers, "unavailable");
+        EXPECT_EQ(testing::internal::GetCapturedStderr(), "");
+        EXPECT_EQ(testing::internal::GetCapturedStdout(), "");
+        EXPECT_FALSE(inserted);
+        EXPECT_EQ(buffers.validate(), result.error);
+        EXPECT_EQ(memory, before);
+    }
+
 
     TEST_F(StorageTest, LostIdentityBlocksAllAccessUntilRepaired)
     {
@@ -732,12 +851,14 @@ namespace logweaver::impl {
             access.require_recovery();
         }
         const std::vector<std::byte> damaged(file.bytes().begin(), file.bytes().end());
+        const auto attempts = recovery_attempts;
+        testing::internal::CaptureStdout();
         testing::internal::CaptureStderr();
         EXPECT_THROW(data.verify(), StorageError);
         EXPECT_THROW(data.verify(), StorageError);
-        const auto failure = testing::internal::GetCapturedStderr();
-        EXPECT_NE(failure.find("storage recovery failed"), failure.npos);
-        EXPECT_EQ(failure.find("storage recovery failed"), failure.rfind("storage recovery failed"));
+        EXPECT_EQ(testing::internal::GetCapturedStderr(), "");
+        EXPECT_EQ(testing::internal::GetCapturedStdout(), "");
+        EXPECT_EQ(recovery_attempts, attempts + 2);
         try {
             static_cast<void>(data.lock());
             FAIL() << "Missing storage identity must prevent access";
@@ -919,6 +1040,8 @@ namespace logweaver::impl {
 
         void storage_checkpoint(const char* stage, MutableBlob bytes)
         {
+            if (std::string_view{stage} == "recovering")
+                ++recovery_attempts;
             if (std::string_view{stage} == "locked")
                 touches.at_lock = touches.count;
             if (interrupt_at != stage)

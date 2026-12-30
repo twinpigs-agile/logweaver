@@ -16,8 +16,16 @@
 #include <utility>
 
 
+static_assert(CHAR_BIT == 8, "LogWeaver requires eight-bit bytes");
+#if !defined(UINT8_MAX) || !defined(UINT16_MAX) || !defined(UINT32_MAX) || !defined(UINT64_MAX) || \
+    !defined(INT32_MAX) || !defined(INT64_MAX)
+#error "LogWeaver requires uint8_t, uint16_t, uint32_t, uint64_t, int32_t and int64_t"
+#endif
+
 namespace logweaver::impl {
 
+    // Independent byte windows used for pointer subtraction must each
+    // belong to one live array and have at most PTRDIFF_MAX bytes.
     using Blob = std::span<const std::byte>;
     using MutableBlob = std::span<std::byte>;
 

@@ -1,6 +1,7 @@
 // File: src/daemon/collector.cpp
 // SPDX-License-Identifier: GPL-3.0-only
 #include "collector.hpp"
+#include "diagnostics.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -65,7 +66,7 @@ namespace logweaver::impl::daemon {
         if (!global || *global < persisted) {
             storage_.verify(persisted);
             auto access = storage_.lock();
-            Storage::report(*access, "counter rollback: global=" +
+            report_or_fallback(*access, "counter rollback: global=" +
                 (global ? std::to_string(*global) : "invalid") + " checkpoint=" + std::to_string(checkpoint) +
                 " persisted=" + std::to_string(persisted) + " restored=" + std::to_string(access->counter().value()));
         }
@@ -137,9 +138,9 @@ namespace logweaver::impl::daemon {
             conflicts.collisions, startup ? "persisted history retained" : "incoming event discarded");
         try {
             auto access = storage_.lock();
-            Storage::report(*access, message);
+            report_or_fallback(*access, message);
         } catch (...) {
-            std::fprintf(stderr, "logweaver: SYSTEM diagnostic unavailable: %s\n", message);
+            unavailable(message);
         }
     }
 
@@ -152,7 +153,7 @@ namespace logweaver::impl::daemon {
             const auto previous = storage_.lock()->counter();
             storage_.verify(maximum);
             auto access = storage_.lock();
-            Storage::report(*access, std::string("synchronization stopped: ") + error.what() +
+            report_or_fallback(*access, std::string("synchronization stopped: ") + error.what() +
                 " persisted=" + std::to_string(maximum) +
                 " counter=" + (previous ? std::to_string(*previous) : "invalid") +
                 "->" + std::to_string(access->counter().value()));

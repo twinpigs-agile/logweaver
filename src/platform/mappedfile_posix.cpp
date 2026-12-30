@@ -1,11 +1,11 @@
 // File: src/platform/mappedfile_posix.cpp
 // SPDX-License-Identifier: Apache-2.0
 #include "mappedfile.hpp"
+#include "storageextent.hpp"
 
 #include <cerrno>
 #include <cstdio>
 #include <fcntl.h>
-#include <limits>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -26,7 +26,7 @@ namespace logweaver::impl {
     {
         if (!bytes_.empty())
             throw std::logic_error("File already mapped");
-        if (create_size > std::numeric_limits<off_t>::max())
+        if (create_size > maximum_storage_size)
             throw std::length_error("Storage too large");
 
         const int flags = O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK;
@@ -46,7 +46,7 @@ namespace logweaver::impl {
         if (fstat(file.fd, &info) < 0)
             fail("inspect storage");
         if (!S_ISREG(info.st_mode) || info.st_nlink != 1 || info.st_size <= 0 ||
-            static_cast<std::uintmax_t>(info.st_size) > std::numeric_limits<std::size_t>::max())
+            static_cast<std::uintmax_t>(info.st_size) > maximum_storage_size)
             throw std::invalid_argument("Expected nonempty storage with a single file name");
 
         const auto size = static_cast<std::size_t>(info.st_size);

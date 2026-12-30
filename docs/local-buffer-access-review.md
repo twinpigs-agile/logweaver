@@ -480,3 +480,122 @@ output and live storage. It should also resolve how the
 to fall back to standard error when SYSTEM insertion fails can be met
 while preserving the caller's progress under [ADR 0002](adr/0002-client-failure-isolation.md).
 No delivery-policy decision is made here.
+
+## Phase 3C implementation and evidence
+
+2026-12-30. This update resolves the earlier open items under
+[ADR 0002](adr/0002-client-failure-isolation.md). See the
+[requirement assessment](reliability-audit.md#phase-3c-assessment) for
+conclusions and limits. All new scenarios use synthetic records and local
+arrays or the project's isolated temporary storage and process fixtures.
+
+### Size and representation
+
+[ADR 0003](adr/0003-supported-memory-model.md) supports 32-bit and 64-bit
+applications. [Binary primitives](../src/ringbuffer/binary.hpp) require
+eight-bit bytes and the fixed-width integers. The [shared limit](../src/platform/storageextent.hpp)
+is the minimum of UINT64_MAX, SIZE_MAX, PTRDIFF_MAX, INT64_MAX and any
+narrower native file limit. A 32-bit signed difference gives 2 GiB minus
+one byte. The pointer width alone cannot establish the bound.
+
+- [Required size](../src/ringbuffer/ringbuffers.cpp) bounds the count by
+  the space for two edges and minimum rings before computing offsets.
+  Each additional ring must fit the remaining space before addition.
+  The [configuration parser](../src/storage/config.cpp) and staging creator
+  use that calculation. Native conversion of a decoded count follows the
+  same footprint check. Slack counts when opening the actual file.
+- [Windows](../src/platform/mappedfile_windows.cpp) and
+  [POSIX](../src/platform/mappedfile_posix.cpp) check creation before file
+  creation and inspect existing positive lengths before narrowing, mapping
+  or recovery. An excessive observed length raises invalid_argument,
+  translated to storage_error. A native inspection failure can instead
+  yield platform_error. Neither path rewrites existing storage.
+- [BasicIterator::offset](../src/ringbuffer/ringiterator.cpp) subtracts
+  the ring data base from a decoded record start in the same array.
+  Empty positions return the sentinel. The difference is smaller than
+  the bounded extent. Physical distances, wrap and snapshot rebasing use
+  checked offsets and remaining sizes. Packed runs track byte counts.
+  Treat each independent range used for subtraction as a single live
+  array no longer than PTRDIFF_MAX, including outputs and temporary views.
+  The ordinary append has no new per-record check.
+- V6 retains little-endian fixed-width fields, including 64-bit counters,
+  offsets and distances. The same bytes need a representable extent on
+  every participant. The [deployment rules](../src/storage/README.md#deployment)
+  still require compatible native locks. Windows uses file identity,
+  a named mutex and a LONG marker. Linux shares a native pthread layout.
+  macOS uses a file lock and mapped marker. Mixed-width operation was
+  not tested. A matching file format alone cannot establish it.
+
+### Borrowing, copying and fast reads
+
+Public C and C++ callers keep text, format and attachment ranges readable
+and unchanged through return. Internal LogEntry fields must remain stable
+through copying. A live reader requires the mapped ring and exclusion.
+Use a physical position only in its original ring with placement and record
+intact. Modifications invalidate its live iterators and borrowed records.
+Keep the referenced bytes unchanged through the last field view. A count
+or endpoint may use one completed slot. Only full validation checks the
+required backup, complete chain and payload CRCs.
+
+ReadCursor copies the counter and offset without retaining memory. The live
+reader checks a matching hint or falls back to the counter. Snapshot acquisition
+uses only hint geometry. It can read the authoritative tail header but never
+decodes a record via the hint. After acquisition, captured metadata and the
+unchanged destination suffice for snapshot validation and traversal.
+RecordBatch borrows only the packed prefix and walks by serialized length.
+Keep either array stable through iterators and records. See
+`SnapshotLifetimeTest.DestroyedStorageBeforeValidationAndIteration` and
+`BatchTest.PackedBytesSurviveSourceReuseAndRetainPhysicalLinks`.
+
+The caller supplies writable snapshot and batch destinations disjoint from
+the entire collection, even when the inexpensive overlap test sees only one
+ring. Repair detail output is independent of storage and fallback inputs.
+The caller retains ownership. Separate vectors for partition sizes, repair
+results and the collector's copy, stack encoding arrays and disjoint replica
+slots establish non-overlap for internal byte copies. Preserve the existing
+checks against overlapping source records, the selected ring and repair
+output. No extra payload copy or ownership mechanism is needed.
+
+### Diagnostic delivery and functional outcomes
+
+[Storage](../src/storage/storage.cpp) returns the local insertion result.
+It tolerates missing per-ring detail allocation and contains formatting
+and process lookup exceptions. A failed repair still throws and leaves the
+marker pending. The client has no external sink. The
+[daemon](../src/daemon/diagnostics.hpp) owns recovery failure output and
+fallback for missed local reports. No lock, retry, signal or worker change
+was required. See [ADR 0004](adr/0004-local-client-diagnostics.md).
+
+| Case | Observed outcome |
+| --- | --- |
+| Capacity | `CompleteWindowFitsNativeAndNarrowerLimits`, `NativeLimitIncludesBothCollectionEdges` and `RejectOversizedCreationBeforeOpeningFile` passed. Numeric totals include both edges. Exact fit succeeds, one more byte fails and oversized creation leaves no file. |
+| C1 [Storage](../tests/storage/test_storage.cpp) | `RecoveryReportsLinkRepairOnceAndKeepsRecords` passed. One repair preserved three payloads. SYSTEM 4 reports the link, three available and recovered, zero discarded, unchanged floor 3 and ring 1 details. |
+| C2 | `TinySystemRingDropsReportSilentlyWithoutAnotherRepair` passed. One repair across two verifications, empty streams, no SYSTEM record, survivor 1 and ordinary append 2. |
+| C3 | `FullSystemRingKeepsAllBytesUntilOrdinaryEviction` passed. The complete ring and order stayed unchanged at counter 2. Ordinary append 3 evicted just the oldest record. |
+| C4 | `LostIdentityBlocksAllAccessUntilRepaired` passed. Two attempts for two calls, no output, metadata_lost and unchanged damaged bytes. Reacquisition remained possible and restoration of one identity copy allowed recovery. |
+| C5 | `MissingMetadataLeavesOriginalFailureAndBytesIntact` and `MissingRepairDetailAllocationPreservesSuccessfulWrite` passed. Missing metadata declined reporting silently. The existing static-client allocation fixture exhausted optional details, leaving successful repair, local summary and subsequent write. |
+| C6 [Daemon](../tests/daemon/test_collector.cpp) | `DaemonReportsUnavailableRecoveryAndSuppressesRepeatedFailures` and `FullSystemRingCannotLoseRecordsToCollisionReports` passed. Standard error retained the unavailable report, one repeated-failure notice and collision fallback. Collection retained the original events. |
+| [Public link retry](../tests/client/test_logger.cpp) | `InterruptedTailLinkDefersRepairToNextPublicWrite` passed. Only the tail next-link complement was changed. The first append returned storage_error and left all data bytes unchanged. A raw guard observed the pending marker and passed it on. The next public write repaired, kept 1–3, recorded SYSTEM 4 and appended 5. Validation succeeded with no external output. The earlier configuration-byte test still passes separately. |
+
+### Verification scope
+
+- Windows x86-64 MinGW 15.2 Debug passed 353/353, including the daemon.
+  Normal shared Release used -O3 and NDEBUG. The build rules and DLL imports
+  contained no sanitizer options or libraries. Both C entry points remain exported.
+- Windows MSVC 19.51 x86 Release passed 276/276 with the daemon disabled.
+  The executable was verified as PE i386. The old 2 GiB configuration
+  assumption was replaced by a portable unit example and explicit native
+  boundary cases. No multi-gigabyte arrays or oversized real files were used.
+- Linux x86-64 WSL GCC 13.3 passed 232/232 separately under ASan and UBSan.
+  Both sets contained all 173 prior cases, one new container limit case
+  and 58 client, storage, configuration and input preparation cases.
+  The first ASan run exposed a mismatch between GoogleTest's nothrow
+  allocation and the static client test's replacement delete. Pairing
+  the test replacements fixed it without disabling runtime checks.
+  A clean UBSan rebuild included the final metadata case. Both final test
+  lists matched and reported no runtime diagnostics.
+
+The executions support the reviewed bounds and finite progress arguments.
+They do not cover all possible interrupted states, real large-file limits,
+mixed-width sharing, Linux 32-bit, ARM64, macOS or native Windows sanitizers.
+The operating system must still provide stable memory and working exclusion.

@@ -3,6 +3,7 @@
 #include "host.hpp"
 #include "collector.hpp"
 #include "daemonconfig.hpp"
+#include "diagnostics.hpp"
 #include "../platform/clock.hpp"
 #include "../platform/process.hpp"
 #include "../storage/storage.hpp"
@@ -85,7 +86,7 @@ namespace logweaver::impl::daemon {
 
         struct Application {
             // Storage outlives diagnostics and all subsequent components.
-            Storage storage = Storage::open_default();
+            Storage storage = Storage::open_default(recovery_diagnostics);
             Diagnostics log{storage};
             DaemonConfig config;
             std::unique_ptr<Database> database;

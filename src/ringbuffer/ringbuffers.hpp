@@ -186,7 +186,8 @@ namespace logweaver::impl {
         }
 
         // Copy complete records with greater counters in increasing order. The caller
-        // excludes writes for this call and supplies separate storage.
+        // excludes writes for this call and supplies writable bytes independent
+        // of the whole collection (including metadata and unrelated rings).
         // bytes and records describe the copied prefix, even on corruption.
         // last_counter is zero for an empty prefix. more indicates a byte or
         // record limit, with buffer_too_small if the first record did not fit.
@@ -200,7 +201,9 @@ namespace logweaver::impl {
                               std::size_t max_records = std::numeric_limits<std::size_t>::max()) const noexcept;
 
         // Under the caller's lock, copy a physical interval including the
-        // hinted position. Pass invalid_offset for full coverage. Validate
+        // hinted position, without decoding the hint. The destination must
+        // be independent of the whole collection as for copy_after.
+        // Pass invalid_offset for full coverage. Validate
         // the snapshot after unlocking, before consuming or committing it.
         [[nodiscard]]
         SnapshotResult snapshot_after(ReadCursor committed, MutableBlob destination) const noexcept;
@@ -321,12 +324,16 @@ namespace logweaver::impl {
 
         using Sizes = std::span<const std::uint64_t>;
 
+        // Caller-owned contiguous window, including slack, within the local
+        // storage extent limit. Keep it stable under the storage lock.
         explicit RingBuffers(MutableBlob buffer) noexcept : buffer_(buffer) {}
 
         // Sizes include both ends of each ring. Any unused space precedes
         // the final global table and headers at the end of the supplied span.
+        // An optional smaller window limit can only tighten the native bound.
         [[nodiscard]]
-        static std::optional<std::size_t> required_size(Sizes sizes) noexcept;
+        static std::optional<std::size_t> required_size(
+            Sizes sizes, std::size_t limit = std::numeric_limits<std::size_t>::max()) noexcept;
 
         [[nodiscard]]
         RingError initialize(Sizes sizes, StorageMetadata metadata, SeverityMapping mapping = {}) noexcept;
@@ -380,6 +387,8 @@ namespace logweaver::impl {
         RingError validate() const noexcept;
 
         // Fallback must be the original partition, never a guessed layout.
+        // Keep it stable and supply independent writable details, disjoint
+        // from both fallback and storage. Neither span is retained.
         // Repair requires a surviving storage identity and cannot generate one.
         // If every copy of a watermark and its records is destroyed,
         // that watermark cannot be inferred from surviving bytes.

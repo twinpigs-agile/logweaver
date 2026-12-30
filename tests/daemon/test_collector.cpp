@@ -1,6 +1,7 @@
 // File: tests/daemon/test_collector.cpp
 // SPDX-License-Identifier: GPL-3.0-only
 #include "../../src/daemon/collector.hpp"
+#include "../../src/daemon/diagnostics.hpp"
 #include "../../src/platform/clock.hpp"
 #include "../ringbuffer/storage_fixture.hpp"
 
@@ -562,6 +563,37 @@ namespace logweaver::impl::daemon {
     }
 
 
+    TEST_F(CollectorTest, DaemonReportsUnavailableRecoveryAndSuppressesRepeatedFailures)
+    {
+        constexpr std::array<std::uint64_t, 1> small{RingBuffer::minimum_size};
+        Storage data(path, small, std::nullopt, recovery_diagnostics);
+        MappedFile file;
+        ASSERT_TRUE(file.open(path));
+        {
+            auto access = data.lock();
+            file.bytes().front() ^= std::byte{1};
+        }
+        testing::internal::CaptureStderr();
+        EXPECT_NO_THROW(data.verify());
+        const auto report = testing::internal::GetCapturedStderr();
+        EXPECT_NE(report.find("SYSTEM diagnostic unavailable: storage repaired"), report.npos);
+        {
+            auto access = data.lock();
+            ASSERT_EQ(access->validate(), RingError::none);
+            EXPECT_EQ(access->counter(), 0u);
+            for (auto side : {0, 1})
+                std::ranges::fill(storage::metadata_bytes(file.bytes(), side), std::byte{});
+            access.require_recovery();
+        }
+        testing::internal::CaptureStderr();
+        EXPECT_THROW(data.verify(), StorageError);
+        EXPECT_THROW(data.verify(), StorageError);
+        const auto failure = testing::internal::GetCapturedStderr();
+        EXPECT_NE(failure.find("storage recovery failed"), failure.npos);
+        EXPECT_EQ(failure.find("storage recovery failed"), failure.rfind("storage recovery failed"));
+    }
+
+
     TEST_F(CollectorTest, FullSystemRingCannotLoseRecordsToCollisionReports)
     {
         Storage storage(path, sizes);
@@ -569,8 +601,11 @@ namespace logweaver::impl::daemon {
         append(storage, {0, 0, 0, 0, 0, 0, 1});
         const auto crc = storage.lock()->buffer(0)->first()->record.crc();
         db.committed.events[{id.high, id.low, 1}] = crc ^ 1;
+        testing::internal::CaptureStderr();
         Collector collector(storage, db);
         collector.collect_once();
+        const auto report = testing::internal::GetCapturedStderr();
+        EXPECT_NE(report.find("SYSTEM diagnostic unavailable: event identity collision"), report.npos);
         EXPECT_EQ(storage.lock()->counter(), 7u);
         EXPECT_EQ(storage.lock()->buffer(0)->first()->record.crc(), crc);
         EXPECT_EQ(db.saved(id, 0), 6u);

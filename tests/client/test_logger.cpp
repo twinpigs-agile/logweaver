@@ -7,6 +7,7 @@
 #define NOMINMAX
 #endif
 #include "../platform/process.hpp"
+#include "../ringbuffer/storage_fixture.hpp"
 #include "../../src/platform/clock.hpp"
 #include "../../src/platform/process.hpp"
 #include "../../src/storage/storage.hpp"
@@ -22,6 +23,7 @@
 #include <new>
 #include <string>
 #include <thread>
+#include <vector>
 
 extern "C" logweaver_status_t write_from_c(void);
 
@@ -56,6 +58,19 @@ void* operator new(std::size_t size)
 }
 
 void* operator new[](std::size_t size) { return ::operator new(size); }
+// GoogleTest also uses nothrow allocation. Keep it paired with the same
+// malloc/free replacements even when the compiler runtime intercepts new.
+void* operator new(std::size_t size, const std::nothrow_t&) noexcept
+{
+    try {
+        return ::operator new(size);
+    } catch (...) {
+        return nullptr;
+    }
+}
+void* operator new[](std::size_t size, const std::nothrow_t& tag) noexcept { return ::operator new(size, tag); }
+void operator delete(void* ptr, const std::nothrow_t&) noexcept { std::free(ptr); }
+void operator delete[](void* ptr, const std::nothrow_t&) noexcept { std::free(ptr); }
 void operator delete(void* ptr) noexcept { std::free(ptr); }
 void operator delete[](void* ptr) noexcept { std::free(ptr); }
 void operator delete(void* ptr, std::size_t) noexcept { std::free(ptr); }
@@ -294,6 +309,64 @@ namespace logweaver {
             EXPECT_EQ(fs::file_size(file), 7u);
         }
 
+        TEST_F(LoggerTest, InterruptedTailLinkDefersRepairToNextPublicWrite)
+        {
+            if (!child_name)
+                return run_child();
+
+            for (auto message : {"one", "two", "three"})
+                ASSERT_EQ(write(Severity::info, {}, message), Status::ok);
+            Storage data(file);
+            impl::MappedFile mapping;
+            ASSERT_TRUE(mapping.open(file));
+            std::vector<std::byte> interrupted;
+            {
+                auto access = data.lock();
+                const auto tail = access->buffer(1)->last();
+                ASSERT_TRUE(tail);
+                constexpr std::array<std::uint64_t, 3> sizes{4096, 256 * 1024, 8192};
+                auto bytes = impl::fixture::records(impl::fixture::ring(mapping.bytes(), sizes, 1));
+                using Header = impl::RecordHeader;
+                bytes[tail->offset + Header::Layout::offset<&Header::next_inv>()] ^= std::byte{1};
+                ASSERT_EQ(access->validate(), impl::RingError::corrupted_link);
+                interrupted.assign(mapping.bytes().begin(), mapping.bytes().end());
+            }
+            EXPECT_EQ(write(Severity::info, {}, "declined"), Status::storage_error);
+            {
+                // Observe the marker without running Storage::lock's repair.
+                // The abandoned guard passes it on unchanged at destruction.
+                impl::NamedMutex marker(impl::NamedMutex::File{directory / "events.lw.lw-lock"});
+                auto guard = marker.lock();
+                ASSERT_EQ(guard.status(), impl::NamedMutex::Acquisition::abandoned);
+                EXPECT_TRUE(std::ranges::equal(mapping.bytes(), interrupted));
+            }
+            testing::internal::CaptureStdout();
+            testing::internal::CaptureStderr();
+            const auto result = write(Severity::info, {}, "after");
+            EXPECT_EQ(testing::internal::GetCapturedStderr(), "");
+            EXPECT_EQ(testing::internal::GetCapturedStdout(), "");
+            ASSERT_EQ(result, Status::ok);
+            auto access = data.lock();
+            EXPECT_FALSE(access.was_abandoned());
+            ASSERT_EQ(access->validate(), impl::RingError::none);
+            EXPECT_EQ(access->counter(), 5u);
+            ASSERT_EQ(access->buffer(0)->count(), 1u);
+            const auto diagnostic = access->buffer(0)->last()->record;
+            EXPECT_EQ(diagnostic.severity(), Severity::system);
+            EXPECT_EQ(diagnostic.counter(), 4u);
+            EXPECT_TRUE(diagnostic.message().starts_with("storage repaired reason=record link"));
+            const auto ring = access->buffer(1);
+            ASSERT_EQ(ring->count(), 4u);
+            auto it = ring->begin();
+            constexpr std::array<unsigned, 4> counters{1, 2, 3, 5};
+            std::size_t index{};
+            for (auto message : {"one", "two", "three", "after"}) {
+                const auto record = *it++;
+                EXPECT_EQ(record.message(), message);
+                EXPECT_EQ(record.counter(), counters[index++]);
+            }
+        }
+
         TEST_F(LoggerTest, FailedWriteRequestsRecoveryForNextCaller)
         {
             if (!child_name)
@@ -519,6 +592,40 @@ namespace logweaver {
         }
 
 #ifndef LOGWEAVER_SHARED
+        TEST_F(LoggerTest, MissingRepairDetailAllocationPreservesSuccessfulWrite)
+        {
+            if (!child_name)
+                return run_child();
+
+            ASSERT_EQ(write(Severity::info, {}, "before"), Status::ok);
+            Storage data(file);
+            {
+                auto access = data.lock();
+                impl::MappedFile mapping;
+                ASSERT_TRUE(mapping.open(file));
+                mapping.bytes().front() ^= std::byte{1};
+                access.require_recovery();
+            }
+            testing::internal::CaptureStdout();
+            testing::internal::CaptureStderr();
+            fail_next_allocation = true;
+            const auto result = write(Severity::info, {}, "after");
+            const bool consumed = !fail_next_allocation;
+            fail_next_allocation = false;
+            EXPECT_EQ(testing::internal::GetCapturedStderr(), "");
+            EXPECT_EQ(testing::internal::GetCapturedStdout(), "");
+            EXPECT_TRUE(consumed);
+            ASSERT_EQ(result, Status::ok);
+            auto access = data.lock();
+            EXPECT_FALSE(access.was_abandoned());
+            ASSERT_EQ(access->validate(), impl::RingError::none);
+            EXPECT_EQ(access->buffer(1)->first()->record.message(), "before");
+            EXPECT_EQ(access->buffer(1)->last()->record.message(), "after");
+            ASSERT_EQ(access->buffer(0)->count(), 1u);
+            EXPECT_TRUE(access->buffer(0)->last()->record.message().starts_with("storage repaired"));
+            EXPECT_EQ(access->counter(), 3u);
+        }
+
         TEST_F(LoggerTest, AllocationFailureDuringFirstWriteCanBeRetried)
         {
             if (!child_name)

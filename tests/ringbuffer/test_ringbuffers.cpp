@@ -5,6 +5,7 @@
 #include "storage_fixture.hpp"
 
 #include "../../src/ringbuffer/ringbuffers.hpp"
+#include "../../src/platform/storageextent.hpp"
 
 #include <algorithm>
 #include <array>
@@ -123,6 +124,23 @@ namespace logweaver::impl {
         };
 
     } // namespace
+
+
+    TEST(CollectionConfigTest, CompleteWindowFitsNativeAndNarrowerLimits)
+    {
+        constexpr auto overhead = 2 * storage::data_offset(2);
+        constexpr auto narrow = static_cast<std::size_t>(INT32_MAX);
+        EXPECT_LE(maximum_storage_size, static_cast<std::uintmax_t>(PTRDIFF_MAX));
+        EXPECT_LE(maximum_storage_size, static_cast<std::uintmax_t>(INT64_MAX));
+        for (const auto limit : {narrow, maximum_storage_size}) {
+            Counters sizes{minimum, limit - overhead - minimum};
+            EXPECT_EQ(RingBuffers::required_size(sizes, limit), limit);
+            ++sizes.back();
+            EXPECT_FALSE(RingBuffers::required_size(sizes, limit));
+            EXPECT_EQ(RingBuffers::required_size(sizes).has_value(), limit < maximum_storage_size);
+        }
+        EXPECT_FALSE(RingBuffers::required_size(Counters{minimum, minimum}, overhead + 2 * minimum - 1));
+    }
 
 
     TEST(CollectionConfigTest, RejectBeforeMutation)

@@ -29,6 +29,8 @@ namespace logweaver::impl {
         std::numeric_limits<offset_t>::max();
 
 
+    // All fields are borrowed for the call. Keep input ranges readable,
+    // unchanged and independent of bytes the operation may overwrite.
     struct LogEntry {
 
         Severity severity{Severity::info};

@@ -8,7 +8,6 @@
 #include "../ringbuffer/storageformat.hpp"
 
 #include <array>
-#include <cstdio>
 #include <fstream>
 #include <limits>
 #include <stdexcept>
@@ -179,12 +178,12 @@ namespace logweaver::impl {
 
     } // namespace
 
-    Storage Storage::open_default()
+    Storage Storage::open_default(RecoveryDiagnostics diagnostics)
     {
         const auto paths = platform::resolve_paths();
         fs::create_directories(paths.data_dir);
         return Storage{CanonicalPath{canonical_path(paths.data_dir / data_filename),
-                                     paths.config_dir / "logweaver.conf"}, {}, std::nullopt};
+                                     paths.config_dir / "logweaver.conf"}, {}, std::nullopt, diagnostics};
     }
 
     Storage Storage::open_default(RingBuffers::Sizes sizes, std::optional<SeverityMapping> mapping)
@@ -200,13 +199,15 @@ namespace logweaver::impl {
         return Storage{platform::resolve_paths().data_dir / data_filename};
     }
 
-    Storage::Storage(const fs::path& path, RingBuffers::Sizes sizes, std::optional<SeverityMapping> mapping)
-        : Storage(CanonicalPath{canonical_path(path)}, sizes, mapping)
+    Storage::Storage(const fs::path& path, RingBuffers::Sizes sizes, std::optional<SeverityMapping> mapping,
+                     RecoveryDiagnostics diagnostics)
+        : Storage(CanonicalPath{canonical_path(path)}, sizes, mapping, diagnostics)
     {}
 
-    Storage::Storage(CanonicalPath path, RingBuffers::Sizes sizes, std::optional<SeverityMapping> mapping)
+    Storage::Storage(CanonicalPath path, RingBuffers::Sizes sizes, std::optional<SeverityMapping> mapping,
+                     RecoveryDiagnostics diagnostics)
         : mutex_(NamedMutex::File{lock_path(path.value)}),
-          sizes_(sizes.begin(), sizes.end()), mapping_(mapping)
+          sizes_(sizes.begin(), sizes.end()), mapping_(mapping), diagnostics_(diagnostics)
     {
         if (!sizes_.empty() && mapping_ && !valid_mapping(*mapping_, sizes_.size()))
             throw std::invalid_argument("Invalid severity mapping");
@@ -275,7 +276,7 @@ namespace logweaver::impl {
         guard.complete_recovery();
     }
 
-    void Storage::report(RingBuffers& buffers, std::string_view message) noexcept
+    bool Storage::report(RingBuffers& buffers, std::string_view message) noexcept
     {
         try {
             const auto metadata = buffers.metadata();
@@ -291,14 +292,12 @@ namespace logweaver::impl {
                     .tag = "logweaver",
                     .message = message
                 };
-                if (buffers.write_system(entry, false))
-                    return;
+                return static_cast<bool>(buffers.write_system(entry, false));
             }
         } catch (...) {
             // Do not turn a failed diagnostic into another recovery attempt.
         }
-        std::fprintf(stderr, "logweaver: SYSTEM diagnostic unavailable: %.*s\n",
-                     static_cast<int>(message.size()), message.data());
+        return false;
     }
 
     void Storage::verify(counter_t floor)
@@ -329,20 +328,27 @@ namespace logweaver::impl {
         try {
             if (error == RingError::unsupported_version)
                 check(error);
-            details.resize(buffers_.repair_count(sizes_));
+            try {
+                details.resize(buffers_.repair_count(sizes_));
+            } catch (...) {
+                // Per-ring details are optional. Repair still returns totals.
+            }
             result = buffers_.repair(sizes_, mapping_, details);
             check(result.error);
             if (!available && result.discarded_known)
                 available = result.recovered + result.discarded;
             check(buffers_.advance_counter(floor));
         } catch (...) {
-            if (!recovery_failed_)
-                std::fprintf(stderr, "logweaver: storage recovery failed reason=%d error=%d rings_checked=%llu\n",
-                             int(error), int(result.error), static_cast<unsigned long long>(result.buffers));
+            if (!recovery_failed_ && diagnostics_.failed)
+                diagnostics_.failed(error, result);
             recovery_failed_ = true;
             throw;
         }
         recovery_failed_ = false;
+        const auto report_repair = [this](std::string_view message) noexcept {
+            if (!report(buffers_, message) && diagnostics_.unavailable)
+                diagnostics_.unavailable(message);
+        };
         try {
             const auto reason = [error] {
                 switch (error) {
@@ -369,9 +375,9 @@ namespace logweaver::impl {
                                " discarded=" + (ring.state_lost ? "unknown" : std::to_string(ring.discarded));
             }
             // Never displace a surviving record merely to report its recovery.
-            report(buffers_, message);
+            report_repair(message);
         } catch (...) {
-            report(buffers_, "storage repaired (details unavailable)");
+            report_repair("storage repaired (details unavailable)");
         }
     }
 

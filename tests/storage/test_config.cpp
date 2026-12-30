@@ -3,6 +3,8 @@
 #include <gtest/gtest.h>
 
 #include "../../src/storage/config.hpp"
+#include "../../src/platform/storageextent.hpp"
+#include "../../src/ringbuffer/storageformat.hpp"
 #include "../../src/ringbuffer/ringbuffer.hpp"
 
 #include <sstream>
@@ -40,9 +42,25 @@ namespace logweaver::impl {
         const auto config = parse(
             "\xEF\xBB\xBF  # UTF-8\r\n\t[routing] ; levels\r\n\r\n"
             "trace = 1\r\ninfo=2\ndebug=0\nsystem=3\nfatal=1\nerror=2\ncritical=3\nwarning=0\n"
-            "[buffers]\n 2 = 3M  # middle\n0\t=\t1025\n3 = 2G\n1=17K");
-        EXPECT_EQ(config.sizes, (std::vector<std::uint64_t>{1025, 17 * 1024, 3 << 20, 2ULL << 30}));
+            "[buffers]\n 2 = 3M  # middle\n0\t=\t1025\n3 = 1G\n1=17K");
+        EXPECT_EQ(config.sizes, (std::vector<std::uint64_t>{1025, 17 * 1024, 3 << 20, 1ULL << 30}));
         EXPECT_EQ(config.mapping, (SeverityMapping{3, 1, 3, 2, 0, 2, 0, 1}));
+    }
+
+    TEST(StorageConfigTest, NativeLimitIncludesBothCollectionEdges)
+    {
+        constexpr auto largest = maximum_storage_size - 2 * storage::data_offset(1);
+        const auto settings = [](std::uint64_t size) {
+            return "[buffers]\n0=" + std::to_string(size) + "\n" + routes;
+        };
+        EXPECT_EQ(parse(settings(largest)).sizes, (std::vector<std::uint64_t>{largest}));
+        EXPECT_THROW(parse(settings(largest + 1)), std::invalid_argument);
+        const auto two_gib = "[buffers]\n0=2G\n" + routes;
+        if (largest < (2ULL << 30)) {
+            EXPECT_THROW(parse(two_gib), std::invalid_argument);
+        } else {
+            EXPECT_EQ(parse(two_gib).sizes, (std::vector<std::uint64_t>{2ULL << 30}));
+        }
     }
 
     TEST(StorageConfigTest, ExactMinimumAndSharedRoutes)

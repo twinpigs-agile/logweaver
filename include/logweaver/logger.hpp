@@ -45,6 +45,8 @@ namespace logweaver {
         return static_cast<Status>(logweaver_initialize());
     }
 
+    // Keep text and attachment bytes alive, readable and stable through return.
+    // Internal diagnostic loss does not change the returned operation status.
     inline Status write(Severity severity, std::string_view tag, std::string_view message,
                         Attachment attachment = {}) noexcept
     {
