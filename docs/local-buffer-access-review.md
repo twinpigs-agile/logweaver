@@ -383,3 +383,100 @@ interfaces. A missing optional is identified explicitly.
 - **UNRESOLVED.** Progress of external diagnostic delivery and a guarantee
   for every public operation remain outside this local-memory conclusion.
   ADR 0002 stays Accepted. No ADR is awaiting acceptance.
+
+## Phase 3B verification — 2026-12-30
+
+This section records new evidence against the six proposals above. The
+Phase 3A classifications describe the earlier review. The tests use local
+arrays or vectors and the existing [layout helpers](../tests/ringbuffer/storage_fixture.hpp).
+The production baseline is `8085648`. No production, format, API,
+dependency or specification change was needed.
+
+### Results by case
+
+The **actual** column describes assertions observed in Windows Debug.
+The last column reports separate executions of the same cases in Linux
+x86-64 under WSL. All six focused coverage gaps are closed for the states
+listed.
+
+| Case and test source | Initial state and operation | Expected | Actual | ASan / UBSan |
+| --- | --- | --- | --- | --- |
+| B1 [CollectionConfigTest.FixedEdgesAndMinimumPartitionThresholds](../tests/ringbuffer/test_ringbuffers.cpp) | Validate zeroed 455- and 456-byte collections. Initialize 716 and 717 bytes with a 221-byte ring and default routing. | Reject the short fixed edges, missing configuration and short partition without writes. Accept the exact minimum. | `buffer_too_small`, `configuration_lost`, `buffer_too_small`, `none`. First three arrays unchanged. Last validates with one empty ring and counter zero. | Pass / Pass |
+| B2 [CollectionConfigTest.FinalDescriptorExceedsPartitionByOneByte](../tests/ringbuffer/test_ringbuffers.cpp) | Two full rings, no slack. Both final descriptor lengths are one byte too large with matching descriptor CRCs. Keep original configuration and identity. Select reader 1 and append to ring 1. | No reader, `recovery_required`, no reservation or mutation. | Reader unavailable, append returned `recovery_required`, counter stayed at 2. Both rings retained original bytes and the entire prepared array including the trailing table stayed unchanged. | Pass / Pass |
+| B3 [RingBufferBoundaryTest.CountExceedsDataCapacityWithoutBackup](../tests/ringbuffer/test_ringbuffer.cpp) | Two 101-byte frames fill the data area. Backup unavailable. Completed count and watermark both 3 so the watermark check alone would allow the count. Validate, append and repair. | Both initial operations return `invalid_state` without writes. Recover both frames from data. | Both statuses and byte comparisons matched. Repair returned `none` with `state_lost`, retained counters 1 and 2 at 0 and 101, preserved the data area and passed validation. | Pass / Pass |
+| B4 [CollectionRecoveryTest.PartialBinaryFieldLeavesHoleBetweenSurvivors](../tests/ringbuffer/test_ringbuffers.cpp) | Three 106-byte frames. B's last two blob bytes retain old contents. Decode, check payload, validate and repair. | Framing succeeds, payload CRC fails. Validation reports `corrupted_record`. Keep A and C in place. | B decoded with the mixed field. Validation returned `corrupted_record`. Repair and revalidation returned `none`. Only A and C survived at 0 and 212 with their payloads, in orders 1,3 and 3,1. Links skip B's former interval. | Pass / Pass |
+| B5 [CollectionRecoveryTest.InterruptedWrapAfterEvictionKeepsReservation](../tests/ringbuffer/test_ringbuffers.cpp) | A, B and C fill three 102-byte slots. Use the fourth append's reservations, restore the earlier committed state and bytes beyond the replacement header prefix, and leave A retired. Append, repair and retry. | Unchanged `recovery_required` state, then repair keeps B, C and floor 4. Next append uses offset 0 and counter 5. | First append returned `recovery_required` without mutation. Repair returned `none`. B and C remained at 102 and 204. Retry succeeded with no eviction. Forward and reverse orders were 2,3 and 3,2 before retry, then 2,3,5 and 5,3,2. Validation passed. | Pass / Pass |
+| B6 [CollectionRecoveryTest.RepairDetailsLimitedToSuppliedSpan](../tests/ringbuffer/test_ringbuffers.cpp) | Two singleton rings. Only one half of ring 1's next link has changed. Supply the middle one of three initialized result objects to repair. | Account for both rings, repair one, write only ring 0's details and preserve both records. | Initial `corrupted_link`, then repair and validation returned `none`. Two recovered, one ring affected, no losses. Middle result reported one healthy survivor. Both adjacent results and ring 0 bytes stayed unchanged. Both records retained their counters and messages. | Pass / Pass |
+
+### Other functional coverage
+
+- Extended [RecordTest.ExactFit](../tests/ringbuffer/test_record.cpp) to
+  compare all decoded fields and check that the final binary field ends at
+  the exact end of the allocation. It passed in all three runs.
+- [RingBufferTest.Empty, RingBufferBoundaryTest.MinimumSize and ExactFill](../tests/ringbuffer/test_ringbuffer.cpp)
+  already cover empty state, singleton replacement and exact placement.
+  The same file covers repeated recovery in `RepairIsIdempotent` and
+  reservation preservation in `PendingWriteWithIncompleteFinalPayload`.
+  [OnlyPendingReservationSurvivesRepeatedRepair](../tests/ringbuffer/test_crash.cpp)
+  covers repeated repair with only the reservation left.
+- [SnapshotTest.ExactSizeOrNoWritesEvenAcrossWrap](../tests/ringbuffer/test_ringsnapshot.cpp)
+  already checks exact capacity, one byte short, other short lengths and the
+  whole unchanged output on failure. `SnapshotLifetimeTest.DestroyedStorageBeforeValidationAndIteration`
+  keeps the destination alive after the source goes out of scope, then
+  validates and iterates in both directions. These cases passed unchanged.
+
+### Compilation and execution
+
+| Configuration | Compilation and runtime | CTest execution | Diagnostic messages and assertion failures |
+| --- | --- | --- | --- |
+| Windows x86-64, MinGW GCC 15.2, existing Conan Debug build | Built and linked successfully | 7/7 focused cases including the extended exact-fit case, then 344/344 across the full suite | No assertion failures. Ordinary Debug build |
+| Windows MinGW sanitizer probes | Both probes reached the linker. It could not find `-lasan` or `-lubsan` | Neither instrumented configuration executed on Windows | Runtime libraries unavailable. No test result from these probes |
+| WSL Linux x86-64, GCC 13.3, ASan | Built and linked with `libasan.so.8` | 173/173 local container tests | No ASan report or assertion failure |
+| WSL Linux x86-64, GCC 13.3, UBSan | Built and linked with `libubsan.so.1` | 173/173 local container tests | No UBSan report or assertion failure |
+
+Both WSL builds used CMake 3.28.3, Ninja and the installed GoogleTest
+CMake package. The selection covers the same record, batch, ring,
+collection and snapshot tests in each build, including the local
+interrupted-operation fixtures. Instrumentation applied to the project
+implementation and test translation units. These are separate build
+directories with no changes to project defaults.
+
+```sh
+set -e
+for check in address undefined; do
+    out="build/phase3b-$check"
+    cmake -S . -B "$out" -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+        -DBUILD_TESTING=ON -DLOGWEAVER_BUILD_DAEMON=OFF -DLOGWEAVER_BUILD_EXAMPLES=OFF \
+        "-DCMAKE_CXX_FLAGS_DEBUG=-g -fsanitize=$check -fno-sanitize-recover=all -fno-omit-frame-pointer -fno-pie" \
+        "-DCMAKE_EXE_LINKER_FLAGS_DEBUG=-fsanitize=$check -no-pie"
+    cmake --build "$out" --target logweaver_tests logweaver_crash_tests --parallel 4
+    ASAN_OPTIONS=halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+        ctest --test-dir "$out" -R '^(Batch|Collection|Record|Ring|Snapshot)' \
+        --timeout 120 -j 2 --no-tests=error --output-on-failure
+done
+```
+
+### Interpretation and Phase 3C
+
+No observed result contradicted the Phase 3A expectations. The implementation
+review explains the checks and finite progress. The unit tests establish
+the statuses, preserved bytes and recovered order for these particular
+states. The instrumented runs add evidence about executed memory accesses
+and arithmetic on Linux x86-64 only. They cannot establish all combinations
+of partial writes, all target widths or complete compliance with ADR 0002.
+
+B1 and B2 concern specific collection thresholds and one descriptor.
+B3–B5 each select one intermediate state. B6 checks a single short output
+span. No new functional discrepancy justifies changing the hot path or
+recovery algorithm. The public client's response to a damaged **record link**
+still lacks the direct observation described in Phase 3A. The existing
+client recovery test changes a configuration byte. macOS, narrower ABIs
+and native Windows sanitizer runs remain unverified here.
+
+Phase 3C should clarify supported address widths and `ptrdiff_t` limits,
+the lifetime of borrowed views and the required independence of input,
+output and live storage. It should also resolve how the
+[recovery diagnostic requirement](../openspec/specs/storage-recovery/spec.md)
+to fall back to standard error when SYSTEM insertion fails can be met
+while preserving the caller's progress under [ADR 0002](adr/0002-client-failure-isolation.md).
+No delivery-policy decision is made here.

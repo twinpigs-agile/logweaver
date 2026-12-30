@@ -383,6 +383,46 @@ namespace logweaver::impl {
     }
 
 
+    TEST(RingBufferBoundaryTest, CountExceedsDataCapacityWithoutBackup)
+    {
+        std::array<std::byte, header_size + 2 * record_size> memory{};
+        RingBuffer ring{memory};
+        ASSERT_EQ(ring.initialize(), RingError::none);
+        ASSERT_TRUE(ring.write({}));
+        ASSERT_TRUE(ring.write({}));
+        ASSERT_EQ(ring.validate(), RingError::none);
+        const auto original = memory;
+
+        auto committed = MutableBlob{memory}.first(RingState::serialized_size);
+        std::ranges::fill(MutableBlob{memory}.last(RingState::serialized_size), std::byte{});
+        // Keep the watermark high enough that only the count exceeds capacity.
+        write_at(committed, RingState::Layout::offset<&RingState::counter>(), counter_t{3});
+        write_at(committed, RingState::Layout::offset<&RingState::count>(), std::uint64_t{3});
+        fixture::checksum<RingState>(committed);
+        const auto before = memory;
+        EXPECT_EQ(ring.validate(), RingError::invalid_state);
+        EXPECT_EQ(memory, before);
+        EXPECT_EQ(ring.write({}).error, RingError::invalid_state);
+        EXPECT_EQ(memory, before);
+
+        const auto result = ring.repair();
+        ASSERT_EQ(result.error, RingError::none);
+        EXPECT_TRUE(result.state_lost);
+        EXPECT_EQ(result.recovered, 2u);
+        ASSERT_EQ(ring.validate(), RingError::none);
+        const auto first = ring.first();
+        const auto last = ring.last();
+        ASSERT_TRUE(first);
+        ASSERT_TRUE(last);
+        EXPECT_EQ(first->offset, 0u);
+        EXPECT_EQ(first->record.counter(), 1u);
+        EXPECT_EQ(last->offset, record_size);
+        EXPECT_EQ(last->record.counter(), 2u);
+        EXPECT_TRUE(std::ranges::equal(fixture::records(memory),
+                                       Blob{original}.subspan(RingState::serialized_size, ring.capacity())));
+    }
+
+
     TEST(RingBufferBoundaryTest, PendingWriteWithIncompleteFinalPayload)
     {
         constexpr auto frame = record_size + 2;

@@ -428,6 +428,8 @@ namespace logweaver::impl {
 
         ASSERT_TRUE(record);
 
+        expect_equal(*record, entry);
+        EXPECT_EQ(record->blob().data() + record->blob().size(), bytes.data() + bytes.size());
         EXPECT_TRUE(check_integrity(*record));
     }
 

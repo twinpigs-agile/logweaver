@@ -77,3 +77,27 @@ verifications while preserving the ordinary record. The selected 242 tests
 passed on rerun. Six additional local-buffer cases are proposed for Phase 3B.
 Target size limits and diagnostic delivery remain open. The Phase 2 findings
 above describe the evidence available at that stage.
+
+## Phase 3B verification — 2026-12-30
+
+The [Phase 3B results](local-buffer-access-review.md#phase-3b-verification--2026-12-30)
+close all six specific unit test gaps identified in Phase 3A. B1–B3
+confirm the expected responses at collection size, descriptor and count
+boundaries. B4–B6 demonstrate preservation of complete records across a
+partial field write, an interrupted wrap and a short repair-details span.
+The exact-fit record test now also verifies the final field boundary.
+Existing snapshot tests already cover exact and short outputs and the
+lifetime of a copy after its source is destroyed.
+
+The source review explains why the bounds and termination checks work.
+The Windows Debug suite passed 344/344 tests. Under WSL on Linux x86-64,
+the same 173 local container cases passed separately under ASan and UBSan
+without runtime diagnostics. MinGW could not link either sanitizer runtime.
+No implementation discrepancy was observed. These executions cover the
+tested states and do not establish full compliance with ADR 0002.
+
+Phase 3C still needs to address supported pointer widths and differences,
+borrowed-view lifetimes, independent input and output buffers, and how
+standard-error fallback after failed SYSTEM insertion fits the application
+progress requirement. The public client recovery case for a damaged record
+link remains distinct from the existing configuration-byte test.

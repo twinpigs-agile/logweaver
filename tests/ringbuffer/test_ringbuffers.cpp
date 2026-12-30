@@ -143,6 +143,68 @@ namespace logweaver::impl {
     }
 
 
+    TEST(CollectionConfigTest, FixedEdgesAndMinimumPartitionThresholds)
+    {
+        constexpr auto edges = 2 * storage::fixed_size;
+        constexpr auto required = 2 * storage::data_offset(1) + minimum;
+        static_assert(edges == 456 && minimum == 221 && required == 717);
+        std::array<std::byte, edges - 1> short_edges{};
+        std::array<std::byte, edges> empty_edges{};
+        std::array<std::byte, required - 1> short_partition{};
+        std::array<std::byte, required> exact{};
+        const std::array<std::uint64_t, 1> sizes{minimum};
+
+        const auto before_short = short_edges;
+        const auto before_empty = empty_edges;
+        const auto before_partition = short_partition;
+        EXPECT_EQ(RingBuffers{short_edges}.validate(), RingError::buffer_too_small);
+        EXPECT_EQ(short_edges, before_short);
+        EXPECT_EQ(RingBuffers{empty_edges}.validate(), RingError::configuration_lost);
+        EXPECT_EQ(empty_edges, before_empty);
+        EXPECT_EQ(RingBuffers{short_partition}.initialize(sizes, fixture::metadata), RingError::buffer_too_small);
+        EXPECT_EQ(short_partition, before_partition);
+
+        RingBuffers rings{exact};
+        ASSERT_EQ(rings.initialize(sizes, fixture::metadata), RingError::none);
+        EXPECT_EQ(rings.validate(), RingError::none);
+        EXPECT_EQ(rings.size(), 1u);
+        EXPECT_EQ(rings.total_count(), 0u);
+        EXPECT_EQ(rings.counter(), 0u);
+    }
+
+
+    TEST(CollectionConfigTest, FinalDescriptorExceedsPartitionByOneByte)
+    {
+        constexpr std::array<std::uint64_t, 2> sizes{minimum + 1, minimum + 1};
+        Memory memory(*RingBuffers::required_size(sizes));
+        RingBuffers rings{memory};
+        ASSERT_EQ(rings.initialize(sizes, fixture::metadata), RingError::none);
+        ASSERT_TRUE(rings.write(0, {.message = "A"}));
+        ASSERT_TRUE(rings.write(1, {.message = "B"}));
+        ASSERT_EQ(rings.validate(), RingError::none);
+        const auto original = memory;
+
+        for (auto side : {0, 1}) {
+            auto descriptor = storage::table(MutableBlob{memory}, sizes.size(), side).last(storage::descriptor_size);
+            write_at(descriptor, storage::Descriptor::Layout::offset<&storage::Descriptor::size>(), sizes.back() + 1);
+            fixture::checksum<storage::Descriptor>(descriptor);
+        }
+        const auto before = memory;
+        ASSERT_EQ(rings.metadata(), fixture::metadata);
+        ASSERT_EQ(rings.counter(), 2u);
+        EXPECT_FALSE(rings.buffer(1));
+        EXPECT_EQ(memory, before);
+        EXPECT_EQ(rings.write(1, {.message = "C"}).error, RingError::recovery_required);
+        EXPECT_EQ(rings.counter(), 2u);
+        EXPECT_EQ(memory, before);
+        for (auto index : {0u, 1u})
+            EXPECT_TRUE(std::ranges::equal(fixture::ring(Blob{memory}, sizes, index),
+                                           fixture::ring(Blob{original}, sizes, index)));
+        EXPECT_TRUE(std::ranges::equal(storage::table(Blob{memory}, sizes.size(), 1),
+                                       storage::table(Blob{before}, sizes.size(), 1)));
+    }
+
+
     TEST(CollectionConfigTest, MinimumUnalignedAndRelocated)
     {
         const Counters sizes{minimum};
@@ -1327,6 +1389,180 @@ namespace logweaver::impl {
         EXPECT_TRUE(collect(*rings.buffer(0)).empty());
         EXPECT_EQ(collect(*rings.buffer(1)), Counters{2});
         EXPECT_EQ(rings.write(1, {}).counter, 4u);
+    }
+
+
+    TEST(CollectionRecoveryTest, PartialBinaryFieldLeavesHoleBetweenSurvivors)
+    {
+        constexpr auto unit = stride + 1 + 4;
+        const Counters sizes{header + 3 * unit};
+        Memory memory(*RingBuffers::required_size(sizes));
+        RingBuffers rings{memory};
+        ASSERT_EQ(rings.initialize(sizes, fixture::metadata), RingError::none);
+        ASSERT_TRUE(rings.write(0, {.message = "A", .blob = as_blob("aaaa")}));
+        ASSERT_TRUE(rings.write(0, {.message = "B", .blob = as_blob("bbbb")}));
+        ASSERT_TRUE(rings.write(0, {.message = "C", .blob = as_blob("cccc")}));
+        ASSERT_EQ(rings.validate(), RingError::none);
+
+        auto data = fixture::records(fixture::ring(MutableBlob{memory}, sizes, 0));
+        auto middle = data.subspan(unit, unit);
+        // The last two bytes still hold the previous value. Keep the intended CRC.
+        std::ranges::copy(as_blob("xy"), middle.last(2).begin());
+        const auto partial = read_record(middle);
+        ASSERT_TRUE(partial);
+        EXPECT_EQ(partial->size(), unit);
+        EXPECT_EQ(partial->counter(), 2u);
+        EXPECT_EQ(partial->message(), "B");
+        EXPECT_TRUE(std::ranges::equal(partial->blob(), as_blob("bbxy")));
+        EXPECT_TRUE(partial->valid_links());
+        EXPECT_FALSE(check_payload(*partial));
+        EXPECT_EQ(rings.validate(), RingError::corrupted_record);
+
+        const auto result = rings.repair();
+        ASSERT_EQ(result.error, RingError::none);
+        EXPECT_EQ(result.recovered, 2u);
+        EXPECT_EQ(result.discarded, 1u);
+        ASSERT_EQ(rings.validate(), RingError::none);
+        const auto reader = rings.buffer(0);
+        ASSERT_TRUE(reader);
+        EXPECT_EQ(collect(*reader), (Counters{1, 3}));
+        EXPECT_EQ(collect(reader->newest_first()), (Counters{3, 1}));
+        const auto a = reader->first();
+        const auto c = reader->last();
+        ASSERT_TRUE(a);
+        ASSERT_TRUE(c);
+        EXPECT_EQ(a->offset, 0u);
+        EXPECT_EQ(c->offset, 2 * unit);
+        EXPECT_EQ(a->record.message(), "A");
+        EXPECT_EQ(c->record.message(), "C");
+        EXPECT_TRUE(std::ranges::equal(a->record.blob(), as_blob("aaaa")));
+        EXPECT_TRUE(std::ranges::equal(c->record.blob(), as_blob("cccc")));
+        EXPECT_EQ(a->record.next(), 2 * unit);
+        EXPECT_EQ(c->record.prev(), 2 * unit);
+        EXPECT_FALSE(read_record(middle));
+    }
+
+
+    TEST(CollectionRecoveryTest, InterruptedWrapAfterEvictionKeepsReservation)
+    {
+        constexpr auto unit = stride + 1;
+        const Counters sizes{header + 3 * unit};
+        Memory memory(*RingBuffers::required_size(sizes));
+        RingBuffers rings{memory};
+        ASSERT_EQ(rings.initialize(sizes, fixture::metadata), RingError::none);
+        for (const auto message : {"A", "B", "C"})
+            ASSERT_TRUE(rings.write(0, {.message = message}));
+        ASSERT_EQ(rings.validate(), RingError::none);
+        const auto original = memory;
+
+        // Take both global reservations and the pending ring state from a real
+        // wrapped append. Restore everything after the interrupted header prefix.
+        const auto fourth = rings.write(0, {.message = "D"});
+        ASSERT_TRUE(fourth);
+        ASSERT_EQ(fourth.counter, 4u);
+        ASSERT_EQ(fourth.offset, 0u);
+        ASSERT_EQ(fourth.evicted, 1u);
+        auto region = fixture::ring(MutableBlob{memory}, sizes, 0);
+        const auto previous = fixture::ring(Blob{original}, sizes, 0);
+        std::ranges::copy(previous.first(RingState::serialized_size), region.begin());
+        auto data = fixture::records(region);
+        constexpr auto prefix = RecordHeader::Layout::offset<&RecordHeader::time_base>();
+        std::ranges::copy(previous.subspan(RingState::serialized_size + prefix, data.size() - prefix),
+                          data.subspan(prefix).begin());
+        // Signature and CRC are published only after the complete payload.
+        ASSERT_TRUE(invalidate_record(data));
+        write_at(data, RecordHeader::Layout::offset<&RecordHeader::crc>(), std::uint32_t{});
+        const auto pending = RingBuffer{region}.state();
+        ASSERT_TRUE(pending);
+        ASSERT_TRUE(pending->pending());
+        ASSERT_EQ(pending->counter, 4u);
+        ASSERT_FALSE(read_record(data));
+
+        const auto before = memory;
+        EXPECT_EQ(rings.write(0, {.message = "E"}).error, RingError::recovery_required);
+        EXPECT_EQ(memory, before);
+        const auto result = rings.repair();
+        ASSERT_EQ(result.error, RingError::none);
+        EXPECT_EQ(result.recovered, 2u);
+        EXPECT_EQ(result.counter, 4u);
+        ASSERT_EQ(rings.validate(), RingError::none);
+        const auto reader = rings.buffer(0);
+        ASSERT_TRUE(reader);
+        const auto check_survivors = [&] {
+            auto it = reader->begin();
+            ASSERT_NE(it, reader->end());
+            EXPECT_EQ(it.cursor(), (ReadCursor{2, unit}));
+            EXPECT_EQ((*it).message(), "B");
+            ++it;
+            ASSERT_NE(it, reader->end());
+            EXPECT_EQ(it.cursor(), (ReadCursor{3, 2 * unit}));
+            EXPECT_EQ((*it).message(), "C");
+        };
+        check_survivors();
+        EXPECT_EQ(collect(*reader), (Counters{2, 3}));
+        EXPECT_EQ(collect(reader->newest_first()), (Counters{3, 2}));
+
+        const auto next = rings.write(0, {.message = "E"});
+        ASSERT_EQ(next.error, RingError::none);
+        EXPECT_EQ(next.counter, 5u);
+        EXPECT_EQ(next.offset, 0u);
+        EXPECT_EQ(next.evicted, 0u);
+        ASSERT_EQ(rings.validate(), RingError::none);
+        check_survivors();
+        EXPECT_EQ(collect(*reader), (Counters{2, 3, 5}));
+        EXPECT_EQ(collect(reader->newest_first()), (Counters{5, 3, 2}));
+        const auto last = reader->last();
+        ASSERT_TRUE(last);
+        EXPECT_EQ(last->record.message(), "E");
+    }
+
+
+    TEST(CollectionRecoveryTest, RepairDetailsLimitedToSuppliedSpan)
+    {
+        const Counters sizes{minimum + 1, minimum + 1};
+        Memory memory(*RingBuffers::required_size(sizes));
+        RingBuffers rings{memory};
+        ASSERT_EQ(rings.initialize(sizes, fixture::metadata), RingError::none);
+        ASSERT_TRUE(rings.write(0, {.message = "A"}));
+        ASSERT_TRUE(rings.write(1, {.message = "B"}));
+        ASSERT_EQ(rings.validate(), RingError::none);
+        const auto original = memory;
+        auto data = fixture::records(fixture::ring(MutableBlob{memory}, sizes, 1));
+        // Only one half of the next-distance pair was updated.
+        write_at(data, RecordHeader::Layout::offset<&RecordHeader::next>(), offset_t{1});
+        ASSERT_EQ(rings.validate(), RingError::corrupted_link);
+
+        const RepairResult marker{RingError::invalid_state, 17, 23, true, true};
+        std::array<RepairResult, 3> details{marker, marker, marker};
+        const auto result = rings.repair({}, std::nullopt, std::span{details}.subspan(1, 1));
+        ASSERT_EQ(result.error, RingError::none);
+        EXPECT_EQ(result.buffers, 2u);
+        EXPECT_EQ(result.affected, 1u);
+        EXPECT_EQ(result.recovered, 2u);
+        EXPECT_EQ(result.discarded, 0u);
+        EXPECT_EQ(result.counter, 2u);
+        const auto check_detail = [](const RepairResult& actual, const RepairResult& expected) {
+            EXPECT_EQ(actual.error, expected.error);
+            EXPECT_EQ(actual.recovered, expected.recovered);
+            EXPECT_EQ(actual.discarded, expected.discarded);
+            EXPECT_EQ(actual.state_lost, expected.state_lost);
+            EXPECT_EQ(actual.repaired, expected.repaired);
+        };
+        check_detail(details[0], marker);
+        check_detail(details[1], RepairResult{.recovered = 1});
+        check_detail(details[2], marker);
+        ASSERT_EQ(rings.validate(), RingError::none);
+        EXPECT_TRUE(std::ranges::equal(fixture::ring(Blob{memory}, sizes, 0),
+                                       fixture::ring(Blob{original}, sizes, 0)));
+        for (auto index : {0u, 1u}) {
+            const auto reader = rings.buffer(index);
+            ASSERT_TRUE(reader);
+            const auto record = reader->first();
+            ASSERT_TRUE(record);
+            EXPECT_EQ(record->offset, 0u);
+            EXPECT_EQ(record->record.counter(), index + 1);
+            EXPECT_EQ(record->record.message(), index ? "B" : "A");
+        }
     }
 
 
