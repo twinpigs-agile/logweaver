@@ -1,6 +1,7 @@
 // File: src/daemon/sqlitedatabase.cpp
 // SPDX-License-Identifier: GPL-3.0-only
 #include "sqlitedatabase.hpp"
+#include "sqlitedefinition.hpp"
 #include "sqliteretention.hpp"
 
 #include <sqlite3.h>
@@ -9,6 +10,7 @@
 #include <chrono>
 #include <cstring>
 #include <limits>
+#include <span>
 #include <stdexcept>
 #include <string>
 
@@ -22,8 +24,8 @@ namespace logweaver::impl::daemon {
         using Statement = std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)>;
         constexpr auto integer_max = std::numeric_limits<sqlite3_int64>::max();
 
-        constexpr auto schema = R"(
-            CREATE TABLE IF NOT EXISTS checkpoints (
+        constexpr auto original_schema = R"(
+            CREATE TABLE checkpoints (
                 storage_id BLOB NOT NULL,
                 ring INTEGER NOT NULL,
                 counter INTEGER NOT NULL,
@@ -31,7 +33,7 @@ namespace logweaver::impl::daemon {
                 PRIMARY KEY (storage_id, ring)
             ) STRICT, WITHOUT ROWID;
 
-            CREATE TABLE IF NOT EXISTS events (
+            CREATE TABLE events (
                 storage_id BLOB NOT NULL,
                 counter INTEGER NOT NULL,
                 record_crc INTEGER NOT NULL,
@@ -51,9 +53,21 @@ namespace logweaver::impl::daemon {
                 blob BLOB NOT NULL,
                 PRIMARY KEY (storage_id, counter)
             ) STRICT, WITHOUT ROWID;
-            CREATE INDEX IF NOT EXISTS events_utc_ns ON events (utc_ns);
+            CREATE INDEX events_utc_ns ON events (utc_ns);
         )";
 
+        constexpr auto create_state = R"(CREATE TABLE database_state (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            last_batch_id INTEGER NOT NULL CHECK (last_batch_id >= 0)
+        ) STRICT)";
+
+        // ALTER supplies zero to historical rows. Reject the same default
+        // on new inserts, including those from a pre-upgrade daemon.
+        constexpr auto require_batch = R"(CREATE TRIGGER events_require_batch
+            BEFORE INSERT ON events WHEN NEW.batch_id <= 0
+            BEGIN SELECT RAISE(ABORT, 'A positive batch_id is required'); END)";
+
+        constexpr auto read_batch = "SELECT last_batch_id FROM database_state WHERE id=1";
 
         struct EventKey {
             std::array<std::byte, 16> storage_id;
@@ -80,8 +94,8 @@ namespace logweaver::impl::daemon {
 
         constexpr auto insert_event = R"(
             INSERT INTO events (storage_id, counter, ring, received_ns, time_base, monotonic_ns, utc_ns,
-                                hostname, process, pid, tid, severity, tag, message, format, blob, record_crc)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                hostname, process, pid, tid, severity, tag, message, format, blob, record_crc, batch_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT (storage_id, counter) DO NOTHING
         )";
 
@@ -104,6 +118,8 @@ namespace logweaver::impl::daemon {
             check(db, sqlite3_exec(db, sql, nullptr, nullptr, nullptr));
         }
 
+        void initialize_schema(sqlite3* db);
+
         Connection open_file(const fs::path& path)
         {
             sqlite3* handle{};
@@ -124,7 +140,7 @@ namespace logweaver::impl::daemon {
             if (!wal)
                 throw DatabaseError("SQLite WAL unavailable");
             execute(handle, "PRAGMA synchronous = FULL");
-            execute(handle, schema);
+            initialize_schema(handle);
             return db;
         }
 
@@ -226,6 +242,15 @@ namespace logweaver::impl::daemon {
                 return sqlite3_column_type(stmt_, column) == SQLITE_NULL;
             }
 
+            std::string_view string(int column) const
+            {
+                const auto* value = sqlite3_column_text(stmt_, column);
+                if (!value)
+                    throw DatabaseError("Missing SQLite schema field");
+                const auto size = static_cast<std::size_t>(sqlite3_column_bytes(stmt_, column));
+                return {reinterpret_cast<const char*>(value), size};
+            }
+
             std::uint32_t crc(int column = 0) const
             {
                 const auto value = sqlite3_column_int64(stmt_, column);
@@ -257,6 +282,127 @@ namespace logweaver::impl::daemon {
         private:
             sqlite3* db_;
         };
+
+        sqlite3_int64 scalar(sqlite3* db, const char* sql)
+        {
+            const auto statement = prepare(db, sql);
+            Execution query(statement);
+            if (!query.next())
+                throw DatabaseError("Missing SQLite schema information");
+            return query.integer(0);
+        }
+
+        struct Column {
+            std::string_view name;
+            std::string_view type;
+            int key_position{};
+            bool not_null{true};
+        };
+
+        // The old and new layouts differ only in the last event column.
+        constexpr Column checkpoints[] = {
+            {"storage_id", "BLOB", 1}, {"ring", "INTEGER", 2}, {"counter", "INTEGER"}, {"record_crc", "INTEGER"}
+        };
+        constexpr Column events[] = {
+            {"storage_id", "BLOB", 1}, {"counter", "INTEGER", 2}, {"record_crc", "INTEGER"}, {"ring", "INTEGER"},
+            {"received_ns", "INTEGER"}, {"time_base", "INTEGER"}, {"monotonic_ns", "INTEGER"}, {"utc_ns", "INTEGER"},
+            {"hostname", "TEXT"}, {"process", "TEXT"}, {"pid", "INTEGER"}, {"tid", "INTEGER"},
+            {"severity", "INTEGER"}, {"tag", "TEXT"}, {"message", "TEXT"}, {"format", "TEXT"},
+            {"blob", "BLOB"}, {"batch_id", "INTEGER"}
+        };
+
+        // The INTEGER PRIMARY KEY aliases rowid. SQLite reports pk=1 but
+        // notnull=0 for this declaration without an explicit NOT NULL.
+        constexpr Column state[] = {{"id", "INTEGER", 1, false}, {"last_batch_id", "INTEGER"}};
+
+        enum class Layout { without_rowid, rowid };
+
+        void validate_table(sqlite3* db, std::string_view name, std::span<const Column> columns,
+                            Layout layout = Layout::without_rowid)
+        {
+            const auto statement = prepare(db, R"(
+                SELECT c.name, c.type, c.pk, c.[notnull], c.hidden, c.dflt_value
+                FROM pragma_table_xinfo(?1,'main') c JOIN pragma_table_list t ON t.name=?1
+                WHERE t.schema='main' AND t.type='table' AND t.wr=?2 AND t.strict ORDER BY c.cid
+            )");
+            Execution query(statement);
+            query.text(1, name);
+            query.number(2, layout == Layout::without_rowid);
+            for (const auto& column : columns) {
+                if (!query.next() || query.string(0) != column.name || query.string(1) != column.type ||
+                    query.integer(2) != column.key_position || query.integer(3) != column.not_null || query.integer(4) ||
+                    (column.name == "batch_id" ? query.string(5) != "0" : !query.is_null(5)))
+                    throw DatabaseError("Unsupported SQLite column " + std::string(name) + "." + std::string(column.name));
+            }
+            if (query.next())
+                throw DatabaseError("Unexpected SQLite columns in " + std::string(name));
+        }
+
+        void validate_index(sqlite3* db, std::string_view index, std::string_view column)
+        {
+            const auto statement = prepare(db, R"(
+                SELECT c.name FROM pragma_index_list('events') i JOIN pragma_index_info(i.name) c
+                WHERE i.name=? AND NOT i.[unique] AND NOT i.partial
+            )");
+            Execution query(statement);
+            query.text(1, index);
+            if (!query.next() || query.string(0) != column || query.next())
+                throw DatabaseError("Missing or invalid SQLite index " + std::string(index));
+        }
+
+        // Column metadata omits CHECK expressions and the trigger program.
+        // Reuse the creation definitions as the sole source of those rules.
+        void validate_definition(sqlite3* db, std::string_view type, std::string_view name,
+                                 std::string_view table, std::string_view expected)
+        {
+            const auto statement = prepare(db, "SELECT sql FROM main.sqlite_schema "
+                                               "WHERE type=?1 AND name=?2 AND tbl_name=?3");
+            Execution query(statement);
+            query.text(1, type);
+            query.text(2, name);
+            query.text(3, table);
+            if (!query.next() || !ddl::same_definition(query.string(0), expected))
+                throw DatabaseError("Missing or invalid SQLite definition for " + std::string(name));
+        }
+
+        void initialize_schema(sqlite3* db)
+        {
+            constexpr auto version = "PRAGMA user_version";
+            // Recheck after reserving the writer slot in case another opener
+            // just upgraded the file. Ordinary reopens only need a read view.
+            Transaction transaction(db, scalar(db, version) == 0 ? "BEGIN IMMEDIATE" : "BEGIN");
+            const auto current = scalar(db, version);
+            if (current != 0 && current != 1)
+                throw DatabaseError("Unsupported SQLite schema version " + std::to_string(current));
+            if (!current && !scalar(db, "SELECT EXISTS(SELECT 1 FROM sqlite_schema)"))
+                execute(db, original_schema);
+
+            validate_table(db, "checkpoints", checkpoints);
+            const std::span<const Column> layout = events;
+            validate_table(db, "events", current ? layout : layout.first(layout.size() - 1));
+            validate_index(db, "events_utc_ns", "utc_ns");
+            if (!current) {
+                execute(db, "ALTER TABLE events ADD COLUMN batch_id INTEGER NOT NULL DEFAULT 0 CHECK(batch_id>=0)");
+                execute(db, "CREATE INDEX events_batch_id ON events(batch_id)");
+                execute(db, create_state);
+                execute(db, "INSERT INTO database_state(id,last_batch_id) VALUES(1,0)");
+                execute(db, require_batch);
+                execute(db, "PRAGMA user_version=1");
+            }
+            validate_index(db, "events_batch_id", "batch_id");
+            validate_table(db, "database_state", state, Layout::rowid);
+            validate_definition(db, "table", "database_state", "database_state", create_state);
+            validate_definition(db, "trigger", "events_require_batch", "events", require_batch);
+            if (!scalar(db, R"(
+                SELECT (SELECT count(*) FROM database_state)=1 AND EXISTS(
+                    SELECT 1 FROM database_state WHERE id=1 AND last_batch_id>=0
+                      AND NOT EXISTS(SELECT 1 FROM events WHERE batch_id>last_batch_id)
+                      AND NOT EXISTS(SELECT 1 FROM events WHERE batch_id<0)
+                )
+            )"))
+                throw DatabaseError("Missing or inconsistent SQLite batch watermark");
+            transaction.commit();
+        }
 
         sqlite3_int64 checked_key(std::uint64_t value, const char* name)
         {
@@ -331,6 +477,8 @@ namespace logweaver::impl::daemon {
         Statement lookup;
         Statement insert;
         Statement advance;
+        Statement watermark;
+        Statement publish;
         Statement select_keys{nullptr, sqlite3_finalize};
         Statement delete_event{nullptr, sqlite3_finalize};
         std::unique_ptr<CleanupBatch> batch;
@@ -343,7 +491,9 @@ namespace logweaver::impl::daemon {
               progress(prepare(db.get(), relevant_checkpoints)),
               maximum(prepare(db.get(), counter_floor)),
               lookup(prepare(db.get(), "SELECT record_crc FROM events WHERE storage_id=? AND counter=?")),
-              insert(prepare(db.get(), insert_event)), advance(prepare(db.get(), advance_checkpoint))
+              insert(prepare(db.get(), insert_event)), advance(prepare(db.get(), advance_checkpoint)),
+              watermark(prepare(db.get(), read_batch)),
+              publish(prepare(db.get(), "UPDATE database_state SET last_batch_id=? WHERE id=1 AND last_batch_id=?"))
         {
             if (settings.retention_days) {
                 select_keys = prepare(db.get(), retention::select_keys);
@@ -366,7 +516,7 @@ namespace logweaver::impl::daemon {
             return cutoff_ns;
         }
 
-        bool append(Uuid id, sqlite3_int64 ring, sqlite3_int64 received, const Record& record)
+        bool append(Uuid id, sqlite3_int64 ring, sqlite3_int64 received, const Record& record, batch_id_t batch_id)
         {
             const Event event(record, received);
             Execution row(insert);
@@ -388,6 +538,7 @@ namespace logweaver::impl::daemon {
             row.text(15, record.format());
             row.blob(16, record.blob());
             row.number(17, record.crc());
+            row.number(18, batch_id);
             row.run();
             return sqlite3_changes(db.get()) != 0;
         }
@@ -406,6 +557,16 @@ namespace logweaver::impl::daemon {
 
     SQLiteDatabase::~SQLiteDatabase() = default;
 
+    batch_id_t SQLiteDatabase::last_batch_id()
+    {
+        Execution query(impl_->watermark);
+        if (!query.next())
+            throw DatabaseError("Missing SQLite batch watermark");
+        const auto value = query.integer(0);
+        if (value < 0)
+            throw DatabaseError("Invalid SQLite batch watermark");
+        return value;
+    }
 
     Checkpoint SQLiteDatabase::checkpoint(Uuid id, std::size_t ring)
     {
@@ -446,6 +607,9 @@ namespace logweaver::impl::daemon {
         const auto index = checked_key(ring, "ring");
         const auto received = reception_time();
         Transaction transaction(impl_->db.get(), "BEGIN IMMEDIATE");
+        const auto previous = last_batch_id();
+        const batch_id_t candidate = previous == integer_max ? 0 : previous + 1;
+        bool inserted{};
         CheckpointCrcs evidence;
         counter_t committed{};
         {
@@ -479,12 +643,16 @@ namespace logweaver::impl::daemon {
             const auto exact = restored.find(counter);
             const auto current = evidence.find(counter);
             const bool fresh = counter > committed && !exact && !current;
-            if (fresh && impl_->append(id, index, received, record))
+            if (fresh && candidate && impl_->append(id, index, received, record, candidate)) {
+                inserted = true;
                 continue;
+            }
 
-            // Only a retry, an exact checkpoint or an INSERT conflict
-            // needs a row lookup. A committed prefix may have expired.
+            // At exhaustion a key from another ring may still be a retry
+            // or collision. Resolve it before rejecting a new identity.
             const auto original = current ? current : event_crc(id, counter);
+            if (!original && fresh && !candidate)
+                throw DatabaseError("SQLite ingestion batch identifiers exhausted");
             if (!original && fresh)
                 throw ConsistencyError("Missing SQLite identity counter=" + std::to_string(counter));
             if (original && exact && *original != *exact)
@@ -497,6 +665,14 @@ namespace logweaver::impl::daemon {
             }
         }
 
+        if (inserted) {
+            Execution update(impl_->publish);
+            update.number(1, candidate);
+            update.number(2, previous);
+            update.run();
+            if (sqlite3_changes(impl_->db.get()) != 1)
+                throw DatabaseError("SQLite batch watermark update failed");
+        }
         if (snapshot.cursor().counter > committed) {
             Execution update(impl_->advance);
             update.uuid(id);

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "sql.hpp"
 #include "../../src/daemon/sqlitedatabase.hpp"
+#include "../../src/daemon/sqlitedefinition.hpp"
 #include "../../src/daemon/sqliteretention.hpp"
 #include "../../src/daemon/collector.hpp"
 #include "../../src/platform/clock.hpp"
@@ -11,6 +12,7 @@
 
 #include <array>
 #include <chrono>
+#include <fstream>
 #include <iterator>
 #include <limits>
 #include <string>
@@ -56,6 +58,39 @@ namespace logweaver::impl::daemon {
                     fs::remove_all(root);
             }
 
+            static constexpr auto legacy_insert = R"(
+                INSERT INTO events(storage_id,counter,record_crc,ring,received_ns,time_base,monotonic_ns,
+                                   utc_ns,hostname,process,pid,tid,severity,tag,message,format,blob)
+                VALUES(X'0123456789ABCDEFFEDCBA9876543210',10,123,4,1234,100,7,107,
+                       'host','app',1,2,3,'tag',CAST(X'610062' AS TEXT),'binary',X'00FF')
+                ON CONFLICT(storage_id,counter) DO NOTHING
+            )";
+
+            void legacy_database()
+            {
+                ASSERT_TRUE(fs::create_directory(directory));
+                ASSERT_TRUE(std::ofstream(path).good());
+                Sql sql(path);
+                sql.exec(R"(
+                    CREATE TABLE checkpoints (
+                        storage_id BLOB NOT NULL, ring INTEGER NOT NULL, counter INTEGER NOT NULL,
+                        record_crc INTEGER NOT NULL, PRIMARY KEY(storage_id,ring)
+                    ) STRICT, WITHOUT ROWID;
+                    CREATE TABLE events (
+                        storage_id BLOB NOT NULL, counter INTEGER NOT NULL, record_crc INTEGER NOT NULL,
+                        ring INTEGER NOT NULL, received_ns INTEGER NOT NULL, time_base INTEGER NOT NULL,
+                        monotonic_ns INTEGER NOT NULL, utc_ns INTEGER NOT NULL, hostname TEXT NOT NULL,
+                        process TEXT NOT NULL, pid INTEGER NOT NULL, tid INTEGER NOT NULL, severity INTEGER NOT NULL,
+                        tag TEXT NOT NULL, message TEXT NOT NULL, format TEXT NOT NULL, blob BLOB NOT NULL,
+                        PRIMARY KEY(storage_id,counter)
+                    ) STRICT, WITHOUT ROWID;
+                    CREATE INDEX events_utc_ns ON events(utc_ns);
+                )");
+                sql.exec(legacy_insert);
+                sql.exec("UPDATE events SET counter=9;"
+                         "INSERT INTO checkpoints SELECT storage_id,ring,counter,record_crc FROM events");
+            }
+
             RingSnapshot snapshot(std::initializer_list<LogEntry> entries, counter_t previous = 0)
             {
                 constexpr std::array<std::uint64_t, 1> sizes{8192};
@@ -80,6 +115,7 @@ namespace logweaver::impl::daemon {
     {
         SQLiteDatabase db(directory);
         EXPECT_EQ(db.checkpoint(id, 0), Checkpoint{});
+        EXPECT_EQ(db.last_batch_id(), 0);
         db.store(id, 0, snapshot({}));
         EXPECT_TRUE(fs::exists(path));
         Sql sql(path);
@@ -87,9 +123,481 @@ namespace logweaver::impl::daemon {
         EXPECT_EQ(sql.integer("SELECT count(*) FROM checkpoints"), 0);
         EXPECT_EQ(sql.scalar("SELECT group_concat(name) FROM "
                              "(SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name)"),
-                  "checkpoints,events");
+                  "checkpoints,database_state,events");
+        EXPECT_EQ(db.last_batch_id(), 0);
+        EXPECT_EQ(sql.integer("SELECT last_batch_id FROM database_state WHERE id=1"), 0);
+        EXPECT_EQ(sql.integer("PRAGMA user_version"), 1);
+        EXPECT_EQ(sql.scalar("SELECT name FROM pragma_index_info('events_batch_id')"), "batch_id");
         EXPECT_FALSE(db.event_crc(id, 1));
         EXPECT_EQ(db.maximum_counter(id), 0u);
+    }
+
+
+    TEST_F(SQLiteTest, BatchesAdvanceOnlyForNewRowsAcrossRetriesAndReopen)
+    {
+        {
+            SQLiteDatabase db(directory);
+            const auto first = snapshot({{}, {}, {}});
+            db.store(id, 0, first);
+            Sql sql(path);
+            EXPECT_EQ(db.last_batch_id(), 1);
+            EXPECT_EQ(db.checkpoint(id, 0), (Checkpoint{3, first.back().crc()}));
+            EXPECT_EQ(sql.integer("SELECT count(*) FROM events WHERE batch_id=1"), 3);
+            db.store(id, 0, first);
+            db.store(id, 2, first);
+            db.store(id, 0, snapshot({}));
+            EXPECT_EQ(sql.counters(), "1,2,3");
+            EXPECT_EQ(db.checkpoint(id, 2).counter, 3u);
+            EXPECT_EQ(db.last_batch_id(), 1);
+            db.store(id, 0, snapshot({{}, {}, {}, {}, {}}));
+            EXPECT_EQ(db.last_batch_id(), 2);
+            EXPECT_EQ(sql.scalar("SELECT group_concat(batch_id) FROM "
+                                 "(SELECT batch_id FROM events ORDER BY counter)"), "1,1,1,2,2");
+        }
+        SQLiteDatabase reopened(directory);
+        EXPECT_EQ(reopened.last_batch_id(), 2);
+        reopened.store(id, 0, snapshot({{}}, 5));
+        EXPECT_EQ(reopened.last_batch_id(), 3);
+        EXPECT_EQ(Sql(path).integer("SELECT batch_id FROM events WHERE counter=6"), 3);
+    }
+
+
+    TEST_F(SQLiteTest, IndependentConnectionsPublishInterleavedSourcesInCommitOrder)
+    {
+        SQLiteDatabase a(directory);
+        SQLiteDatabase b(directory);
+        a.store(id, 1, snapshot({{.time_base = 900}}, 90));
+        EXPECT_EQ(b.last_batch_id(), 1);
+        b.store(other, 2, snapshot({{.time_base = 300}, {.time_base = 200}}, 5));
+        EXPECT_EQ(a.last_batch_id(), 2);
+        a.store(id, 3, snapshot({{.time_base = 100}}, 2));
+        b.store(other, 2, snapshot({{.time_base = 50}}, 7));
+        EXPECT_EQ(a.last_batch_id(), 4);
+        EXPECT_EQ(b.last_batch_id(), 4);
+        EXPECT_EQ(a.maximum_counter(id), 91u);
+        EXPECT_EQ(b.maximum_counter(other), 8u);
+
+        Sql sql(path);
+        EXPECT_EQ(sql.scalar("SELECT group_concat(counter || '/' || batch_id) FROM "
+                             "(SELECT counter,batch_id FROM events ORDER BY batch_id,counter)"),
+                  "91/1,6/2,7/2,3/3,8/4");
+        EXPECT_EQ(sql.scalar("SELECT group_concat(counter) FROM (SELECT counter FROM events "
+                             "WHERE batch_id>1 AND batch_id<=3 ORDER BY batch_id,counter)"), "6,7,3");
+        const auto plan = sql.plan("SELECT message FROM events WHERE batch_id>?1 AND batch_id<=?2");
+        EXPECT_NE(plan.find("events_batch_id"), plan.npos) << plan;
+    }
+
+
+    TEST_F(SQLiteTest, SameOriginalRecordsCanBelongToDifferentBatches)
+    {
+        SQLiteDatabase a(directory);
+        SQLiteDatabase b(root / "second");
+        const auto one = snapshot({{.message = "one"}});
+        const auto crc = one.front().crc();
+        a.store(id, 1, one);
+        b.store(other, 0, snapshot({{.message = "two"}}));
+        b.store(id, 1, snapshot({{.message = "one"}}));
+        a.store(other, 0, snapshot({{.message = "two"}}));
+        EXPECT_EQ(a.event_crc(id, 1), crc);
+        EXPECT_EQ(b.event_crc(id, 1), crc);
+        EXPECT_EQ(a.event_crc(other, 1), b.event_crc(other, 1));
+        constexpr auto order = "SELECT group_concat(message) FROM (SELECT message FROM events ORDER BY batch_id)";
+        EXPECT_EQ(Sql(path).scalar(order), "one,two");
+        EXPECT_EQ(Sql(root / "second" / "logweaver.db").scalar(order), "two,one");
+    }
+
+
+    TEST_F(SQLiteTest, ExpiredBatchesNeverReleaseTheirIdentifiers)
+    {
+        {
+            SQLiteDatabase db(directory, {.retention_days = 1});
+            db.store(id, 1, snapshot({{}, {}}));
+            db.store(id, 1, snapshot({{}}, 2));
+            EXPECT_FALSE(db.maintain());
+            EXPECT_TRUE(Sql(path).counters().empty());
+            EXPECT_EQ(db.last_batch_id(), 2);
+            db.store(id, 1, snapshot({{}, {}, {}}));
+            EXPECT_EQ(db.last_batch_id(), 2);
+            EXPECT_EQ(db.checkpoint(id, 1).counter, 3u);
+        }
+        SQLiteDatabase db(directory, {.retention_days = 1});
+        EXPECT_EQ(db.last_batch_id(), 2);
+        db.store(id, 1, snapshot({{}, {.time_base = limit}}, 3));
+        EXPECT_FALSE(db.maintain());
+        EXPECT_EQ(db.last_batch_id(), 3);
+        EXPECT_EQ(Sql(path).counters(), "5");
+        EXPECT_EQ(Sql(path).integer("SELECT batch_id FROM events WHERE counter=5"), 3);
+        EXPECT_EQ(Sql(path).integer("SELECT count(*) FROM events WHERE batch_id>1 AND batch_id<=3"), 1);
+    }
+
+
+    TEST_F(SQLiteTest, DeclinedWatermarkUpdateRollsBackNewRowsButAllowsDuplicateProgress)
+    {
+        SQLiteDatabase db(directory);
+        const auto first = snapshot({{}, {}});
+        db.store(id, 0, first);
+        Sql sql(path);
+        sql.exec("CREATE TRIGGER decline BEFORE UPDATE ON database_state BEGIN SELECT RAISE(IGNORE); END");
+        db.store(id, 1, first);
+        EXPECT_EQ(db.checkpoint(id, 1), db.checkpoint(id, 0));
+        const auto saved = db.checkpoint(id, 0);
+        const auto next = snapshot({{}, {}}, 2);
+        EXPECT_THROW(db.store(id, 0, next), DatabaseError);
+        EXPECT_EQ(sql.counters(), "1,2");
+        EXPECT_EQ(db.last_batch_id(), 1);
+        EXPECT_EQ(db.checkpoint(id, 0), saved);
+        sql.exec("DROP TRIGGER decline");
+        db.store(id, 0, next);
+        EXPECT_EQ(db.last_batch_id(), 2);
+        EXPECT_EQ(sql.integer("SELECT count(*) FROM events WHERE batch_id=2"), 2);
+    }
+
+
+    TEST_F(SQLiteTest, ExhaustionAllowsRetriesAndCheckpointOnlyProgress)
+    {
+        SQLiteDatabase db(directory);
+        Sql sql(path);
+        sql.exec("UPDATE database_state SET last_batch_id=9223372036854775806");
+        const auto records = snapshot({{}, {}});
+        db.store(id, 0, records);
+        EXPECT_EQ(db.last_batch_id(), std::numeric_limits<batch_id_t>::max());
+        EXPECT_EQ(sql.integer("SELECT count(*) FROM events WHERE batch_id=9223372036854775807"), 2);
+        db.store(id, 0, records);
+        db.store(id, 1, records);
+        EXPECT_EQ(db.checkpoint(id, 1), db.checkpoint(id, 0));
+        EXPECT_EQ(db.store(id, 2, snapshot({{.message = "collision"}})).collisions, 1u);
+        const auto saved = db.checkpoint(id, 0);
+        EXPECT_THROW(db.store(id, 0, snapshot({{}, {}, {}})), DatabaseError);
+        EXPECT_EQ(db.checkpoint(id, 0), saved);
+        EXPECT_EQ(sql.counters(), "1,2");
+        EXPECT_EQ(db.last_batch_id(), std::numeric_limits<batch_id_t>::max());
+    }
+
+
+    TEST_F(SQLiteTest, LegacyUpgradePreservesRowsAndBlocksUnnumberedWriters)
+    {
+        legacy_database();
+        Sql sql(path);
+        {
+            SQLiteDatabase db(directory);
+            EXPECT_EQ(db.last_batch_id(), 0);
+            EXPECT_EQ(db.checkpoint(id, 4), (Checkpoint{9, 123}));
+            EXPECT_EQ(db.event_crc(id, 9), 123u);
+            EXPECT_EQ(sql.integer("SELECT count(*) FROM events WHERE batch_id=0 AND counter=9 AND ring=4 "
+                                  "AND received_ns=1234 AND time_base=100 AND monotonic_ns=7 AND utc_ns=107 "
+                                  "AND hostname='host' AND process='app' AND pid=1 AND tid=2 AND severity=3 "
+                                  "AND tag='tag' AND hex(message)='610062' AND format='binary' AND hex(blob)='00FF'"), 1);
+            EXPECT_EQ(sql.scalar("SELECT name FROM pragma_index_info('events_utc_ns')"), "utc_ns");
+            EXPECT_THROW(sql.exec(legacy_insert), std::runtime_error);
+            EXPECT_THROW(sql.exec("INSERT INTO events SELECT storage_id,11,record_crc,ring,received_ns,"
+                                  "time_base,monotonic_ns,utc_ns,hostname,process,pid,tid,severity,tag,"
+                                  "message,format,blob,0 FROM events"), std::runtime_error);
+            db.store(id, 4, snapshot({{}}, 9));
+            EXPECT_EQ(db.last_batch_id(), 1);
+        }
+        SQLiteDatabase reopened(directory);
+        EXPECT_EQ(reopened.last_batch_id(), 1);
+        EXPECT_EQ(sql.integer("SELECT batch_id FROM events WHERE counter=9"), 0);
+        EXPECT_EQ(sql.integer("SELECT batch_id FROM events WHERE counter=10"), 1);
+        EXPECT_EQ(sql.counters(), "9,10");
+    }
+
+
+    TEST_F(SQLiteTest, FailedUpgradeRollsBackColumnIndexAndState)
+    {
+        legacy_database();
+        Sql sql(path);
+        // Reserve the trigger name so the last DDL statement fails.
+        sql.exec("CREATE TRIGGER events_require_batch AFTER DELETE ON events BEGIN SELECT 1; END");
+        EXPECT_THROW((SQLiteDatabase{directory}), DatabaseError);
+        EXPECT_EQ(sql.integer("PRAGMA user_version"), 0);
+        EXPECT_EQ(sql.integer("SELECT count(*) FROM pragma_table_info('events') WHERE name='batch_id'"), 0);
+        EXPECT_EQ(sql.integer("SELECT count(*) FROM sqlite_schema WHERE name IN "
+                              "('events_batch_id','database_state')"), 0);
+        EXPECT_EQ(sql.counters(), "9");
+        sql.exec("DROP TRIGGER events_require_batch");
+        SQLiteDatabase upgraded(directory);
+        EXPECT_EQ(upgraded.last_batch_id(), 0);
+        EXPECT_EQ(upgraded.checkpoint(id, 4), (Checkpoint{9, 123}));
+    }
+
+
+    TEST_F(SQLiteTest, ReopenRejectsInconsistentOrUnsupportedLayouts)
+    {
+        unsigned index{};
+        for (const auto* change : {
+                "PRAGMA user_version=99", "PRAGMA user_version=0", "DROP INDEX events_batch_id",
+                "DROP TRIGGER events_require_batch", "ALTER TABLE events DROP COLUMN process",
+                "DROP INDEX events_batch_id; CREATE INDEX events_batch_id ON events(received_ns)",
+                "DROP TRIGGER events_require_batch; CREATE TRIGGER events_require_batch "
+                "BEFORE INSERT ON events BEGIN SELECT 1; END",
+                "DROP TABLE database_state", "DELETE FROM database_state",
+                "UPDATE database_state SET last_batch_id=0"}) {
+            SCOPED_TRACE(change);
+            const auto folder = directory / std::to_string(++index);
+            {
+                SQLiteDatabase db(folder);
+                db.store(id, 0, snapshot({{}}));
+            }
+            Sql sql(folder / "logweaver.db");
+            sql.exec(change);
+            EXPECT_THROW((SQLiteDatabase{folder}), DatabaseError);
+        }
+    }
+
+
+    TEST_F(SQLiteTest, OriginalVersionOneReopensWhileWriterHasUncommittedChanges)
+    {
+        Checkpoint saved;
+        {
+            SQLiteDatabase db(directory);
+            db.store(id, 4, snapshot({{.message = "one"}, {.message = "two"}}));
+            saved = db.checkpoint(id, 4);
+        }
+        Sql writer(path);
+        EXPECT_EQ(writer.integer("SELECT [notnull] FROM pragma_table_xinfo('database_state') WHERE name='id'"), 0);
+        writer.exec("BEGIN IMMEDIATE; UPDATE database_state SET last_batch_id=7");
+        SQLiteDatabase reopened(directory);
+        EXPECT_EQ(reopened.last_batch_id(), 1);
+        EXPECT_EQ(reopened.checkpoint(id, 4), saved);
+        EXPECT_EQ(reopened.event_crc(id, 2), saved.record_crc);
+        writer.exec("ROLLBACK");
+        EXPECT_EQ(writer.scalar("SELECT group_concat(message) FROM (SELECT message FROM events ORDER BY counter)"),
+                  "one,two");
+        EXPECT_EQ(writer.integer("SELECT count(*) FROM events WHERE batch_id=1"), 2);
+        EXPECT_EQ(writer.integer("PRAGMA user_version"), 1);
+    }
+
+
+    TEST_F(SQLiteTest, EquivalentStateAndGuardFormattingReopens)
+    {
+        SQLiteDatabase{directory};
+        Sql sql(path);
+        struct Definitions { const char* state; const char* guard; };
+        const Definitions variants[]{
+            {"CREATE TABLE database_state ( id   INTEGER  PRIMARY KEY CHECK ( id =  1 ) , "
+             "last_batch_id INTEGER  NOT NULL CHECK ( last_batch_id >=  0 ) ) STRICT",
+             "CREATE TRIGGER events_require_batch BEFORE INSERT ON events WHEN NEW . batch_id <= 0 "
+             "BEGIN SELECT RAISE ( ABORT , 'A positive batch_id is required' ) ; END"},
+            {"CREATE TABLE database_state(id INTEGER PRIMARY KEY CHECK(id=1),"
+             "last_batch_id INTEGER NOT NULL CHECK(last_batch_id>=0))STRICT",
+             "CREATE TRIGGER events_require_batch BEFORE INSERT ON events WHEN NEW.batch_id<=0 "
+             "BEGIN SELECT RAISE(ABORT,'A positive batch_id is required');END"},
+            {R"(create table database_state(
+                    id integer Primary Key check(
+                        id=1),
+
+                    last_batch_id integer not null
+                        CHECK(last_batch_id >= 0)
+                ) strict)",
+             R"(Create Trigger events_require_batch
+                  before insert on events
+                  when new.batch_id<=0
+                begin
+                    select Raise(abort,
+                        'A positive batch_id is required');
+                end)"},
+            {R"(CREATE TABLE database_state(
+                  id INTEGER PRIMARY/**/KEY CHECK(id /* singleton */ =1), -- version 1
+                  last_batch_id INTEGER NOT NULL CHECK(last_batch_id>=/* floor */0)) STRICT)",
+             R"(CREATE TRIGGER events_require_batch BEFORE/* timing */INSERT ON events
+                  WHEN NEW.batch_id <= 0 -- guard
+                  BEGIN SELECT RAISE(ABORT, /* message */ 'A positive batch_id is required'); END)"}
+        };
+        for (const auto& variant : variants) {
+            SCOPED_TRACE(variant.state);
+            sql.exec("DROP TABLE database_state; DROP TRIGGER events_require_batch");
+            sql.exec(variant.state);
+            sql.exec("INSERT INTO database_state VALUES(1,0)");
+            sql.exec(variant.guard);
+            SQLiteDatabase reopened(directory);
+            EXPECT_EQ(reopened.last_batch_id(), 0);
+            EXPECT_THROW(sql.exec(legacy_insert), std::runtime_error);
+            EXPECT_TRUE(sql.counters().empty());
+        }
+    }
+
+
+    TEST_F(SQLiteTest, StateConstraintsAreRequiredEvenForPlausibleRows)
+    {
+        SQLiteDatabase{directory};
+        Sql sql(path);
+        for (const auto* columns : {
+                "id INTEGER PRIMARY KEY, last_batch_id INTEGER NOT NULL CHECK(last_batch_id>=0)",
+                "id INTEGER PRIMARY KEY CHECK(id=2), last_batch_id INTEGER NOT NULL CHECK(last_batch_id>=0)",
+                "id INTEGER PRIMARY KEY CHECK(id>=1), last_batch_id INTEGER NOT NULL CHECK(last_batch_id>=0)",
+                "id INTEGER PRIMARY KEY CHECK(id=1), last_batch_id INTEGER NOT NULL",
+                "id INTEGER PRIMARY KEY CHECK(id=1), last_batch_id INTEGER NOT NULL CHECK(last_batch_id>=-1)",
+                "id INTEGER PRIMARY KEY CHECK(id=1), last_batch_id INTEGER NOT NULL CHECK(last_batch_id<=0)",
+                "id INTEGER PRIMARY KEY CHECK(id=1), last_batch_id INTEGER NOT NULL /* CHECK(last_batch_id>=0) */"}) {
+            SCOPED_TRACE(columns);
+            sql.exec(("DROP TABLE database_state; CREATE TABLE database_state(" +
+                      std::string(columns) + ") STRICT").c_str());
+            sql.exec(std::string_view(columns).find("id=2") != std::string_view::npos
+                     ? "INSERT INTO database_state VALUES(2,0)" : "INSERT INTO database_state VALUES(1,0)");
+            EXPECT_THROW((SQLiteDatabase{directory}), DatabaseError);
+        }
+    }
+
+
+    TEST_F(SQLiteTest, StateLayoutMustMatchTheStrictRowidTable)
+    {
+        SQLiteDatabase{directory};
+        Sql sql(path);
+        for (const auto* layout : {
+                "(id INTEGER PRIMARY KEY, last_batch_id INTEGER NOT NULL)",
+                "(id INTEGER PRIMARY KEY, last_batch_id INTEGER NOT NULL) STRICT, WITHOUT ROWID",
+                "(id INT PRIMARY KEY, last_batch_id INTEGER NOT NULL) STRICT",
+                "(id INTEGER NOT NULL, last_batch_id INTEGER PRIMARY KEY) STRICT",
+                "(id INTEGER PRIMARY KEY, last_batch_id INTEGER) STRICT",
+                "(id INTEGER PRIMARY KEY, last_batch_id INTEGER NOT NULL DEFAULT 0) STRICT",
+                "(id INTEGER PRIMARY KEY, last_batch_id TEXT NOT NULL) STRICT",
+                "(id INTEGER PRIMARY KEY, wrong_name INTEGER NOT NULL) STRICT",
+                "(id INTEGER PRIMARY KEY, last_batch_id INTEGER NOT NULL, extra INTEGER) STRICT"}) {
+            SCOPED_TRACE(layout);
+            sql.exec(("DROP TABLE database_state; CREATE TABLE database_state" + std::string(layout)).c_str());
+            sql.exec(std::string_view(layout).find("wrong_name") != std::string_view::npos
+                     ? "INSERT INTO database_state VALUES(1,0)"
+                     : "INSERT INTO database_state(id,last_batch_id) VALUES(1,0)");
+            EXPECT_THROW((SQLiteDatabase{directory}), DatabaseError);
+        }
+    }
+
+
+    TEST_F(SQLiteTest, GuardMustRejectUnnumberedEventInserts)
+    {
+        SQLiteDatabase{directory};
+        Sql sql(path);
+        sql.exec("CREATE TABLE other_events(batch_id INTEGER)");
+        constexpr auto abort = " BEGIN SELECT RAISE(ABORT,'A positive batch_id is required'); END";
+        struct Guard { const char* condition; const char* body; };
+        const Guard guards[]{
+            {"BEFORE INSERT ON events", " BEGIN SELECT 1; END"},
+            {"BEFORE INSERT ON other_events WHEN NEW.batch_id<=0", abort},
+            {"AFTER INSERT ON events WHEN NEW.batch_id<=0", abort},
+            {"BEFORE UPDATE ON events WHEN NEW.batch_id<=0", abort},
+            {"BEFORE INSERT ON events WHEN NEW.batch_id<0", abort},
+            {"BEFORE INSERT ON events WHEN NEW.batch_id<=1", abort},
+            {"BEFORE INSERT ON events WHEN NEW.batch_id<=0", " BEGIN SELECT RAISE(IGNORE); END"},
+            {"BEFORE INSERT ON events WHEN NEW.batch_id<=0",
+             " BEGIN SELECT RAISE(ABORT,'A positive  batch_id is required'); END"}
+        };
+        for (const auto& guard : guards) {
+            const auto program = std::string(guard.condition) + guard.body;
+            SCOPED_TRACE(program);
+            sql.exec(("DROP TRIGGER events_require_batch; CREATE TRIGGER events_require_batch " + program).c_str());
+            EXPECT_THROW((SQLiteDatabase{directory}), DatabaseError);
+        }
+    }
+
+
+    TEST_F(SQLiteTest, ReformattedDefinitionsPreserveHistoryAndContinueNumbering)
+    {
+        legacy_database();
+        Checkpoint saved;
+        {
+            SQLiteDatabase db(directory);
+            db.store(id, 4, snapshot({{.message = "one"}, {.message = "two", .blob = as_blob("data")}}, 9));
+            db.store(id, 4, snapshot({{.message = "three"}}, 11));
+            saved = db.checkpoint(id, 4);
+        }
+        Sql sql(path);
+        constexpr auto contents = R"(
+            SELECT group_concat(row_data) FROM (
+                SELECT hex(storage_id)||':'||counter||':'||record_crc||':'||hex(message)||':'||hex(blob)||':'||batch_id
+                AS row_data FROM events ORDER BY counter
+            )
+        )";
+        const auto before = sql.scalar(contents);
+        sql.exec(R"(
+            BEGIN;
+            CREATE TEMP TABLE saved AS SELECT * FROM database_state;
+            DROP TABLE database_state;
+            CREATE TABLE database_state(id INTEGER PRIMARY KEY CHECK(id=1),
+                last_batch_id INTEGER NOT NULL CHECK(last_batch_id>=0)) STRICT;
+            INSERT INTO database_state SELECT * FROM saved;
+            DROP TRIGGER events_require_batch;
+            CREATE TRIGGER events_require_batch before insert on events when NEW.batch_id<=0
+            begin select raise(abort,'A positive batch_id is required'); end;
+            COMMIT;
+        )");
+        const auto revision = sql.integer("PRAGMA data_version");
+        SQLiteDatabase db(directory);
+        EXPECT_EQ(sql.integer("PRAGMA data_version"), revision);
+        EXPECT_EQ(sql.integer("PRAGMA user_version"), 1);
+        EXPECT_EQ(sql.scalar(contents), before);
+        EXPECT_EQ(sql.integer("SELECT batch_id FROM events WHERE counter=9"), 0);
+        EXPECT_EQ(db.checkpoint(id, 4), saved);
+        EXPECT_EQ(db.last_batch_id(), 2);
+        db.store(id, 4, snapshot({{.message = "next"}}, 12));
+        EXPECT_EQ(sql.integer("SELECT batch_id FROM events WHERE counter=13"), 3);
+        EXPECT_EQ(db.last_batch_id(), 3);
+    }
+
+
+    TEST_F(SQLiteTest, ExpectedDdlCanBeReformattedIndependently)
+    {
+        SQLiteDatabase{directory};
+        Sql sql(path);
+        const auto table = sql.scalar("SELECT sql FROM sqlite_schema WHERE name='database_state'");
+        const auto trigger = sql.scalar("SELECT sql FROM sqlite_schema WHERE name='events_require_batch'");
+        EXPECT_TRUE(ddl::same_definition(table,
+            "create table database_state(id INTEGER primary key check(id=1),"
+            "last_batch_id INTEGER not null check(last_batch_id>=0)) strict"));
+        EXPECT_TRUE(ddl::same_definition(trigger,
+            "create trigger events_require_batch before insert on events when new.batch_id<=0 "
+            "begin select raise(abort,/**/'A positive batch_id is required');end"));
+        EXPECT_TRUE(ddl::same_definition("SELECT 'it''s -- /*data*/'", "select/**/'it''s -- /*data*/'"));
+        EXPECT_FALSE(ddl::same_definition("SELECT 'A--b'", "SELECT 'a--b'"));
+        EXPECT_FALSE(ddl::same_definition("PRIMARYKEY", "PRIMARY/**/KEY"));
+        EXPECT_FALSE(ddl::same_definition("id=10", "id=1 0"));
+        EXPECT_FALSE(ddl::same_definition("x>=0", "x> =0"));
+        EXPECT_FALSE(ddl::same_definition("id=1 /*", "id=1"));
+    }
+
+
+    TEST(SQLiteDefinitionTest, OnlyOneFinalTerminatorIsOptional)
+    {
+        using ddl::same_definition;
+        constexpr auto plain = "CREATE TABLE t(id INTEGER)";
+        constexpr auto terminated = "CREATE TABLE t(id INTEGER);";
+        constexpr auto commented = "CREATE TABLE t(id INTEGER) /* before */ \n; -- after\n /* end */ ";
+        EXPECT_TRUE(same_definition(plain, terminated));
+        EXPECT_TRUE(same_definition(terminated, plain));
+        EXPECT_TRUE(same_definition(plain, commented));
+        EXPECT_TRUE(same_definition(commented, plain));
+        EXPECT_TRUE(same_definition(commented, terminated));
+        for (const auto* repeated : {"CREATE TABLE t(id INTEGER);;", "CREATE TABLE t(id INTEGER); /* gap */ ;"}) {
+            for (const auto* single_or_none : {plain, terminated}) {
+                EXPECT_FALSE(same_definition(single_or_none, repeated));
+                EXPECT_FALSE(same_definition(repeated, single_or_none));
+            }
+        }
+        EXPECT_FALSE(same_definition(plain, "CREATE TABLE t(id INTEGER); SELECT 1"));
+        EXPECT_FALSE(same_definition(plain, "CREATE TABLE t(id INTEGER); /* incomplete"));
+        EXPECT_FALSE(same_definition("SELECT 'a;b'", "SELECT 'ab';"));
+        EXPECT_TRUE(same_definition("SELECT 'a;b'", "SELECT 'a;b';"));
+    }
+
+
+    TEST_F(SQLiteTest, CatalogDefinitionsAcceptOptionalTerminator)
+    {
+        SQLiteDatabase{directory};
+        Sql sql(path);
+        const auto table = sql.scalar("SELECT sql FROM sqlite_schema WHERE name='database_state'");
+        const auto trigger = sql.scalar("SELECT sql FROM sqlite_schema WHERE name='events_require_batch'");
+        constexpr auto state_ddl = "CREATE TABLE database_state(id INTEGER PRIMARY KEY CHECK(id=1),"
+                                   "last_batch_id INTEGER NOT NULL CHECK(last_batch_id>=0)) STRICT;";
+        constexpr auto guard_ddl = "CREATE TRIGGER events_require_batch BEFORE INSERT ON events "
+                                   "WHEN NEW.batch_id<=0 BEGIN SELECT RAISE(ABORT,'A positive batch_id is required'); END;";
+        EXPECT_TRUE(ddl::same_definition(table, state_ddl));
+        EXPECT_TRUE(ddl::same_definition(trigger, guard_ddl));
+        EXPECT_TRUE(ddl::same_definition(guard_ddl, trigger));
+
+        std::string missing_internal = guard_ddl;
+        missing_internal.erase(missing_internal.find(';'), 1);
+        EXPECT_FALSE(ddl::same_definition(trigger, missing_internal));
+        EXPECT_FALSE(ddl::same_definition(missing_internal, guard_ddl));
     }
 
 
@@ -147,7 +655,7 @@ namespace logweaver::impl::daemon {
         EXPECT_EQ(file.integer("SELECT tid FROM events WHERE counter=1"), limit - 1);
         EXPECT_EQ(file.integer("SELECT ring FROM events WHERE counter=1"), 3);
         EXPECT_EQ(file.integer("SELECT count(*) FROM pragma_table_info('events') "
-                               "WHERE type='INTEGER' AND [notnull]=1"), 10);
+                               "WHERE type='INTEGER' AND [notnull]=1"), 11);
         EXPECT_EQ(Sql(path).integer("SELECT count(*) FROM pragma_table_info('checkpoints') "
                                         "WHERE type='INTEGER' AND [notnull]=1"), 3);
         EXPECT_EQ(file.scalar("SELECT hostname FROM events WHERE counter=1"), "h\0ost"sv);
@@ -356,6 +864,8 @@ namespace logweaver::impl::daemon {
         }
         SQLiteDatabase reopened(directory);
         EXPECT_EQ(reopened.checkpoint(id, 0), (Checkpoint{3, crc}));
+        EXPECT_EQ(reopened.last_batch_id(), 1);
+        EXPECT_EQ(Sql(path).integer("SELECT count(*) FROM events WHERE batch_id=1"), 3);
         EXPECT_EQ(Sql(path).integer("SELECT record_crc FROM events WHERE counter=1"), records.front().crc());
         EXPECT_EQ(Sql(path).integer("SELECT record_crc FROM events WHERE counter=2 AND severity=0"),
                   (*std::next(records.begin())).crc());
@@ -404,6 +914,7 @@ namespace logweaver::impl::daemon {
         file.exec("CREATE TRIGGER fail BEFORE INSERT ON checkpoints BEGIN SELECT RAISE(ABORT,'fail'); END");
         EXPECT_THROW(db.store(id, 1, records), DatabaseError);
         EXPECT_EQ(file.counters(), "102,104");
+        EXPECT_EQ(db.last_batch_id(), 2);
         EXPECT_EQ(db.checkpoint(id, 1), Checkpoint{});
         file.exec("DROP TRIGGER fail");
         const StoreResult expected{2, 102, crc, (*std::next(records.begin())).crc()};
@@ -415,6 +926,9 @@ namespace logweaver::impl::daemon {
         EXPECT_EQ(retry.store(id, 1, snapshot({{}}, 101)).collisions, 1u);
         EXPECT_EQ(retry.checkpoint(id, 1), saved);
         EXPECT_EQ(file.counters(), "101,102,103,104,105");
+        EXPECT_EQ(retry.last_batch_id(), 3);
+        EXPECT_EQ(file.scalar("SELECT group_concat(batch_id) FROM "
+                              "(SELECT batch_id FROM events ORDER BY counter)"), "3,1,3,2,3");
         EXPECT_EQ(file.scalar("SELECT message FROM events WHERE ring=0 AND counter=102"), "old-102");
         EXPECT_EQ(file.scalar("SELECT message FROM events WHERE ring=0 AND counter=104"), "old-104");
         EXPECT_EQ(file.integer("SELECT count(*) FROM events WHERE ring=1"), 3);
@@ -428,6 +942,8 @@ namespace logweaver::impl::daemon {
         const auto saved = db.checkpoint(id, 0);
         const auto conflict = snapshot({{.message = "a"}, {.message = "b"}, {.message = "c"}});
         EXPECT_EQ(db.store(id, 1, conflict).collisions, 3u);
+        EXPECT_EQ(db.last_batch_id(), 1);
+        EXPECT_EQ(Sql(path).integer("SELECT count(*) FROM events WHERE batch_id=1"), 3);
         EXPECT_EQ(db.checkpoint(id, 1), saved);
         EXPECT_EQ(db.store(id, 1, conflict).collisions, 3u);
         EXPECT_EQ(Sql(path).integer("SELECT count(*) FROM events WHERE ring=0"), 3);
@@ -533,8 +1049,10 @@ namespace logweaver::impl::daemon {
         const auto batch = snapshot({{}, {.time_base = day}, {.time_base = maximum}});
         db.store(id, 1, batch);
         EXPECT_EQ(reader.integer("SELECT count(*) FROM checkpoints"), 0);
+        EXPECT_EQ(reader.integer("SELECT last_batch_id FROM database_state"), 0);
         EXPECT_EQ(reader.integer("SELECT count(*) FROM events"), 0);
         reader.exec("COMMIT");
+        EXPECT_EQ(reader.integer("SELECT last_batch_id FROM database_state"), 1);
         EXPECT_EQ(reader.counters(), "1,2,3");
         EXPECT_EQ(reader.integer("SELECT counter FROM checkpoints"), 3);
         EXPECT_EQ(reader.integer("SELECT record_crc FROM checkpoints"), batch.back().crc());
@@ -718,9 +1236,10 @@ namespace logweaver::impl::daemon {
         sql.exec(R"(
             WITH RECURSIVE seq(n) AS (VALUES(2) UNION ALL SELECT n+1 FROM seq WHERE n<10003)
             INSERT INTO events(storage_id, counter, record_crc, ring, received_ns, time_base, monotonic_ns,
-                               utc_ns, hostname, process, pid, tid, severity, tag, message, format, blob)
-            SELECT storage_id, n, 0, 0, 0, 10004-n, 0, 10004-n, '', '', 0, 0, 1, '', '', '', X''
+                               utc_ns, hostname, process, pid, tid, severity, tag, message, format, blob, batch_id)
+            SELECT storage_id, n, 0, 0, 0, 10004-n, 0, 10004-n, '', '', 0, 0, 1, '', '', '', X'', 2
             FROM events, seq WHERE counter=1;
+            UPDATE database_state SET last_batch_id=2;
             UPDATE checkpoints SET counter=10003, record_crc=0;
             CREATE TRIGGER interrupt BEFORE DELETE ON events WHEN OLD.counter=5002
             BEGIN SELECT RAISE(ABORT, 'interrupted'); END;
@@ -997,6 +1516,9 @@ namespace logweaver::impl::daemon {
         EXPECT_EQ(reopened.checkpoint(uuid, 0).counter, 3u);
         EXPECT_EQ(reopened.checkpoint(uuid, 1).counter, 2u);
         EXPECT_EQ(Sql(path).counters(), "1,2,3");
+        EXPECT_EQ(reopened.last_batch_id(), 3);
+        EXPECT_EQ(Sql(path).scalar("SELECT group_concat(batch_id) FROM "
+                                   "(SELECT batch_id FROM events ORDER BY counter)"), "2,1,3");
     }
 
 } // namespace logweaver::impl::daemon

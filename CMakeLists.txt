@@ -135,6 +135,7 @@ if(LOGWEAVER_BUILD_DAEMON)
             src/daemon/database.hpp
             src/daemon/sqlitedatabase.cpp
             src/daemon/sqlitedatabase.hpp
+            src/daemon/sqlitedefinition.hpp
             src/daemon/sqliteretention.hpp)
     add_executable(logweaverd
             src/daemon/main.cpp

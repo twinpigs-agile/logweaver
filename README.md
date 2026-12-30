@@ -285,7 +285,35 @@ configured directory. SQLite uses write-ahead logging (WAL) with
 `synchronous=FULL`. A separate reader can keep its view of the database
 while the daemon commits new events. SQLite manages the companion
 `-wal` and `-shm` files. Use the SQLite backup API for live backups.
-There is no migration from the previous layout.
+Before the first upgrade, stop **all** old writers and back up the database.
+The daemon upgrades the immediately preceding unversioned layout in one
+transaction. It adds the batch column, index, insertion guard and state row
+in place and sets `PRAGMA user_version` to 1. Allow time and disk space for
+index creation. If the upgrade fails, the prior layout remains usable.
+Other layouts and inconsistent batch state cause a database error.
+The daemon never reconstructs missing state from the remaining events.
+Older daemons omit the new column and their inserts fail after upgrade.
+
+### Version 1 compatibility
+
+Reopening version 1 validates the schema in a read transaction without
+trial writes. SQLite [table and column metadata](https://www.sqlite.org/pragma.html#pragma_table_xinfo)
+identify the strict tables in `main`, their rowid layout, column order,
+types, keys, nullability and defaults. The `database_state.id` integer
+primary key aliases the rowid. The other two tables use `WITHOUT ROWID`.
+Index metadata identifies the required UTC and batch indexes.
+
+The daemon also checks the [stored definitions](https://www.sqlite.org/schematab.html)
+of `database_state` and the `events_require_batch` trigger on `events`.
+The two CHECK expressions require `id = 1` and `last_batch_id >= 0`.
+The BEFORE INSERT trigger aborts unnumbered and nonpositive inserts.
+Spacing, indentation, line breaks, keyword capitalization and SQL comments
+between tokens may vary. A single final semicolon is optional. The semicolon
+inside the trigger body is required. Token boundaries, operators, numbers and quoted
+message text must match. Rewritten expressions, alternate identifier quoting
+and reordered constraints fall outside this compatibility guarantee.
+
+### Event persistence
 
 The daemon inserts each validated snapshot directly into `events` and
 updates its ring's checkpoint in the same transaction. A failed transaction
@@ -315,6 +343,39 @@ as zero. Representable source fields and the attachment are preserved.
 If the event time is invalid, the diagnostic uses `received_ns` for its UTC
 time. Every row carries the original record's `record_crc`, including
 replacement diagnostics. These numeric conversion diagnostics stay in SQLite.
+
+### Database-local ingestion order
+
+Use `(storage_id, counter)` for source identity, `utc_ns` for event time and
+`batch_id` for the order in which transactions added rows to **this database**.
+One collection pass can commit multiple ring snapshots. Each transaction
+that inserts rows assigns them one shared positive number, including any
+replacement diagnostics. Other databases can assign different numbers to
+the same events. The identifier has no effect on the source record or CRC.
+
+The singleton `database_state` row with `id = 1` holds `last_batch_id`.
+It starts at 0. The first insertion uses 1. Publication of the new rows,
+watermark and checkpoint is atomic. Empty input, retries without new rows,
+discarded collisions and checkpoint progress alone consume no number.
+After rollback the next successful insertion can use the same candidate.
+At 9,223,372,036,854,775,807 a new insertion fails without wrapping.
+
+Read the watermark and the interval in the same SQLite read transaction
+for a consistent view. Bind the previous boundary to `?1` and the observed
+watermark to `?2`. The non-unique `events_batch_id` index supports this query.
+
+```sql
+SELECT storage_id, counter, utc_ns, batch_id, message
+FROM events
+WHERE batch_id > ?1 AND batch_id <= ?2
+ORDER BY batch_id, storage_id, counter;
+```
+
+Historical rows upgraded from the old schema have `batch_id = 0`. Use a
+lower bound of -1 to include them in an initial read. The tie breakers
+above provide a stable display order within a batch. Retention can remove
+some or all rows of any batch without changing surviving assignments,
+the watermark or checkpoints. See [ADR 0006](docs/adr/0006-database-local-ingestion-batch-identifiers.md).
 
 ### Retention
 
