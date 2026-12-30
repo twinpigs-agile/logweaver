@@ -35,6 +35,7 @@ set(LOGWEAVER_PLATFORM_SOURCES
         src/ini.hpp
         src/platform/clock.hpp
         src/platform/mappedfile.hpp
+        src/platform/storageextent.hpp
         src/platform/namedmutex.hpp
         src/platform/mutexname.hpp
         src/platform/paths.hpp
@@ -126,6 +127,7 @@ if(LOGWEAVER_BUILD_DAEMON)
     set(LOGWEAVER_DAEMON_SOURCES
             src/daemon/collector.cpp
             src/daemon/collector.hpp
+            src/daemon/diagnostics.hpp
             src/daemon/daemonconfig.cpp
             src/daemon/daemonconfig.hpp
             src/daemon/database.cpp

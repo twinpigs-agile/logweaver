@@ -58,8 +58,9 @@ enum {
    either API in the child before a successful exec. */
 LOGWEAVER_API logweaver_status_t logweaver_initialize(void) LOGWEAVER_NOEXCEPT;
 
-/* Lengths are bytes. Each pointer must be readable for the indicated length
-   until return and may be NULL for zero length. No terminators are required. */
+/* Lengths are bytes. Keep each range readable and unchanged until return.
+   NULL is allowed for zero length. No terminators are required. Internal
+   diagnostics are best effort and local only. Check the returned status. */
 LOGWEAVER_API logweaver_status_t logweaver_write(
     logweaver_severity_t severity,
     const char* tag, size_t tag_size,

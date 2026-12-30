@@ -42,6 +42,46 @@ borrow mapped bytes and must stay inside the guard. For longer processing,
 use `copy_after` or `snapshot_after` under the guard and process the copy afterwards.
 Do not reinitialize a live collection through the guard.
 
+## Local windows and borrowed views
+
+The [memory model](../../docs/adr/0003-supported-memory-model.md) applies to
+both 32-bit and 64-bit applications. For n rings, count both copies of the
+fixed headers and n descriptors, plus the sum of all configured ring sizes.
+Any slack also counts toward the mapped extent. The full contiguous window
+must fit the v6 unsigned 64-bit size, SIZE_MAX, PTRDIFF_MAX, INT64_MAX and
+the native file length (POSIX off_t or Windows signed 64-bit). Conventional
+32-bit applications have a ceiling of 2,147,483,647 bytes. Actual allocation
+or mapping can fail sooner. An excessive configuration fails before creation.
+An oversized existing file fails inspection before mapping or repair, with
+no data change. Native file inspection errors can surface as platform errors.
+
+Public callers keep all text and binary ranges readable and stable through
+return. Internally, every LogEntry field must stay independent of bytes that
+the call can change. Supply each independent byte window used for pointer
+differences as one live array of at most PTRDIFF_MAX bytes. Keep source
+and destination ranges disjoint for non-overlapping copies.
+
+- A physical position includes a borrowed record and belongs to one ring.
+  Keep the record, its field bytes and placement unchanged through use.
+  Ring changes invalidate live iterators and records. A reader requires
+  its original accessible mapping and synchronized access.
+  A fast count or endpoint describes only the selected completed state.
+  It cannot certify the other slot, the entire chain or its payloads.
+  Use full validation for those checks.
+- ReadCursor stores values only. Scope them to one storage UUID and ring.
+  The offset is a hint. Acquisition never decodes a record through that hint.
+- Both copy destinations must be writable and independent of **all** source
+  storage, including collection metadata, other rings and slack. The fast
+  overlap checks see only the source ring. A snapshot owns its captured
+  metadata and borrows the copied interval. A RecordBatch borrows exactly
+  the packed prefix. Either can be validated and iterated after the source
+  is gone. Keep the corresponding output alive and unchanged through all
+  derived iterators, records and fields.
+- Supply stable original repair settings and separate writable detail slots
+  for the call. Keep scratch space independent of data to preserve. Storage
+  uses separate vectors for sizes and results. The collector owns its copy
+  buffer. Header encoding uses local arrays.
+
 ## Record links in v6
 
 `RingState::first`, `RingState::last` and `ReadCursor::offset` are absolute byte
@@ -218,6 +258,14 @@ constructor always uses the supplied path.
 
 ## Deployment
 
+V6 stores fixed-width fields, including 64-bit offsets and counters, on
+both application widths. Every participant needs a representable file and
+compatible synchronization. Windows uses a common file-derived mutex name
+and LONG marker. Linux embeds a native pthread mutex, so different ABIs
+cannot be assumed to interoperate even for small files. macOS uses its
+own file lock and marker protocol. Separate builds passing tests do not
+establish simultaneous mixed-width coordination.
+
 - Share the **directory** containing the data file and its `.lw-lock` file.
   Mounting only the data file into containers creates separate lock domains.
   Use a local filesystem with coherent shared mappings on one kernel.
@@ -240,6 +288,15 @@ constructor always uses the supplied path.
   that bypasses pthread cleanup while the process lives is unsupported.
 
 ## Interrupted operations
+
+After a repair the client attempts a non-evicting SYSTEM report under
+existing ownership. Optional detail allocation, formatting, process lookup
+or local insertion can fail. Use available totals or a short message when
+possible, otherwise drop the report without reserving a counter or retrying.
+No client path writes to external streams. A repair failure propagates
+unchanged. The daemon opts into external fallback at open, suppresses
+repeated recovery failures until success and preserves collector fallback.
+See [ADR 0004](../../docs/adr/0004-local-client-diagnostics.md).
 
 The next owner validates and repairs before granting access after abandonment
 or an explicit `require_recovery()`. If recovery throws, the obligation passes

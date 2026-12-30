@@ -111,7 +111,7 @@ deployment](src/storage/README.md) for paths, permissions and recovery.
 ## Calls and lifetimes
 
 - Text and attachment lengths are byte counts. Embedded zeros are preserved.
-  Keep each buffer readable until the call returns. C callers can pass
+  Keep each buffer readable and unchanged until the call returns. C callers can pass
   `NULL, 0` for an empty field. Each record must fit its selected ring.
 - Before locking storage for a write, the client reads one byte at each
   page-size interval and the last byte of each input range. This can move
@@ -343,15 +343,30 @@ The collector checks snapshots outside the lock. If it detects corruption,
 it immediately validates the live mapping, repairs it if necessary and
 retries with a fresh copy. Storage format v6 is unchanged.
 
-After a repair, the recovering process writes a SYSTEM record with the reason,
-affected rings, counts and counter changes. If reporting would evict a live
-record, the diagnostic goes to standard error. Failed repairs also report to
-standard error and leave recovery pending.
+After an actual repair, the recovering process tries to record a SYSTEM
+event with the reason, affected rings, counts and counter changes. Reports
+never evict survivors. The client silently drops unavailable diagnostics.
+Check the returned status. A failed repair leaves recovery pending. Only the
+standalone daemon retains standard-error fallback for these reports.
+See [local client diagnostics](docs/adr/0004-local-client-diagnostics.md).
 
 ## Build and install the client
 
-The client requires a C++20 compiler and native platform libraries. Tests
-use GoogleTest. For a standalone shared library without test dependencies,
+The client supports 32-bit and 64-bit applications with eight-bit bytes,
+the required fixed-width integers, a C++20 compiler and native platform
+libraries. The **entire** local file must fit the application's pointer
+difference, size and file limits. On conventional 32-bit builds that is
+at most 2 GiB minus one byte, including metadata and all rings. Available
+contiguous address space can be smaller. See the [memory model](docs/adr/0003-supported-memory-model.md)
+and [deployment rules](src/storage/README.md#deployment) before sharing files.
+
+Target families include Windows, Linux and macOS on x86-64 and ARM64
+where supported by the platform implementation and dependencies, as well
+as 32-bit applications on compatible systems. See the
+[Phase 3C verification results](docs/reliability-audit.md#phase-3c-assessment)
+for the builds actually exercised.
+
+Tests use GoogleTest. For a standalone shared library without test dependencies,
 run the following commands from the source directory.
 
 ```sh
