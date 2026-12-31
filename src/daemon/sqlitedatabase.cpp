@@ -1,7 +1,7 @@
 // File: src/daemon/sqlitedatabase.cpp
 // SPDX-License-Identifier: GPL-3.0-only
 #include "sqlitedatabase.hpp"
-#include "sqlitedefinition.hpp"
+#include "sqlitestatement.hpp"
 #include "sqliteretention.hpp"
 
 #include <sqlite3.h>
@@ -17,54 +17,13 @@
 
 namespace logweaver::impl::daemon {
 
+    using namespace sqlite;
+
     namespace {
 
         namespace fs = std::filesystem;
         using Connection = std::unique_ptr<sqlite3, decltype(&sqlite3_close_v2)>;
-        using Statement = std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)>;
         constexpr auto integer_max = std::numeric_limits<sqlite3_int64>::max();
-
-        constexpr auto create_checkpoints = R"(CREATE TABLE checkpoints (
-            storage_id BLOB NOT NULL,
-            ring INTEGER NOT NULL,
-            counter INTEGER NOT NULL,
-            record_crc INTEGER NOT NULL,
-            PRIMARY KEY (storage_id, ring)
-        ) STRICT, WITHOUT ROWID)";
-
-        constexpr auto create_events = R"(CREATE TABLE events (
-            storage_id BLOB NOT NULL,
-            counter INTEGER NOT NULL,
-            record_crc INTEGER NOT NULL,
-            ring INTEGER NOT NULL,
-            received_ns INTEGER NOT NULL,
-            time_base INTEGER NOT NULL,
-            monotonic_ns INTEGER NOT NULL,
-            utc_ns INTEGER NOT NULL,
-            hostname TEXT NOT NULL,
-            process TEXT NOT NULL,
-            pid INTEGER NOT NULL,
-            tid INTEGER NOT NULL,
-            severity INTEGER NOT NULL CHECK (severity BETWEEN 0 AND 7),
-            tag TEXT NOT NULL,
-            message TEXT NOT NULL,
-            format TEXT NOT NULL,
-            blob BLOB NOT NULL,
-            ingestion_id INTEGER NOT NULL CHECK (ingestion_id >= 1),
-            PRIMARY KEY (storage_id, counter)
-        ) STRICT, WITHOUT ROWID)";
-
-        constexpr auto create_state = R"(CREATE TABLE database_state (
-            id INTEGER PRIMARY KEY CHECK (id = 1),
-            last_ingestion_id INTEGER NOT NULL CHECK (last_ingestion_id >= 0)
-        ) STRICT)";
-
-        constexpr auto read_watermark = "SELECT last_ingestion_id FROM database_state WHERE id=1";
-
-        struct EventKey {
-            std::array<std::byte, 16> storage_id;
-            counter_t counter;
-        };
 
         using CleanupBatch = std::array<EventKey, 5000>;
 
@@ -99,19 +58,6 @@ namespace logweaver::impl::daemon {
         )";
 
 
-        void check(sqlite3* db, int code)
-        {
-            if (code != SQLITE_OK)
-                throw DatabaseError(std::string("SQLite: ") + (db ? sqlite3_errmsg(db) : sqlite3_errstr(code)));
-        }
-
-        void execute(sqlite3* db, const char* sql)
-        {
-            check(db, sqlite3_exec(db, sql, nullptr, nullptr, nullptr));
-        }
-
-        bool check_schema(sqlite3* db, bool create);
-
         Connection open_file(const fs::path& path)
         {
             sqlite3* handle{};
@@ -137,263 +83,6 @@ namespace logweaver::impl::daemon {
             if (!initialized)
                 check_schema(handle, true);
             return db;
-        }
-
-        Statement prepare(sqlite3* db, const char* sql)
-        {
-            sqlite3_stmt* statement{};
-            check(db, sqlite3_prepare_v3(db, sql, -1, SQLITE_PREPARE_PERSISTENT, &statement, nullptr));
-            return Statement(statement, sqlite3_finalize);
-        }
-
-
-        // Limit all borrowed bindings to a single execution, including on error.
-        class Execution {
-        public:
-            explicit Execution(const Statement& statement) noexcept
-                : stmt_(statement.get()), db_(sqlite3_db_handle(stmt_))
-            {}
-
-            ~Execution()
-            {
-                sqlite3_reset(stmt_);
-                sqlite3_clear_bindings(stmt_);
-            }
-
-            void uuid(Uuid id) const
-            {
-                std::array<unsigned char, 16> bytes{};
-                for (unsigned i = 0; i < 8; ++i) {
-                    bytes[7 - i] = static_cast<unsigned char>(id.high >> (8 * i));
-                    bytes[15 - i] = static_cast<unsigned char>(id.low >> (8 * i));
-                }
-                check(db_, sqlite3_bind_blob(stmt_, 1, bytes.data(), 16, SQLITE_TRANSIENT));
-            }
-
-            void read_key(EventKey& key) const
-            {
-                // Preserve the UUID's serialized byte order across SELECT and DELETE.
-                if (sqlite3_column_type(stmt_, 0) != SQLITE_BLOB ||
-                    sqlite3_column_bytes(stmt_, 0) != static_cast<int>(key.storage_id.size()))
-                    throw ConsistencyError("Invalid SQLite storage UUID");
-                const auto* bytes = sqlite3_column_blob(stmt_, 0);
-                if (!bytes)
-                    throw DatabaseError("Cannot read SQLite storage UUID");
-                std::memcpy(key.storage_id.data(), bytes, key.storage_id.size());
-                key.counter = counter(1);
-            }
-
-            void number(int index, sqlite3_int64 value) const
-            {
-                check(db_, sqlite3_bind_int64(stmt_, index, value));
-            }
-
-            void text(int index, std::string_view value) const
-            {
-                check(db_, sqlite3_bind_text64(stmt_, index, value.empty() ? "" : value.data(),
-                                              value.size(), SQLITE_STATIC, SQLITE_UTF8));
-            }
-
-            void blob(int index, Blob value) const
-            {
-                check(db_, value.empty() ? sqlite3_bind_zeroblob(stmt_, index, 0)
-                                         : sqlite3_bind_blob64(stmt_, index, value.data(), value.size(), SQLITE_STATIC));
-            }
-
-            void run() const
-            {
-                const auto code = sqlite3_step(stmt_);
-                if (code != SQLITE_DONE)
-                    check(db_, code);
-            }
-
-            bool next() const
-            {
-                const auto code = sqlite3_step(stmt_);
-                if (code == SQLITE_DONE)
-                    return false;
-                if (code != SQLITE_ROW)
-                    check(db_, code);
-                return true;
-            }
-
-            sqlite3_int64 integer(int column) const
-            {
-                if (sqlite3_column_type(stmt_, column) != SQLITE_INTEGER)
-                    throw ConsistencyError("Invalid SQLite integer");
-                return sqlite3_column_int64(stmt_, column);
-            }
-
-            counter_t counter(int column = 0) const
-            {
-                const auto value = integer(column);
-                if (value <= 0)
-                    throw ConsistencyError("Invalid SQLite counter");
-                return static_cast<counter_t>(value);
-            }
-
-            bool is_null(int column) const
-            {
-                return sqlite3_column_type(stmt_, column) == SQLITE_NULL;
-            }
-
-            std::string_view string(int column) const
-            {
-                const auto* value = sqlite3_column_text(stmt_, column);
-                if (!value)
-                    throw DatabaseError("Missing SQLite schema field");
-                const auto size = static_cast<std::size_t>(sqlite3_column_bytes(stmt_, column));
-                return {reinterpret_cast<const char*>(value), size};
-            }
-
-            std::uint32_t crc(int column = 0) const
-            {
-                const auto value = sqlite3_column_int64(stmt_, column);
-                if (sqlite3_column_type(stmt_, column) != SQLITE_INTEGER || value < 0 ||
-                    value > std::numeric_limits<std::uint32_t>::max())
-                    throw ConsistencyError("Invalid SQLite record_crc");
-                return static_cast<std::uint32_t>(value);
-            }
-
-        private:
-            sqlite3_stmt* stmt_;
-            sqlite3* db_;
-        };
-
-        class Transaction {
-        public:
-            Transaction(sqlite3* db, const char* begin) : db_(db) { execute(db_, begin); }
-            Transaction(const Transaction&) = delete;
-            Transaction& operator=(const Transaction&) = delete;
-
-            ~Transaction()
-            {
-                if (!sqlite3_get_autocommit(db_))
-                    sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
-            }
-
-            void commit() { execute(db_, "COMMIT"); }
-
-        private:
-            sqlite3* db_;
-        };
-
-        sqlite3_int64 scalar(sqlite3* db, const char* sql)
-        {
-            const auto statement = prepare(db, sql);
-            Execution query(statement);
-            if (!query.next())
-                throw DatabaseError("Missing SQLite schema information");
-            return query.integer(0);
-        }
-
-        struct Column {
-            std::string_view name;
-            std::string_view type;
-            int key_position{};
-            bool not_null{true};
-        };
-
-        constexpr Column checkpoints[] = {
-            {"storage_id", "BLOB", 1}, {"ring", "INTEGER", 2}, {"counter", "INTEGER"}, {"record_crc", "INTEGER"}
-        };
-        // The INTEGER PRIMARY KEY aliases rowid. SQLite reports pk=1 but
-        // notnull=0 for this declaration without an explicit NOT NULL.
-        constexpr Column state[] = {{"id", "INTEGER", 1, false}, {"last_ingestion_id", "INTEGER"}};
-
-        enum class Layout { without_rowid, rowid };
-
-        void validate_table(sqlite3* db, std::string_view name, std::span<const Column> columns,
-                            Layout layout = Layout::without_rowid)
-        {
-            const auto statement = prepare(db, R"(
-                SELECT c.name, c.type, c.pk, c.[notnull], c.hidden, c.dflt_value
-                FROM pragma_table_xinfo(?1,'main') c JOIN pragma_table_list t ON t.name=?1
-                WHERE t.schema='main' AND t.type='table' AND t.wr=?2 AND t.strict ORDER BY c.cid
-            )");
-            Execution query(statement);
-            query.text(1, name);
-            query.number(2, layout == Layout::without_rowid);
-            for (const auto& column : columns) {
-                if (!query.next() || query.string(0) != column.name || query.string(1) != column.type ||
-                    query.integer(2) != column.key_position || query.integer(3) != column.not_null || query.integer(4) ||
-                    !query.is_null(5))
-                    throw DatabaseError("Unsupported SQLite column " + std::string(name) + "." + std::string(column.name));
-            }
-            if (query.next())
-                throw DatabaseError("Unexpected SQLite columns in " + std::string(name));
-        }
-
-        void validate_index(sqlite3* db, std::string_view index, std::string_view column, bool unique = false)
-        {
-            const auto statement = prepare(db, R"(
-                SELECT c.cid, c.name, c.coll = 'BINARY' COLLATE NOCASE
-                FROM pragma_index_list('events') i JOIN pragma_index_xinfo(i.name) c
-                WHERE i.name=?1 AND i.[unique]=?2 AND NOT i.partial AND c.[key]
-            )");
-            Execution query(statement);
-            query.text(1, index);
-            query.number(2, unique);
-            // Ignore WITHOUT ROWID auxiliary columns, but count every key,
-            // including expressions (negative cid) and incompatible collations.
-            if (!query.next() || query.integer(0) < 0 || query.string(1) != column ||
-                !query.integer(2) || query.next())
-                throw DatabaseError("Missing or invalid SQLite index " + std::string(index));
-        }
-
-        // Column metadata omits CHECK expressions. Compare tokens against
-        // the same definitions used to create these tables.
-        void validate_definition(sqlite3* db, std::string_view name, std::string_view expected)
-        {
-            const auto statement = prepare(db, "SELECT sql FROM main.sqlite_schema "
-                                               "WHERE type='table' AND name=?1 AND tbl_name=?1");
-            Execution query(statement);
-            query.text(1, name);
-            if (!query.next() || !ddl::same_definition(query.string(0), expected))
-                throw DatabaseError("Missing or invalid SQLite definition for " + std::string(name));
-        }
-
-        void validate_ingestion_schema(sqlite3* db)
-        {
-            validate_table(db, "checkpoints", checkpoints);
-            validate_definition(db, "events", create_events);
-            validate_index(db, "events_utc_ns", "utc_ns");
-            validate_index(db, "events_ingestion_id", "ingestion_id", true);
-            validate_table(db, "database_state", state, Layout::rowid);
-            validate_definition(db, "database_state", create_state);
-            if (!scalar(db, R"(
-                SELECT (SELECT count(*) FROM database_state)=1 AND EXISTS(
-                    SELECT 1 FROM database_state WHERE id=1 AND last_ingestion_id>=0
-                      AND NOT EXISTS(SELECT 1 FROM events WHERE ingestion_id>last_ingestion_id)
-                      AND NOT EXISTS(SELECT 1 FROM events WHERE ingestion_id<1)
-                )
-            )"))
-                throw DatabaseError("Missing or inconsistent SQLite ingestion watermark");
-        }
-
-        bool check_schema(sqlite3* db, bool create)
-        {
-            // Recheck under writer ownership if the first read found an empty file.
-            Transaction transaction(db, create ? "BEGIN IMMEDIATE" : "BEGIN");
-            const auto version = scalar(db, "PRAGMA user_version");
-            if (version == 0 && !scalar(db, "SELECT EXISTS(SELECT 1 FROM sqlite_schema)")) {
-                if (!create) {
-                    transaction.commit();
-                    return false;
-                }
-                execute(db, create_checkpoints);
-                execute(db, create_events);
-                execute(db, "CREATE INDEX events_utc_ns ON events(utc_ns)");
-                execute(db, "CREATE UNIQUE INDEX events_ingestion_id ON events(ingestion_id)");
-                execute(db, create_state);
-                execute(db, "INSERT INTO database_state(id,last_ingestion_id) VALUES(1,0)");
-                execute(db, "PRAGMA user_version=3");
-            } else if (version != 3) {
-                throw DatabaseError("Unsupported SQLite schema version " + std::to_string(version));
-            }
-            validate_ingestion_schema(db);
-            transaction.commit();
-            return true;
         }
 
         sqlite3_int64 checked_key(std::uint64_t value, const char* name)

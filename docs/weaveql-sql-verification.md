@@ -1,6 +1,9 @@
 # WeaveQL SQL verification
 
-See [W2.2 exact mixed numeric comparisons](#w22-exact-mixed-numeric-comparisons) for the current results and the [W2.1 follow-up](#w21-follow-up) for tuple alignment and navigation.
+See [W3.1 nested event fields](#w31-nested-event-fields) for the projection changes. [W3 verification](weaveql-execution-verification.md)
+covers the new physical attachment length and local executor.
+
+See [W2.2 exact mixed numeric comparisons](#w22-exact-mixed-numeric-comparisons) for numeric behavior and the [W2.1 follow-up](#w21-follow-up) for tuple alignment and navigation.
 
 ## Phase W2 historical report
 
@@ -479,3 +482,118 @@ The existing limit on dynamic list-valued reductions remains.
   with `.openspec.yaml`, `proposal.md`, `design.md`, `tasks.md`,
   `specs/weaveql-types/spec.md`, `specs/weaveql-operations/spec.md` and
   `specs/weaveql-sql/spec.md`.
+
+## W3.1 nested event fields
+
+### Reproduction and cause
+
+Before changing the generator, the W3 reader test created five synthetic
+events with 4 MiB zero-filled attachments. Only the test reader used
+`SQLITE_LIMIT_LENGTH = 65536`, set after population. Ordinary delivery
+and FIRST of projected PIDs returned their expected rows. PID access
+after FIRST of complete events raised SQLite 18 (SQLITE_TOOBIG). The
+same effect appeared for LAST, ordered and limited sources and byte
+length. The W3 outer projection already omitted the binary value.
+
+In the original SQL the shared endpoint forced a full record into a
+temporary table even when its only consumer read PID. The following
+fragments precede the same W3 main SELECT. The scalar consumer remains
+`(SELECT pid FROM q3)`.
+
+Before W3.1
+
+```sql
+WITH q1 AS (
+  SELECT q2.* FROM events AS q2
+  WHERE q2.ingestion_id <= ?1 AND q2.utc_ns >= ?2
+), q3 AS MATERIALIZED (
+  SELECT * FROM q1 ORDER BY ingestion_id ASC LIMIT 1
+)
+```
+
+After W3.1
+
+```sql
+WITH q1 AS (
+  SELECT ingestion_id, pid FROM events AS q2
+  WHERE q2.ingestion_id <= ?1 AND q2.utc_ns >= ?2
+), q3 AS MATERIALIZED (
+  SELECT pid FROM q1 ORDER BY ingestion_id ASC LIMIT 1
+)
+```
+
+### Choosing a projection
+
+The generator records requested fields while resolving bindings and
+compiling expressions. It renders the SELECT lists last. This avoids
+duplicating the traversal of ordered sources, derived collections and
+aliases. The source keeps required keys and values, and each endpoint
+retains its own subset. Repeated fields are included once. FIRST and
+LAST share the source definition but use separate directions. A consumer
+of attachment size requests `length(blob) AS attachment_size` at the
+event table and reads an integer from the endpoint.
+
+A local SQL experiment materialized only ingestion ID and looked up PID,
+host and TID in the same statement. Its plan used three additional
+`SEARCH events USING INDEX events_ingestion_id (ingestion_id=?)` operations.
+It passed the reduced limit with 756 SQL bytes and 152 VM steps. The
+three-field projection used 667 bytes and 112 steps without these probes.
+The experimental shape used fixed comparison literals and was not a
+second compiler implementation. ID lookup could still help when very
+wide selected values would travel through a sort. These measurements
+support the projection for the metadata cases tested here.
+
+A second failure appeared for the length of SINGLE's attachment. Even
+with a size column, flattening the source into a bare aggregate could
+retain the BLOB. Wrapping the projected input with LIMIT 2 before the
+count resolved the failure for both a single event and multiple events.
+The query still applies any original ordering and logical limit first.
+
+### Measurements
+
+Windows x64 Debug, five synthetic rows, historical horizon five and
+one delivered row. The SQL fixture uses the existing seed data restricted
+to five rows, each with a 4 MiB attachment. Each pair gives the original
+and revised values. Statement counters were collected under ordinary
+limits. The last column gives a separate 64 KiB reader check. A step
+counts one SQLite VM instruction. It does not measure the size of a copy.
+
+| Predicate or shape | SQL bytes | VM steps | Shared endpoint CTEs | Sorts | 64 KiB before / after |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Ordinary selection | 366 / 366 | 44 / 44 | 0 | 0 | pass / pass |
+| FIRST then PID | 555 / 570 | 95 / 78 | 1 | 0 | too big / pass |
+| FIRST of PIDs | 528 / 541 | 65 / 65 | 0 | 0 | pass / pass |
+| FIRST then PID, hostname and TID | 622 / 667 | 127 / 112 | 1 | 0 | too big / pass |
+| LAST then the same three fields | 623 / 668 | 126 / 111 | 1 | 0 | too big / pass |
+| FIRST by occurrence time | 580 / 595 | 143 / 107 | 1 | 1 | too big / pass |
+| FIRST with nested LIMIT 3 | 590 / 605 | 119 / 86 | 1 | 0 | too big / pass |
+| FIRST and LAST of one source | 647 / 664 | 143 / 109 | 2 | 0 | too big / pass |
+| Length of FIRST attachment | 564 / 622 | 97 / 80 | 1 | 0 | too big / pass |
+| FIRST attachment equals current BLOB | 560 / 577 | 94 / 77 | 1 | 0 | too big / too big |
+
+All ten queries succeeded under ordinary limits. The number of endpoint
+CTEs and the measured sort counts were unchanged in each pair.
+Explicit columns increase SQL length. The three-field plan still showed
+one MATERIALIZE, one nested ingestion-index range search and three scans
+of the same one-row endpoint. The ordered case used the time index and
+a temporary B-tree for the remaining order term. The limited source used
+a coroutine. FIRST of PIDs used a scalar subquery without a materialized
+endpoint. Two directions used separate searches on the shared definition.
+None of these revised plans added an indexed lookup per field.
+
+In the observed EXPLAIN output, the original PID query had an extra
+ordinary Column read for the BLOB slot before the endpoint record was
+built. The revised PID query showed only the outer length access. Size
+selection showed length accesses at both levels. Explicit binary equality
+still read content. No test depends on VM instruction addresses or flags.
+The original wildcard in a flattenable PID collection was harmless in
+this plan. Explicit projection also protects limited or reused sources
+where flattening is unavailable. A wildcard over a narrowed two-row
+input or the local VALUES table cannot introduce extra event columns.
+
+COUNT and EXISTS retain the selection and omit unused projected values.
+Composite presence tests retain the presence marker or a non-null record
+field. Membership projects its aligned operands. Temporal bounds and
+scalar bindings keep the existing one-statement parameter model. See
+[W3.1 execution verification](weaveql-execution-verification.md#w31-execution-regression)
+for coverage, remaining limits and the change inventory.

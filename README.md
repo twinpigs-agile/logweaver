@@ -461,7 +461,7 @@ Check the returned status. A failed repair leaves recovery pending. See
 [local client diagnostics](docs/adr/0004-local-client-diagnostics.md) and
 [daemon destinations](#where-to-find-daemon-diagnostics).
 
-## WeaveQL analysis and SQL generation
+## WeaveQL analysis, SQL generation and execution
 
 The [internal C++ module](src/query/) analyzes in-memory programs. A main
 predicate selects complete events and must supply a lower bound on `time`
@@ -473,8 +473,10 @@ locally. Aggregates take explicit sequences. See the [event model](docs/adr/0008
 The [SQL generator](docs/weaveql-sql-generation.md) compiles an analyzed
 program and caller-supplied coordinates into a parameterized SQLite SELECT.
 It supports historical pages, incremental intervals and navigation filters.
-Only functional tests prepare and run these retrievals. Text parsing, a
-production execution service and the desktop viewer remain future work.
+The [local C++ executor](docs/weaveql-query-execution.md) returns owned
+chunks, looks up individual events and reads attachment ranges separately.
+Ordinary results include attachment format and size. Text parsing, transport
+and the desktop viewer remain future work.
 
 ## Build and install the client
 

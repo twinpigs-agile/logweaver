@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "../../src/query/sqlitegenerator.hpp"
 #include "../../src/query/sqlitefunctions.hpp"
+#include "../../src/query/sqlitelayout.hpp"
 #include "../../src/daemon/sqlitedatabase.hpp"
 #include "../../src/platform/clock.hpp"
 #include "../daemon/sql.hpp"
@@ -204,11 +205,11 @@ namespace logweaver::impl::query {
                 SCOPED_TRACE(query.sql);
                 auto statement = prepare(query);
                 auto* s = statement.get();
-                EXPECT_EQ(sqlite3_column_count(s), 18);
+                EXPECT_EQ(sqlite3_column_count(s), layout::count);
                 Ids result;
                 int rc;
                 while ((rc = sqlite3_step(s)) == SQLITE_ROW) {
-                    const auto id = sqlite3_column_int64(s, 17);
+                    const auto id = sqlite3_column_int64(s, layout::ingestion);
                     EXPECT_EQ(sqlite3_column_int64(s, 1), id <= 8 ? id + 100 : id);
                     EXPECT_EQ(sqlite3_column_bytes(s, 0), 16);
                     result.push_back(id);
@@ -249,12 +250,9 @@ namespace logweaver::impl::query {
             auto stmt = prepare(query);
             auto* s = stmt.get();
             ASSERT_EQ(sqlite3_step(s), SQLITE_ROW);
-            constexpr std::array names{"storage_id", "counter", "record_crc", "ring", "received_ns", "time_base",
-                "monotonic_ns", "utc_ns", "hostname", "process", "pid", "tid", "severity", "tag", "message",
-                "format", "blob", "ingestion_id"};
-            ASSERT_EQ(sqlite3_column_count(s), 18);
-            for (int i = 0; i < 18; ++i)
-                EXPECT_STREQ(sqlite3_column_name(s, i), names[i]);
+            ASSERT_EQ(sqlite3_column_count(s), layout::count);
+            for (int i = 0; i < layout::count; ++i)
+                EXPECT_STREQ(sqlite3_column_name(s, i), layout::name(i));
             const auto bytes = [s](int i) {
                 const auto* data = static_cast<const char*>(sqlite3_column_blob(s, i));
                 return std::string(data, sqlite3_column_bytes(s, i));
@@ -271,8 +269,10 @@ namespace logweaver::impl::query {
             EXPECT_EQ(bytes(13), "odd");
             EXPECT_EQ(bytes(14), std::string("A\0\xce\xb2_%", 6));
             EXPECT_EQ(bytes(15), "raw");
-            EXPECT_EQ(bytes(16), std::string("\0\1\xff", 3));
-            EXPECT_EQ(sqlite3_column_int64(s, 17), 1);
+            EXPECT_EQ(sqlite3_column_type(s, layout::slot(Field::blob)), SQLITE_INTEGER);
+            EXPECT_EQ(sqlite3_column_int64(s, layout::slot(Field::blob)), 3);
+            check(op(equal, Field::blob, Value{Binary{std::byte{0}, std::byte{1}, std::byte{255}}}));
+            EXPECT_EQ(sqlite3_column_int64(s, layout::ingestion), 1);
             EXPECT_EQ(sqlite3_step(s), SQLITE_DONE);
         }
 
@@ -1114,6 +1114,77 @@ namespace logweaver::impl::query {
                     {1,2,3,4,5,6,7,8}, false);
             inspect("aggregate", compile(op(logical_and, since(), op(equal, Field::time, op(min, field_of(q, Field::time))))),
                     {4,5}, false);
+        }
+
+        TEST_F(WeaveQLSql, W31_B_IntermediatePlans)
+        {
+            seed();
+            daemon::Sql(file).exec("DELETE FROM events WHERE ingestion_id>5;"
+                                   "UPDATE database_state SET last_ingestion_id=5;"
+                                   "UPDATE events SET blob=zeroblob(4194304)");
+            const auto events = subquery({});
+            const auto begin = op(first, events);
+            const auto end = op(last, events);
+            const auto pid = [](Expression event) { return field_of(std::move(event), Field::pid); };
+            const auto fields = [&](const Expression& event, const char* host, int tid) {
+                return op(equal, op(tuple, pid(event), field_of(event, Field::hostname), field_of(event, Field::tid)),
+                          op(tuple, Value{1}, Value{std::string(host)}, Value{tid}));
+            };
+            const auto measure = [&](const std::string& label, const GeneratedQuery& query) {
+                inspect(label, query, {1});
+                auto stmt = prepare(query);
+                ASSERT_EQ(sqlite3_step(stmt.get()), SQLITE_ROW);
+                ASSERT_EQ(sqlite3_step(stmt.get()), SQLITE_DONE);
+                RecordProperty(label + "_sort", sqlite3_stmt_status(stmt.get(), SQLITE_STMTSTATUS_SORT, 0));
+                RecordProperty(label + "_steps", sqlite3_stmt_status(stmt.get(), SQLITE_STMTSTATUS_VM_STEP, 0));
+                if (label != "content") {
+                    const int old = sqlite3_limit(db.get(), SQLITE_LIMIT_LENGTH, 65536);
+                    EXPECT_EQ(run(query), Ids{1});
+                    sqlite3_limit(db.get(), SQLITE_LIMIT_LENGTH, old);
+                }
+            };
+            const auto sample = [&](const std::string& label, Expression filter) {
+                measure(label, compile(op(logical_and, since(), std::move(filter)), history(5, 1)));
+            };
+            sample("ordinary", Value{true});
+            sample("event_pid", op(equal, pid(begin), Value{1}));
+            sample("field_pid", op(equal, op(first, field_of(events, Field::pid)), Value{1}));
+            sample("multi_first", fields(begin, "a", 11));
+            sample("multi_last", fields(end, "a", 15));
+            sample("ordered", op(equal, pid(op(first, subquery({.order_by = {{Field::time}}}))), Value{1}));
+            sample("limited", op(equal, pid(op(first, subquery({.limit = 3}))), Value{1}));
+            sample("both", op(equal, pid(begin), pid(end)));
+            sample("size_only", op(equal, op(length, field_of(begin, Field::blob)), Value{4194304}));
+            sample("content", op(equal, field_of(begin, Field::blob), Field::blob));
+        }
+
+        TEST_F(WeaveQLSql, W31_E_OneEndpointPerDirection)
+        {
+            seed();
+            const auto compile_aliases = [&] {
+                const auto events = subquery({.order_by = {{Field::time}, {Field::pid}}, .limit = 3});
+                const auto keys = op(tuple, field_of(Variable{"a"}, Field::counter),
+                                     field_of(Variable{"b"}, Field::hostname), field_of(Variable{"b"}, Field::counter),
+                                     field_of(Variable{"c"}, Field::counter));
+                const auto expected = op(tuple, Value{102}, Value{"b"}, Value{102}, Value{104});
+                const auto input = SemanticAnalyzer::analyze({
+                    .bindings = {{"a", op(first, events)}, {"b", Variable{"a"}}, {"c", op(last, events)}},
+                    .query = {op(logical_and, since(), op(equal, keys, expected))}});
+                return generator.generate(input, QueryContext{Timestamp{17}}, history(8, 1));
+            };
+            const auto query = compile_aliases();
+            EXPECT_EQ(query, compile_aliases());
+            EXPECT_EQ(run(query), Ids{1});
+            const auto nested = query.sql.substr(0, query.sql.find("SELECT m.storage_id"));
+            EXPECT_EQ(nested.find("blob"), nested.npos);
+            EXPECT_EQ(nested.find("message"), nested.npos);
+            EXPECT_EQ(nested.find("SELECT *"), nested.npos);
+            const auto first_end = nested.find("AS MATERIALIZED");
+            ASSERT_NE(first_end, nested.npos);
+            const auto last_end = nested.find("AS MATERIALIZED", first_end + 1);
+            ASSERT_NE(last_end, nested.npos);
+            EXPECT_EQ(nested.find("AS MATERIALIZED", last_end + 1), nested.npos);
+            EXPECT_EQ(nested.find("hostname", last_end), nested.npos);
         }
 
     } // namespace

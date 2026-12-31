@@ -114,17 +114,23 @@ install(FILES cmake/logweaverConfig.cmake DESTINATION ${CMAKE_INSTALL_LIBDIR}/cm
 add_library(logweaver_query STATIC EXCLUDE_FROM_ALL
         src/query/ir.hpp src/query/types.hpp src/query/context.hpp
         src/query/semantic.hpp src/query/semantic.cpp src/query/operations.cpp
-        src/query/sql.hpp src/query/sqlitegenerator.hpp src/query/sqlitegenerator.cpp)
+        src/query/sql.hpp src/query/executor.hpp src/query/sqlitelayout.hpp src/query/sqlitegenerator.hpp src/query/sqlitegenerator.cpp)
 target_compile_features(logweaver_query PUBLIC cxx_std_20)
 
 option(LOGWEAVER_BUILD_DAEMON "Build logweaverd and its tests" ON)
-option(LOGWEAVER_BUILD_SQLITE_QUERY "Build the SQLite query connection helpers" ${LOGWEAVER_BUILD_DAEMON})
+option(LOGWEAVER_BUILD_SQLITE_QUERY "Build the SQLite query executor and connection helpers" ${LOGWEAVER_BUILD_DAEMON})
 if(LOGWEAVER_BUILD_DAEMON OR LOGWEAVER_BUILD_SQLITE_QUERY)
     find_package(SQLite3 CONFIG REQUIRED)
+    add_library(logweaver_sqlite_schema STATIC
+            src/daemon/sqliteschema.cpp src/daemon/sqliteschema.hpp
+            src/daemon/sqlitestatement.hpp src/daemon/sqlitedefinition.hpp)
+    target_compile_features(logweaver_sqlite_schema PUBLIC cxx_std_20)
+    target_link_libraries(logweaver_sqlite_schema PUBLIC SQLite::SQLite3)
 endif()
 if(LOGWEAVER_BUILD_SQLITE_QUERY)
-    add_library(logweaver_query_sqlite STATIC src/query/sqlitefunctions.hpp src/query/sqlitefunctions.cpp)
-    target_link_libraries(logweaver_query_sqlite PUBLIC logweaver_query SQLite::SQLite3)
+    add_library(logweaver_query_sqlite STATIC src/query/sqlitefunctions.hpp src/query/sqlitefunctions.cpp
+            src/query/sqliteexecutor.hpp src/query/sqliteexecutor.cpp)
+    target_link_libraries(logweaver_query_sqlite PUBLIC logweaver_query SQLite::SQLite3 PRIVATE logweaver_sqlite_schema)
 endif()
 
 if(LOGWEAVER_BUILD_DAEMON)
@@ -144,7 +150,6 @@ if(LOGWEAVER_BUILD_DAEMON)
             src/daemon/database.hpp
             src/daemon/sqlitedatabase.cpp
             src/daemon/sqlitedatabase.hpp
-            src/daemon/sqlitedefinition.hpp
             src/daemon/sqliteretention.hpp)
     add_executable(logweaverd
             src/daemon/main.cpp
@@ -153,7 +158,7 @@ if(LOGWEAVER_BUILD_DAEMON)
             ${LOGWEAVER_DAEMON_SOURCES}
             ${LOGWEAVER_HOST})
     target_compile_definitions(logweaverd PRIVATE LOGWEAVER_VERSION="${PROJECT_VERSION}")
-    target_link_libraries(logweaverd PRIVATE logweaver_core SQLite::SQLite3)
+    target_link_libraries(logweaverd PRIVATE logweaver_core logweaver_sqlite_schema)
     if(APPLE)
         # Older libc++ releases gate C++20 stop tokens behind this flag.
         include(CheckCXXSourceCompiles)
@@ -239,9 +244,9 @@ if(BUILD_TESTING)
                 tests/daemon/test_collector.cpp
                 tests/daemon/test_sqlitedatabase.cpp
                 ${LOGWEAVER_DAEMON_SOURCES})
-        target_link_libraries(logweaver_daemon_tests PRIVATE logweaver_core SQLite::SQLite3 GTest::gtest_main)
+        target_link_libraries(logweaver_daemon_tests PRIVATE logweaver_core logweaver_sqlite_schema GTest::gtest_main)
         if(LOGWEAVER_BUILD_SQLITE_QUERY)
-            target_sources(logweaver_daemon_tests PRIVATE tests/query/test_sql.cpp)
+            target_sources(logweaver_daemon_tests PRIVATE tests/query/test_sql.cpp tests/query/test_execution.cpp)
             target_link_libraries(logweaver_daemon_tests PRIVATE logweaver_query_sqlite)
         endif()
         add_dependencies(logweaver_daemon_tests logweaverd logweaver_example_cpp)

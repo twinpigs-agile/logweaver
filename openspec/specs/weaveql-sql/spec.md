@@ -8,7 +8,7 @@ Compile [analyzed event queries](../weaveql-analysis/spec.md) for retrieval with
 
 ### Requirement: Portable compilation
 
-A virtual generator SHALL accept either an analyzed program or a complete analyzed search plus execution time and delivery context without a connection. SQLite SHALL emit one deterministic read-only statement with owned typed parameters in contiguous numbered order starting at one, with every slot referenced and fixed schema identifiers. Return the 17 public fields in schema order with utc_ns for time and ingestion_id last as metadata. Report structured generation failures.
+A virtual generator SHALL accept either an analyzed program or a complete analyzed search plus execution time and delivery context without a connection. SQLite SHALL emit one deterministic read-only statement with owned typed parameters in contiguous numbered order starting at one, with every slot referenced and fixed schema identifiers. Preserve event order with utc_ns for time, length(blob) AS attachment_size in place of content and ingestion_id last. Report structured generation failures.
 
 #### Scenario: Independent ownership
 
@@ -34,6 +34,11 @@ A virtual generator SHALL accept either an analyzed program or a complete analyz
 
 - **WHEN** a predicate tests the presence of FIRST of aligned PID and literal pairs
 - **THEN** the unused literal consumes no slot and every numbered parameter has an owned value
+
+#### Scenario: Binary predicates
+
+- **WHEN** a predicate matches the original blob
+- **THEN** the main result delivers only its format and byte length
 
 ### Requirement: Main and nested visibility
 
@@ -153,3 +158,27 @@ SQLite SHALL retain INTEGER and REAL operands for comparison and membership thro
 
 - **WHEN** FIRST selects integer 9007199254740993 from a mixed numeric list
 - **THEN** comparison preserves that integer and subsequent real arithmetic uses the promoted value
+
+### Requirement: Narrow nested event selections
+
+SQLite SHALL keep logical events complete while avoiding intermediate copies of unrelated attachment and text values for field access. Share FIRST and LAST selections separately by source and operation across aliases in one statement. Preserve order, nested limits, nullable reductions and binary comparisons. Compute requested attachment lengths without carrying the original bytes through the selection.
+
+#### Scenario: Field after reduction
+
+- **WHEN** five events have 4 MiB attachments and a reader allows 64 KiB values with ordinary metadata fitting the limit
+- **THEN** selecting PID after FIRST or LAST succeeds and agrees with reducing the projected PID collection
+
+#### Scenario: Shared ordered selection
+
+- **WHEN** several aliases request PID, hostname and severity from the first event of an ordered limited collection
+- **THEN** they share one endpoint and omit unused large fields even if LAST is also requested
+
+#### Scenario: Selected attachment
+
+- **WHEN** a nested selection needs only the byte length of a selected attachment
+- **THEN** the length is available under the metadata limit and a separate binary comparison under ordinary limits still compares the original bytes
+
+#### Scenario: Missing selection
+
+- **WHEN** SINGLE sees zero or several events or FIRST sees no event
+- **THEN** the projected field and its binary length remain NULL

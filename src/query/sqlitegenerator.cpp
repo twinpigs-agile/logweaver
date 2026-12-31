@@ -1,9 +1,11 @@
 // File: src/query/sqlitegenerator.cpp
 // SPDX-License-Identifier: GPL-3.0-only
 #include "sqlitegenerator.hpp"
+#include "sqlitelayout.hpp"
 
-#include <array>
+#include <algorithm>
 #include <cmath>
+#include <deque>
 #include <limits>
 
 
@@ -16,11 +18,7 @@ namespace logweaver::impl::query {
         using Error = GenerationErrorCode;
         using enum Opcode;
 
-        // Physical columns by W1 schema slot. The final delivery column is separate.
-        constexpr std::array columns{
-            "storage_id", "counter", "record_crc", "ring", "received_ns", "time_base", "monotonic_ns",
-            "utc_ns", "hostname", "process", "pid", "tid", "severity", "tag", "message", "format", "blob"
-        };
+        using layout::columns;
 
         void require(bool valid, const char* message)
         {
@@ -146,14 +144,6 @@ namespace logweaver::impl::query {
                    tuple_sql(project(right, b, type)) + ")";
         }
 
-        Parts fields(const std::string& alias)
-        {
-            Parts result;
-            for (const auto* name : columns)
-                result.push_back(alias + "." + name);
-            return result;
-        }
-
         struct Row {
             std::string event; // Current predicate or sort key.
             std::string item{}; // Aligned collection inside a sequence operation.
@@ -184,9 +174,49 @@ namespace logweaver::impl::query {
             std::vector<Key> keys;
         };
 
-        struct Selection {
+        // References from later expressions can add fields to an earlier CTE.
+        // Finish the SELECT lists only after compiling both predicates.
+        struct Definition {
             std::string name;
+            Parts projection;
+            std::string suffix;
+            bool materialized{};
+
+            void include(const std::string& column)
+            {
+                if (std::ranges::find(projection, column) == projection.end())
+                    projection.push_back(column);
+            }
+
+            std::string sql() const
+            {
+                return name + (materialized ? " AS MATERIALIZED (SELECT " : " AS (SELECT ") +
+                       join(projection) + suffix + ")";
+            }
+        };
+
+        struct Selection {
+            Definition& input;
             std::vector<Key> keys;
+            std::map<Opcode, Definition*> endpoints{};
+
+            // SINGLE only distinguishes zero, one and many. The inner limit
+            // also keeps SQLite from flattening length(blob) into a bare
+            // aggregate column that retains the original blob.
+            std::string table(Opcode consumer) const
+            {
+                return consumer == single ? "(SELECT * FROM " + input.name + " LIMIT 2)" : input.name;
+            }
+
+            std::string column(std::size_t index, bool size_only)
+            {
+                if (size_only) {
+                    input.include("length(blob) AS attachment_size");
+                    return "attachment_size";
+                }
+                input.include(columns[index]);
+                return columns[index];
+            }
         };
 
         class Compiler {
@@ -206,9 +236,13 @@ namespace logweaver::impl::query {
             std::string shared_scalar(const Expr&);
             const AnalyzedQuery& source(const Expr&) const;
             const AnalyzedOperation* list_items(const Expr&) const;
-            const Selection& selection(const AnalyzedQuery&);
-            Rows rows(const Expr&, const Row&, const ResultType* target = nullptr, bool presence_only = false);
-            std::string field(const Expr&, const Row&, std::size_t);
+            const Expr* list_endpoint(const AnalyzedOperation&) const;
+            Selection& selection(const AnalyzedQuery&);
+            Rows rows(Opcode, const Expr&, const Row&, const ResultType* target = nullptr,
+                      bool presence_only = false);
+            std::string field(const Expr&, const Row&, std::size_t, bool size_only = false);
+            std::string endpoint(Selection&, Opcode, const std::string&);
+            std::string binary_length(const Expr&, const Row&);
             Parts reduce(Opcode, const Expr&, const Row&, bool presence_only = false);
             std::string tuple_presence(const Expr&, const Row&);
             Parts value(const Expr&, const Row&);
@@ -220,11 +254,10 @@ namespace logweaver::impl::query {
             std::string now_parameter_;
             std::string horizon_;
             Parts bounds_;
-            Parts definitions_;
+            std::deque<Definition> definitions_; // Stable references as dependencies are added.
             std::size_t next_{};
             std::map<const Expr*, std::string> shared_;
             std::map<std::size_t, Selection> selections_;
-            std::map<std::pair<std::size_t, Opcode>, std::string> endpoints_;
             GeneratedQuery output_;
         };
 
@@ -280,7 +313,7 @@ namespace logweaver::impl::query {
             auto sql = scalar(value(e, {}));
             if (!std::holds_alternative<Value>(e.node) && !std::holds_alternative<Builtin>(e.node)) {
                 const auto name = alias();
-                definitions_.push_back(name + " AS MATERIALIZED (SELECT " + sql + " AS v)");
+                definitions_.push_back({name, {sql + " AS v"}, {}, true});
                 sql = "(SELECT v FROM " + name + ")";
             }
             shared_.emplace(&e, sql);
@@ -318,7 +351,7 @@ namespace logweaver::impl::query {
             };
             collect(program_.time_scope.lower, ">");
             collect(program_.time_scope.upper, "<");
-            std::string sql = "SELECT " + join(fields("m")) + ", m.ingestion_id FROM events AS m WHERE " + scope("m");
+            std::string sql = layout::select_events() + scope("m");
             if (position)
                 sql += std::string(" AND m.ingestion_id ") + (descending ? "< " : "> ") + parameter(*position);
             for (const auto* predicate : {program_.query.predicate.get(), navigation}) {
@@ -329,8 +362,12 @@ namespace logweaver::impl::query {
             }
             sql += descending ? " ORDER BY m.ingestion_id DESC" : " ORDER BY m.ingestion_id ASC";
             sql += limit(delivery.limit);
-            if (!definitions_.empty())
-                sql = "WITH " + join(definitions_) + " " + sql;
+            if (!definitions_.empty()) {
+                Parts definitions;
+                for (const auto& definition : definitions_)
+                    definitions.push_back(definition.sql());
+                sql = "WITH " + join(definitions) + " " + sql;
+            }
             output_.sql = std::move(sql);
             return std::move(output_);
         }
@@ -359,33 +396,34 @@ namespace logweaver::impl::query {
             throw GenerationError(Error::inconsistent_input, "Unknown collection");
         }
 
-        const Selection& Compiler::selection(const AnalyzedQuery& q)
+        Selection& Compiler::selection(const AnalyzedQuery& q)
         {
             if (const auto it = selections_.find(q.source_id); it != selections_.end())
                 return it->second;
-            Selection result{alias(), {}};
+            Definition input{alias(), {"ingestion_id"}, {}};
             const auto event = alias();
-            std::string sql = result.name + " AS (SELECT " + event + ".*";
+            std::vector<Key> ordering;
             for (const auto& sort : q.order_by) {
                 const auto keys = value(sort.expression, {event});
                 for (const auto& part : keys) {
-                    const auto key = "k" + std::to_string(result.keys.size());
-                    result.keys.push_back({key, sort.direction == Direction::descending});
-                    sql += ", " + part + " AS " + key;
+                    const auto key = "k" + std::to_string(ordering.size());
+                    ordering.push_back({key, sort.direction == Direction::descending});
+                    input.projection.push_back(part + " AS " + key);
                 }
             }
-            result.keys.push_back({"ingestion_id"});
-            sql += " FROM events AS " + event + " WHERE " + scope(event);
+            ordering.push_back({"ingestion_id"});
+            auto& sql = input.suffix;
+            sql = " FROM events AS " + event + " WHERE " + scope(event);
             if (q.predicate)
                 sql += " AND (" + scalar(value(*q.predicate, {event})) + ")";
             // Only a logical limit needs ordering before field derivation.
             // FIRST/LAST explicitly order their own consumption of the CTE.
             if (q.limit) {
-                sql += order_by(result.keys);
+                sql += order_by(ordering);
                 sql += limit(*q.limit);
             }
-            definitions_.push_back(sql + ")");
-            return selections_.emplace(q.source_id, std::move(result)).first->second;
+            auto& cte = definitions_.emplace_back(std::move(input));
+            return selections_.emplace(q.source_id, Selection{cte, std::move(ordering)}).first->second;
         }
 
         // An explicit list has structural positions even if its elements
@@ -401,15 +439,22 @@ namespace logweaver::impl::query {
                 return op;
             if (op && (op->opcode == first || op->opcode == last || op->opcode == single) &&
                 !op->operands.empty() && !op->operands.front().source_id) {
-                const auto* outer = list_items(op->operands.front());
-                if (!outer || outer->operands.empty() || (op->opcode == single && outer->operands.size() != 1))
-                    return nullptr;
-                return list_items(op->opcode == last ? outer->operands.back() : outer->operands.front());
+                const auto* selected = list_endpoint(*op);
+                return selected ? list_items(*selected) : nullptr;
             }
             throw GenerationError(Error::unsupported_shape, "Cannot project a dynamic list into a SQLite cell");
         }
 
-        Rows Compiler::rows(const Expr& input, const Row& row, const ResultType* target, bool presence_only)
+        const Expr* Compiler::list_endpoint(const AnalyzedOperation& op) const
+        {
+            const auto* items = list_items(op.operands.front());
+            if (!items || items->operands.empty() || (op.opcode == single && items->operands.size() != 1))
+                return nullptr;
+            return op.opcode == last ? &items->operands.back() : &items->operands.front();
+        }
+
+        Rows Compiler::rows(Opcode consumer, const Expr& input, const Row& row, const ResultType* target,
+                            bool presence_only)
         {
             const auto& e = resolve(input);
             const auto& element = *std::get<SequenceType>(e.type.shape).element;
@@ -424,7 +469,7 @@ namespace logweaver::impl::query {
                 Parts values{"1"};
                 if (!presence_only)
                     values = project(value(e, {row.event, name, e.source_id}), element, type);
-                return {std::move(values), " FROM " + q.name + " AS " + name, std::move(keys)};
+                return {std::move(values), " FROM " + q.table(consumer) + " AS " + name, std::move(keys)};
             }
 
             const auto* op = list_items(e);
@@ -483,11 +528,11 @@ namespace logweaver::impl::query {
                     const auto size = items->operands.size();
                     return {op == exists ? parameter(size != 0) : parameter(static_cast<std::int64_t>(size))};
                 }
-                const auto& name = selection(source(arg)).name;
+                const auto& name = selection(source(arg)).input.name;
                 return {op == exists ? "EXISTS (SELECT 1 FROM " + name + ")" :
                                        "(SELECT count(*) FROM " + name + ")"};
             }
-            auto seq = rows(arg, row, nullptr, presence_only);
+            auto seq = rows(op, arg, row, nullptr, presence_only);
             if (op == sum || op == avg || ((op == min || op == max) &&
                                            std::holds_alternative<ScalarType>(element.shape))) {
                 const std::string function = op == sum ? "sum" : op == avg ? "avg" : op == min ? "min" : "max";
@@ -520,35 +565,62 @@ namespace logweaver::impl::query {
         }
 
 
-        std::string Compiler::field(const Expr& input, const Row& row, std::size_t index)
+        std::string Compiler::endpoint(Selection& q, Opcode op, const std::string& column)
+        {
+            if (op == single)
+                return "(SELECT CASE WHEN count(*) = 1 THEN " + column + " END FROM " + q.table(op) + ")";
+            require(op == first || op == last, "Invalid record reduction");
+            auto [it, inserted] = q.endpoints.try_emplace(op);
+            if (inserted) {
+                auto suffix = " FROM " + q.input.name + order_by(q.keys, op == last) + " LIMIT 1";
+                definitions_.push_back({alias(), {}, std::move(suffix), true});
+                it->second = &definitions_.back();
+            }
+            auto& end = *it->second;
+            end.include(column);
+            return "(SELECT " + column + " FROM " + end.name + ")";
+        }
+
+        std::string Compiler::field(const Expr& input, const Row& row, std::size_t index, bool size_only)
         {
             const auto& e = resolve(input);
             if (e.source_id) {
                 require(row.source == e.source_id, "Unaligned field projection");
-                return row.item + "." + columns[index];
+                return row.item + "." + selection(source(e)).column(index, size_only);
             }
+            if (is(e.type, ScalarType::null))
+                return "NULL";
             const auto* op = std::get_if<AnalyzedOperation>(&e.node);
-            if (!op || op->operands.empty() || !op->operands.front().source_id) {
-                const auto record = value(e, row);
-                require(record.size() == columns.size(), "Expected a complete event");
-                return record[index];
+            require(op && !op->operands.empty(), "Expected a record reduction");
+            const auto& seq = op->operands.front();
+            if (!seq.source_id) {
+                const auto* selected = list_endpoint(*op);
+                return selected ? field(*selected, row, index, size_only) : "NULL";
             }
+            auto& q = selection(source(seq));
+            return endpoint(q, op->opcode, q.column(index, size_only));
+        }
 
-            const auto& query = source(op->operands.front());
-            const auto& q = selection(query);
-            if (op->opcode == single)
-                return "(SELECT CASE WHEN count(*) = 1 THEN " + std::string(columns[index]) +
-                       " END FROM " + q.name + ")";
-            require(op->opcode == first || op->opcode == last, "Invalid record reduction");
-            // Select the event once for every field referring to this end
-            // of this sequence. A scalar subquery still gives NULL if empty.
-            auto [it, inserted] = endpoints_.try_emplace({query.source_id, op->opcode});
-            if (inserted) {
-                it->second = alias();
-                definitions_.push_back(it->second + " AS MATERIALIZED (SELECT * FROM " + q.name +
-                                       order_by(q.keys, op->opcode == last) + " LIMIT 1)");
+        // Compute the size at the event table for both FIRST(events).blob
+        // and FIRST(events.blob), including aliases of the binary value.
+        std::string Compiler::binary_length(const Expr& input, const Row& row)
+        {
+            const auto& e = resolve(input);
+            if (const auto* f = std::get_if<ResolvedField>(&e.node); f && f->source)
+                return field(*f->source, row, f->index, true);
+            if (const auto* op = std::get_if<AnalyzedOperation>(&e.node);
+                op && (op->opcode == first || op->opcode == last || op->opcode == single)) {
+                const auto& seq = resolve(op->operands.front());
+                if (!seq.source_id) {
+                    const auto* selected = list_endpoint(*op);
+                    return selected ? binary_length(*selected, row) : "NULL";
+                }
+                if (const auto* f = std::get_if<ResolvedField>(&seq.node)) {
+                    auto& q = selection(source(seq));
+                    return endpoint(q, op->opcode, q.column(f->index, true));
+                }
             }
-            return "(SELECT " + std::string(columns[index]) + " FROM " + it->second + ")";
+            return "length(" + scalar(value(input, row)) + ")";
         }
 
         Parts Compiler::value(const Expr& e, const Row& row)
@@ -578,7 +650,10 @@ namespace logweaver::impl::query {
             }
             if (std::holds_alternative<AnalyzedSubquery>(e.node)) {
                 require(row.source && row.source == e.source_id, "Unaligned event projection");
-                return fields(row.item);
+                Parts record;
+                for (std::size_t i = 0; i < columns.size(); ++i)
+                    record.push_back(field(e, row, i));
+                return record;
             }
             if (const auto* c = std::get_if<AnalyzedComparisonChain>(&e.node))
                 return {chain(*c, row)};
@@ -639,6 +714,8 @@ namespace logweaver::impl::query {
             const auto& input = item_type(a);
             if (code == exists || (code >= count && code <= single))
                 return reduce(code, a, row);
+            if (code == length && is(input, ScalarType::binary))
+                return {binary_length(a, row)};
             if (code == length && std::holds_alternative<SequenceType>(input.shape)) {
                 const auto* items = list_items(a);
                 return {items ? parameter(static_cast<std::int64_t>(items->operands.size())) : "NULL"};
@@ -650,6 +727,8 @@ namespace logweaver::impl::query {
                     return {parameter((list_items(a) == nullptr) == (code == is_null))};
                 if (std::holds_alternative<TupleType>(input.shape))
                     return {"(" + tuple_presence(a, row) + (code == is_null ? " IS NULL)" : " IS NOT NULL)")};
+                if (is(input, ScalarType::binary))
+                    return {"(" + binary_length(a, row) + (code == is_null ? " IS NULL)" : " IS NOT NULL)")};
                 const auto component = std::holds_alternative<RecordType>(input.shape) ?
                     field(a, row, 0) : scalar(value(a, row));
                 return {"(" + component + (code == is_null ? " IS NULL)" : " IS NOT NULL)")};
@@ -661,7 +740,7 @@ namespace logweaver::impl::query {
                 const auto& element = *std::get<SequenceType>(args[1].type.shape).element;
                 const auto type = compatible(input, element);
                 const auto probe = project(value(a, row), input, type);
-                const auto candidates = rows(args[1], row, &type);
+                const auto candidates = rows(code, args[1], row, &type);
                 return {"(" + tuple_sql(probe) + (code == in ? " IN (SELECT " : " NOT IN (SELECT ") +
                         join(candidates.values) + candidates.from + "))"};
             }
@@ -709,7 +788,7 @@ namespace logweaver::impl::query {
             case trim: return {call("trim")};
             case substring: return {call("lw_substring")};
             case like: return {call("lw_like")};
-            case length: return {call(is(input, ScalarType::binary) ? "length" : "lw_length")};
+            case length: return {call("lw_length")};
             case contains: case starts_with:
                 return {"(instr(" + x + ", " + y + (code == contains ? ") > 0)" : ") = 1)")};
             case ends_with:

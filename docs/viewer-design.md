@@ -3,7 +3,8 @@
 **Future design.** This document describes how the viewer should behave.
 W1 provides the query representation and static analysis. W2 adds
 [SQL generation](weaveql-sql-generation.md) for explicit retrieval contexts.
-The desktop application, text grammar, production execution service and delivery
+W3 provides [local execution](weaveql-query-execution.md).
+The desktop application, text grammar, network service and delivery
 protocol remain future work. Examples show intended expressions. They cannot yet be entered and run.
 
 ## Direction and technology choices
@@ -109,8 +110,9 @@ interval with no matches can advance L again.
 
 An event that occurred yesterday and arrived today is a new candidate.
 The time predicate still applies. The viewer decides how to label or display
-late arrivals. How to refresh runtime values between successive intervals,
-detect a change of database history and encode continuations remains open.
+late arrivals. The original NOW remains fixed across all intervals and
+retries. A fresh query samples a new time. Detection of database replacement
+and transport encoding remain open.
 
 ## Search without losing context
 
@@ -134,13 +136,19 @@ event counts and database ingestion positions.
 
 ## Ownership from delivery to display
 
+Each ordinary event carries its attachment format and length. Request
+content separately by ingestion ID and zero-based byte range. If retention
+has removed the event, report that the requested content is unavailable.
+The local executor finishes its read transaction before handing back data.
+
 A binary application protocol is preferred. Cap'n Proto is a serialization
 candidate. Neither serialization nor transport has been selected.
 
 | Concept | Responsibility |
 | --- | --- |
 | Logical query result | All selected events under the query and execution context |
-| Delivery page | A bounded portion with continuation information |
+| Logical page | The requested number of matches, possibly spanning several chunks |
+| Execution chunk | One owned pull result subject to event-count and byte targets |
 | Serialized response block | An independently serialized group of events |
 | Transport framing | How bytes are carried and delimited |
 | Display record | A viewer-owned C++ representation used for presentation |
@@ -148,7 +156,7 @@ candidate. Neither serialization nor transport has been selected.
 A single response, even for one page, may contain multiple blocks. Process
 each block as it arrives. Read each serialized event normally once, convert
 it into application-owned C++ data, release the block when finished and
-continue with the next. Strings, attachment data and other retained fields
+continue with the next. Strings, separately fetched attachment bytes and other retained fields
 must remain valid after the receive buffer is released. Repeated random
 access to that buffer is unnecessary. No step requires serializing the
 entire result at once. Block boundaries cannot change event identity,

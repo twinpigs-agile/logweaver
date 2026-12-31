@@ -1,0 +1,856 @@
+// File: tests/query/test_execution.cpp
+// SPDX-License-Identifier: GPL-3.0-only
+#include "../../src/query/sqliteexecutor.hpp"
+#include "../../src/query/sqlitelayout.hpp"
+#include "../../src/daemon/sqlitedatabase.hpp"
+#include "../../src/platform/clock.hpp"
+#include "../daemon/sql.hpp"
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <array>
+#include <fstream>
+#include <limits>
+#include <string_view>
+
+
+namespace logweaver::impl::query {
+
+    struct SQLiteReaderTestAccess {
+        static sqlite3* connection(SQLiteQueryExecutor& reader) { return reader.db_.get(); }
+    };
+
+    namespace {
+
+        namespace fs = std::filesystem;
+        using enum Opcode;
+        using enum PageStatus;
+        using Error = ExecutionErrorCode;
+        using Ids = std::vector<std::int64_t>;
+        constexpr auto high = std::numeric_limits<std::int64_t>::max();
+        constexpr auto huge = std::numeric_limits<std::uint64_t>::max();
+        constexpr auto hour = 3'600'000'000'000LL;
+        constexpr auto desc = Direction::descending;
+
+        auto since()
+        {
+            return op(greater_equal, Field::time, Value{Timestamp{0}});
+        }
+
+        auto program(Expression filter = Value{true})
+        {
+            return SemanticAnalyzer::analyze({.query = {op(logical_and, since(), std::move(filter))}});
+        }
+
+        void expect_error(Error code, auto action)
+        {
+            try {
+                action();
+                FAIL() << "Expected an execution diagnostic";
+            } catch (const ExecutionError& error) {
+                EXPECT_EQ(error.code, code) << error.what();
+            }
+        }
+
+        void idle(SQLiteQueryExecutor& reader)
+        {
+            auto* db = SQLiteReaderTestAccess::connection(reader);
+            EXPECT_EQ(sqlite3_db_readonly(db, "main"), 1);
+            EXPECT_TRUE(sqlite3_get_autocommit(db));
+            EXPECT_EQ(sqlite3_txn_state(db, "main"), SQLITE_TXN_NONE);
+            EXPECT_EQ(sqlite3_next_stmt(db, nullptr), nullptr);
+        }
+
+        Ids ids(const QueryChunk& chunk)
+        {
+            Ids result;
+            for (const auto& event : chunk.events)
+                result.push_back(event.ingestion_id);
+            return result;
+        }
+
+        class WeaveQLExecution : public ::testing::Test {
+        protected:
+            const fs::path directory = fs::temp_directory_path() /
+                ("LogWeaverReader" + std::to_string(platform::new_uuid().low));
+            const fs::path file = directory / "logweaver.db";
+            Timestamp time{12 * hour};
+            int samples{};
+            const AnalyzedProgram all = program();
+            bool created{};
+
+            void SetUp() override
+            {
+                created = fs::create_directory(directory);
+                ASSERT_TRUE(created);
+                daemon::SQLiteDatabase{directory};
+            }
+
+            void TearDown() override
+            {
+                if (created)
+                    fs::remove_all(directory);
+            }
+
+            SQLiteQueryExecutor reader(ChunkLimits limits = {})
+            {
+                return SQLiteQueryExecutor(file, limits, [&] { ++samples; return time; });
+            }
+
+            void write(const std::string& sql)
+            {
+                daemon::Sql(file).exec(sql.c_str());
+            }
+
+            void append(std::int64_t id, std::int64_t occurrence = 1, int severity = 2)
+            {
+                const auto key = std::to_string(id);
+                write("BEGIN IMMEDIATE; INSERT INTO events VALUES (X'01020304050607081112131415161718'," +
+                      key + ",4294967295,3,47,38,2," + std::to_string(occurrence) +
+                      ",'host','app',23,42," + std::to_string(severity) + ",'tag','msg','raw',X'0001FF'," +
+                      key + "); UPDATE database_state SET last_ingestion_id=" + key + "; COMMIT;");
+            }
+
+            QueryChunk pull(SQLiteQueryExecutor& db, const auto& input, const QueryRequest& request)
+            {
+                QueryExecutor& executor = db;
+                auto result = executor.execute(input, request);
+                idle(db);
+                EXPECT_EQ(result.status == exhausted, !result.next);
+                if (result.next)
+                    EXPECT_FALSE(result.events.empty());
+                if (result.events.empty()) {
+                    EXPECT_FALSE(result.first_id());
+                    EXPECT_FALSE(result.last_id());
+                } else {
+                    EXPECT_EQ(result.first_id(), result.events.front().ingestion_id);
+                    EXPECT_EQ(result.last_id(), result.events.back().ingestion_id);
+                }
+                return result;
+            }
+        };
+
+        TEST_F(WeaveQLExecution, A_EmptyAndOwnedFields)
+        {
+            auto db = reader();
+            const auto empty = pull(db, all, InitialRequest{4});
+            EXPECT_TRUE(empty.events.empty());
+            EXPECT_EQ(empty.start.origin.history, 0);
+            EXPECT_EQ(empty.start.origin.clock.now, time);
+            append(5, 40, 7);
+            write("UPDATE events SET counter=101, message=CAST(X'4100CEB2' AS TEXT), hostname='', tag=''");
+            const auto saved = [&] {
+                auto other = reader();
+                auto chunk = pull(other, program(op(equal, Field::blob,
+                    Value{Binary{std::byte{0}, std::byte{1}, std::byte{255}}})), InitialRequest{4});
+                EXPECT_EQ(ids(chunk), Ids{5});
+                append(9);
+                EXPECT_EQ(ids(pull(other, all, InitialRequest{4})), (Ids{5,9}));
+                return QueryChunk(std::move(chunk));
+            }();
+            const RetrievedEvent event{5, {0x0102030405060708, 0x1112131415161718}, 101, 0xffffffff, 3,
+                Timestamp{47}, Timestamp{38}, Duration{2}, Timestamp{40}, "", "app", 23, 42, Severity::system,
+                "", std::string("A\0\xce\xb2", 4), {"raw", 3}};
+            write("DELETE FROM events");
+            EXPECT_EQ(saved.events.at(0), event);
+            EXPECT_EQ(pull(db, all, InitialRequest{1}).start.origin.history, 9);
+        }
+
+        TEST_F(WeaveQLExecution, B_ExactBytesLookaheadAndOversizedRows)
+        {
+            for (int i = 1; i <= 6; ++i)
+                append(i);
+            const auto bytes = sizeof(RetrievedEvent) + 16; // host, app, tag, msg, raw
+            auto exact = reader({2, 2 * bytes});
+            auto chunk = pull(exact, all, InitialRequest{1'000'000});
+            EXPECT_EQ(ids(chunk), (Ids{1,2}));
+            EXPECT_EQ(chunk.bytes, 2 * bytes);
+            EXPECT_EQ(chunk.next->remaining, 999998u);
+            auto small = reader({10, 2 * bytes - 1});
+            EXPECT_EQ(ids(pull(small, all, InitialRequest{10})), Ids{1});
+            write("UPDATE events SET message=printf('%.*c',8192,'x') WHERE ingestion_id IN (3,4);"
+                  "UPDATE events SET blob=zeroblob(4194304) WHERE ingestion_id=5");
+            auto limited = reader({5, 3 * bytes});
+            chunk = pull(limited, all, InitialRequest{huge});
+            EXPECT_EQ(ids(chunk), (Ids{1,2}));
+            for (const auto id : {3,4}) {
+                chunk = pull(limited, all, chunk.next.value());
+                EXPECT_EQ(ids(chunk), Ids{id});
+                EXPECT_EQ(chunk.events.at(0).message, std::string(8192, 'x'));
+                EXPECT_EQ(chunk.bytes, bytes - 3 + 8192);
+            }
+            RecordProperty("oversize_bytes", std::to_string(chunk.bytes));
+            chunk = pull(limited, all, chunk.next.value());
+            EXPECT_EQ(ids(chunk), (Ids{5,6}));
+            EXPECT_EQ(chunk.events.at(0).attachment.size, 4194304u);
+            EXPECT_EQ(chunk.bytes, 2 * bytes);
+            EXPECT_EQ(chunk.status, exhausted);
+            RecordProperty("ordinary_bytes", std::to_string(bytes));
+        }
+
+        TEST_F(WeaveQLExecution, B_CountBoundariesAndLargeLimits)
+        {
+            for (int i = 1; i <= 3; ++i)
+                append(i);
+            auto db = reader({2});
+            const auto first = pull(db, all, InitialRequest{huge});
+            EXPECT_EQ(ids(first), (Ids{1,2}));
+            EXPECT_EQ(first.status, more_in_page);
+            EXPECT_EQ(first.next->remaining, huge - 2);
+            const auto final = pull(db, all, first.next.value());
+            EXPECT_EQ(ids(final), Ids{3});
+            EXPECT_EQ(final.status, exhausted);
+            write("DELETE FROM events WHERE ingestion_id=3");
+            EXPECT_EQ(pull(db, all, InitialRequest{2}).status, exhausted);
+            constexpr auto maximum = std::numeric_limits<std::size_t>::max();
+            auto large = reader({maximum, maximum, maximum});
+            EXPECT_EQ(ids(pull(large, all, InitialRequest{huge})), (Ids{1,2}));
+            auto tiny = reader({1, 1});
+            EXPECT_EQ(ids(pull(tiny, all, InitialRequest{3})), Ids{1});
+        }
+
+        TEST_F(WeaveQLExecution, C_BidirectionalHistory)
+        {
+            append(1, 40);
+            append(3, 2);
+            append(7, 2);
+            append(8, 30);
+            auto db = reader({1});
+            const auto bounded = program(op(equal, op(count, subquery({})), Value{4}));
+            const auto first = pull(db, bounded, InitialRequest{2});
+            const auto origin = first.start.origin;
+            EXPECT_EQ(ids(first), Ids{1});
+            EXPECT_EQ(first.status, more_in_page);
+            append(10, 1);
+            const auto second = pull(db, bounded, first.next.value());
+            EXPECT_EQ(ids(second), Ids{3});
+            EXPECT_EQ(second.status, more_pages);
+            EXPECT_EQ(second.next->remaining, 2u);
+            EXPECT_EQ(ids(pull(db, bounded, second.next.value())), Ids{7});
+            EXPECT_EQ(ids(pull(db, all, HistoryRequest{origin, 2, 7, desc})), Ids{3});
+            EXPECT_EQ(ids(pull(db, all, HistoryRequest{origin, 2, 7})), Ids{8});
+            const auto backward = pull(db, all, InitialRequest{2, desc});
+            EXPECT_EQ(ids(backward), Ids{10});
+            EXPECT_EQ(ids(pull(db, all, backward.next.value())), Ids{8});
+            write("DELETE FROM events WHERE ingestion_id IN (3,7)");
+            EXPECT_EQ(ids(pull(db, all, first.next.value())), Ids{8});
+            EXPECT_TRUE(pull(db, bounded, first.next.value()).events.empty());
+            const auto empty = pull(db, all, HistoryRequest{origin, 3, 8});
+            EXPECT_TRUE(empty.events.empty());
+            EXPECT_EQ(ids(pull(db, all, HistoryRequest{empty.start.origin, 1, 8, desc})), Ids{1});
+        }
+
+        TEST_F(WeaveQLExecution, D_IntervalsAcrossPagesAndRetries)
+        {
+            auto db = reader({1});
+            const auto origin = pull(db, all, InitialRequest{10}).start.origin;
+            EXPECT_EQ(pull(db, all, IncrementRequest{origin, 2, 0}).completed_through(), 0);
+            append(1);
+            const auto initial = pull(db, all, IncrementRequest{origin, 2, 0});
+            EXPECT_EQ(ids(initial), Ids{1});
+            EXPECT_EQ(initial.completed_through(), 1);
+            const auto earlier = subquery({.predicate = op(equal, Field::counter, Value{1})});
+            const auto query = program(op(in, Field::pid, field_of(earlier, Field::pid)));
+            for (int i = 2; i <= 5; ++i)
+                append(i);
+            auto chunk = pull(db, query, IncrementRequest{origin, 2, 1});
+            EXPECT_EQ(ids(chunk), Ids{2});
+            EXPECT_FALSE(chunk.completed_through());
+            EXPECT_EQ(std::get<IncrementalPage>(chunk.next->page).continuation, 2);
+            append(6);
+            const auto retry = chunk.next.value();
+            chunk = pull(db, query, retry);
+            EXPECT_EQ(ids(chunk), Ids{3});
+            EXPECT_EQ(chunk.status, more_pages);
+            EXPECT_FALSE(chunk.completed_through());
+            EXPECT_EQ(ids(pull(db, query, retry)), Ids{3});
+            EXPECT_EQ(ids(pull(db, query, chunk.start)), Ids{3});
+            EXPECT_EQ(std::get<IncrementalPage>(chunk.next->page).upper, 5);
+            write("DELETE FROM events WHERE ingestion_id=4");
+            chunk = pull(db, query, chunk.next.value());
+            EXPECT_EQ(ids(chunk), Ids{5});
+            EXPECT_EQ(chunk.completed_through(), 5);
+            EXPECT_EQ(ids(pull(db, query, IncrementRequest{origin, 2, 5})), Ids{6});
+            EXPECT_TRUE(pull(db, all, HistoryRequest{origin, 10}).events.empty());
+            const auto none = pull(db, program(Value{false}), IncrementRequest{origin, 2, 1});
+            EXPECT_TRUE(none.events.empty());
+            EXPECT_EQ(none.completed_through(), 6);
+        }
+
+        TEST_F(WeaveQLExecution, D_MaximumCoordinatesAndByteStop)
+        {
+            append(high - 2);
+            auto db = reader({10, 1});
+            const auto origin = pull(db, all, InitialRequest{2}).start.origin;
+            append(high - 1);
+            append(high);
+            auto part = pull(db, all, IncrementRequest{origin, huge, high - 2});
+            EXPECT_EQ(ids(part), Ids{high - 1});
+            EXPECT_EQ(std::get<IncrementalPage>(part.next->page).continuation, high - 1);
+            part = pull(db, all, part.next.value());
+            EXPECT_EQ(ids(part), Ids{high});
+            EXPECT_EQ(part.completed_through(), high);
+            EXPECT_EQ(pull(db, all, IncrementRequest{origin, 2, high}).completed_through(), high);
+        }
+
+        TEST_F(WeaveQLExecution, E_OneClockAcrossQueriesAndSearch)
+        {
+            append(1, 10 * hour);
+            append(2, 11 * hour);
+            append(3, 12 * hour);
+            const Program input{.bindings = {{"end", Variable{"NOW"}}, {"alias", Variable{"end"}},
+                {"start", op(subtract, Variable{"alias"}, Value{Duration{hour}})}},
+                .query = {op(logical_and, ComparisonChain{{Variable{"start"}, Field::time, Variable{"alias"}},
+                                                         {less_equal, less_equal}},
+                    op(exists, subquery({.predicate = op(equal, Field::time, Variable{"NOW"})})))}};
+            auto search = SemanticAnalyzer::analyze_search(input, op(equal, Field::time, Variable{"NOW"}));
+            auto& primary = search.program();
+            auto db = reader({1});
+            const auto original = pull(db, primary, InitialRequest{10});
+            const auto origin = original.start.origin;
+            EXPECT_EQ(origin.clock.now, Timestamp{12 * hour});
+            EXPECT_EQ(ids(original), Ids{2});
+            time = {13 * hour};
+            append(4, 11 * hour + hour / 2);
+            append(5, 12 * hour);
+            EXPECT_EQ(ids(pull(db, primary, original.next.value())), Ids{3});
+            EXPECT_EQ(ids(pull(db, search, HistoryRequest{origin, 1, 2})), Ids{3});
+            auto update = pull(db, primary, IncrementRequest{origin, 5, 3});
+            EXPECT_EQ(ids(update), Ids{4});
+            time = {15 * hour};
+            append(6, 14 * hour);
+            append(7, 11 * hour);
+            append(8, 15 * hour);
+            EXPECT_EQ(ids(pull(db, primary, update.next.value())), Ids{5});
+            update = pull(db, primary, update.next.value());
+            EXPECT_EQ(update.completed_through(), 5);
+            update = pull(db, primary, IncrementRequest{origin, 5, 5});
+            EXPECT_EQ(ids(update), Ids{7});
+            EXPECT_EQ(update.completed_through(), 8);
+            EXPECT_EQ(update.start.origin.clock.now, origin.clock.now);
+            EXPECT_EQ(ids(pull(db, primary, original.start)), Ids{2});
+            EXPECT_EQ(samples, 1);
+            const auto fresh = pull(db, primary, InitialRequest{10});
+            EXPECT_EQ(fresh.start.origin.clock.now, time);
+            EXPECT_EQ(ids(fresh), Ids{6});
+            EXPECT_EQ(samples, 2);
+        }
+
+        TEST_F(WeaveQLExecution, F_SearchPreservesScope)
+        {
+            append(1, 10);
+            append(3, 20, 4);
+            append(6, 50);
+            append(9, 30, 6);
+            const Program input{.bindings = {{"level", NamedConstant{"error"}}},
+                .query = {op(logical_and, since(), op(equal, op(count, subquery({})), Value{4}))}};
+            const auto errors = SemanticAnalyzer::analyze_search(input,
+                op(greater_equal, Field::severity, Variable{"level"}));
+            const auto named = SemanticAnalyzer::analyze_search(input,
+                op(logical_and, op(equal, Field::process, Value{"app"}), op(equal, Field::tag, Value{"tag"}),
+                   op(less, Field::time, Value{Timestamp{40}})));
+            auto db = reader();
+            const auto origin = pull(db, errors.program(), InitialRequest{4}).start.origin;
+            append(11, 15, 7);
+            EXPECT_EQ(ids(pull(db, errors, HistoryRequest{origin, 1, 1})), Ids{3});
+            EXPECT_EQ(ids(pull(db, errors, HistoryRequest{origin, 1, 9, desc})), Ids{3});
+            EXPECT_EQ(ids(pull(db, named, HistoryRequest{origin, 1, 3})), Ids{9});
+            EXPECT_EQ(ids(pull(db, named.program(), HistoryRequest{origin, 2, 3})), (Ids{6,9}));
+            EXPECT_TRUE(pull(db, errors, HistoryRequest{origin, 1, 9}).events.empty());
+        }
+
+        TEST_F(WeaveQLExecution, G_IndividualEventsAndIndex)
+        {
+            append(1);
+            append(7);
+            write("UPDATE events SET blob=zeroblob(4194304) WHERE ingestion_id=7");
+            auto db = reader({1});
+            const auto page = pull(db, all, InitialRequest{2});
+            QueryExecutor& executor = db;
+            EXPECT_EQ(executor.get_event(1), page.events.front());
+            const auto last = executor.get_event(7);
+            EXPECT_EQ(last.attachment, (AttachmentInfo{"raw", 4194304}));
+            idle(db);
+            EXPECT_EQ(pull(db, all, page.next.value()).events.at(0), last);
+            write("DELETE FROM events WHERE ingestion_id=1");
+            for (const auto id : {1,2})
+                expect_error(Error::not_found, [&] { (void)executor.get_event(id); });
+            for (const auto id : {0,-1})
+                expect_error(Error::invalid_request, [&] { (void)executor.get_event(id); });
+            idle(db);
+            const auto plan = daemon::Sql(file).plan(layout::event_lookup().c_str());
+            RecordProperty("event_lookup", plan);
+            EXPECT_NE(plan.find("events_ingestion_id"), plan.npos);
+        }
+
+        TEST_F(WeaveQLExecution, H_RangesAndMetadata)
+        {
+            append(1);
+            append(2);
+            append(3);
+            write("UPDATE events SET blob=X'' WHERE ingestion_id=1;"
+                  "UPDATE events SET blob=X'FF' WHERE ingestion_id=2");
+            auto db = reader();
+            const auto empty = db.read_attachment({1, 0, huge});
+            EXPECT_EQ(empty.total_size, 0u);
+            EXPECT_FALSE(empty.has_more());
+            EXPECT_TRUE(empty.data.empty());
+            EXPECT_EQ(db.read_attachment({2, 0, huge}).data, Binary{std::byte{255}});
+            const Binary content{std::byte{0}, std::byte{1}, std::byte{255}};
+            EXPECT_EQ(db.read_attachment({3, 0, 3}).data, content);
+            EXPECT_EQ(db.read_attachment({3, 0, 1}).data, Binary{std::byte{0}});
+            EXPECT_EQ(db.read_attachment({3, 1, 1}).data, Binary{std::byte{1}});
+            EXPECT_EQ(db.read_attachment({3, 2, huge}).data, Binary{std::byte{255}});
+            const auto end = db.read_attachment({3, 3, 123});
+            EXPECT_FALSE(end.has_more());
+            EXPECT_TRUE(end.data.empty());
+            const auto zero = db.read_attachment({3, 1, 0});
+            EXPECT_TRUE(zero.has_more());
+            EXPECT_EQ(zero.total_size, 3u);
+            EXPECT_EQ(zero.offset, 1u);
+            EXPECT_TRUE(zero.data.empty());
+            expect_error(Error::invalid_range, [&] { (void)db.read_attachment({3, 4, 0}); });
+            expect_error(Error::invalid_range, [&] { (void)db.read_attachment({3, huge, huge}); });
+            expect_error(Error::not_found, [&] { (void)db.read_attachment({4, 0, 1}); });
+            expect_error(Error::invalid_request, [&] { (void)db.read_attachment({0, 0, 1}); });
+            idle(db);
+            const auto plan = daemon::Sql(file).plan(layout::attachment_lookup);
+            RecordProperty("attachment_lookup", plan);
+            EXPECT_NE(plan.find("events_ingestion_id"), plan.npos);
+        }
+
+        TEST_F(WeaveQLExecution, H_ReassembleAndRetain)
+        {
+            append(1);
+            auto db = reader({1, 1024, 4096});
+            const auto original = pull(db, all, InitialRequest{3});
+            append(2);
+            append(3);
+            const auto increment = pull(db, all, IncrementRequest{original.start.origin, 10, 1});
+            Binary expected;
+            std::string hex;
+            constexpr std::string_view digits = "0123456789ABCDEF";
+            for (unsigned i = 0; i < 65539; ++i) {
+                const auto b = (i * 31 + i / 256) & 255;
+                expected.push_back(static_cast<std::byte>(b));
+                hex += digits[b >> 4];
+                hex += digits[b & 15];
+            }
+            write("UPDATE events SET blob=X'" + hex + "' WHERE ingestion_id=1");
+            Binary result;
+            for (std::size_t offset = 0; offset < expected.size(); offset += 4096) {
+                const auto bytes = db.read_attachment({1, offset, huge});
+                idle(db);
+                EXPECT_EQ(bytes.offset, offset);
+                EXPECT_EQ(bytes.total_size, expected.size());
+                EXPECT_EQ(bytes.data.size(), std::min<std::size_t>(4096, expected.size() - offset));
+                EXPECT_EQ(bytes.has_more(), offset + bytes.data.size() < expected.size());
+                result.insert(result.end(), bytes.data.begin(), bytes.data.end());
+            }
+            EXPECT_EQ(result, expected);
+            const auto saved = reader().read_attachment({1, 65536, 3});
+            EXPECT_EQ(saved.data, db.read_attachment({1, 65536, huge}).data);
+            EXPECT_EQ(ids(pull(db, all, original.start)), Ids{1});
+            EXPECT_EQ(ids(pull(db, all, increment.next.value())), Ids{3});
+            write("DELETE FROM events WHERE ingestion_id=1");
+            expect_error(Error::not_found, [&] { (void)db.read_attachment({1, 4096, 3}); });
+            EXPECT_EQ(saved.data, Binary(expected.end() - 3, expected.end()));
+            idle(db);
+        }
+
+        TEST_F(WeaveQLExecution, I_ReadTransactionsAndStatementCounts)
+        {
+            append(1);
+            append(2);
+            auto db = reader({1});
+            auto other = reader();
+            idle(db);
+            int count{};
+            auto* handle = SQLiteReaderTestAccess::connection(db);
+            ASSERT_EQ(sqlite3_trace_v2(handle, SQLITE_TRACE_STMT, [](unsigned, void* context, void*, void*) {
+                ++*static_cast<int*>(context);
+                return 0;
+            }, &count), SQLITE_OK);
+            const auto held = pull(db, all, InitialRequest{2});
+            EXPECT_EQ(count, 4); // BEGIN, watermark, SELECT, COMMIT.
+            count = 0;
+            append(3);
+            EXPECT_EQ(ids(pull(db, all, held.next.value())), Ids{2});
+            EXPECT_EQ(count, 3);
+            count = 0;
+            EXPECT_EQ(ids(pull(db, all, IncrementRequest{held.start.origin, 2, 2})), Ids{3});
+            EXPECT_EQ(count, 4);
+            count = 0;
+            EXPECT_EQ(db.get_event(1).ingestion_id, 1);
+            idle(db);
+            EXPECT_EQ(count, 3);
+            count = 0;
+            EXPECT_EQ(db.read_attachment({1, 0, 2}).data.size(), 2u);
+            idle(db);
+            EXPECT_EQ(count, 3);
+            sqlite3_trace_v2(handle, 0, nullptr, nullptr);
+            EXPECT_EQ(ids(held), Ids{1});
+            EXPECT_EQ(ids(pull(other, all, InitialRequest{4})), (Ids{1,2,3}));
+        }
+
+        TEST_F(WeaveQLExecution, I_SameSnapshotWhileSampling)
+        {
+            append(1);
+            auto other = reader();
+            SQLiteQueryExecutor db(file, {}, [&] {
+                auto* handle = SQLiteReaderTestAccess::connection(db);
+                EXPECT_EQ(sqlite3_txn_state(handle, "main"), SQLITE_TXN_READ);
+                EXPECT_FALSE(sqlite3_get_autocommit(handle));
+                write("DELETE FROM events WHERE ingestion_id=1");
+                append(2);
+                EXPECT_EQ(ids(pull(other, all, InitialRequest{4})), Ids{2});
+                return time;
+            });
+            const auto held = pull(db, all, InitialRequest{2});
+            EXPECT_EQ(ids(held), Ids{1});
+            EXPECT_EQ(held.start.origin.history, 1);
+            EXPECT_TRUE(pull(db, all, held.start).events.empty());
+            EXPECT_EQ(ids(held), Ids{1});
+        }
+
+        TEST_F(WeaveQLExecution, J_ValidationAndRetry)
+        {
+            for (auto limits : {ChunkLimits{0}, ChunkLimits{1, 0}, ChunkLimits{1, 1, 0}})
+                expect_error(Error::invalid_limits, [&] { (void)reader(limits); });
+            append(1);
+            append(2);
+            auto db = reader();
+            const auto origin = pull(db, all, InitialRequest{1}).start.origin;
+            const auto reject = [&](Error code, const QueryRequest& request) {
+                expect_error(code, [&] { (void)db.execute(all, request); });
+                idle(db);
+            };
+            reject(Error::invalid_request, InitialRequest{0});
+            reject(Error::invalid_continuation, HistoryRequest{origin, 1, 3});
+            reject(Error::invalid_continuation, HistoryRequest{origin, 1, -1});
+            reject(Error::invalid_continuation, IncrementRequest{origin, 1, 1});
+            reject(Error::invalid_continuation, IncrementRequest{origin, 1, 3});
+            reject(Error::invalid_continuation, Continuation{origin, 1, 0, HistoricalPage{2}});
+            reject(Error::invalid_continuation, Continuation{origin, 1, 2, HistoricalPage{2}});
+            reject(Error::invalid_continuation, Continuation{origin, 1, 1, HistoricalPage{3}});
+            reject(Error::invalid_continuation, Continuation{origin, 1, 1, IncrementalPage{2, 3, 4}});
+            const auto bad = program(op(exists, subquery({.limit = huge})));
+            expect_error(Error::generation, [&] { (void)db.execute(bad, InitialRequest{2}); });
+            idle(db);
+            write("UPDATE events SET tid=0 WHERE ingestion_id=1");
+            const auto overflow = program(op(greater, op(sum, op(list, Value{high}, Field::tid)), Value{0}));
+            expect_error(Error::evaluation, [&] { (void)db.execute(overflow, InitialRequest{2}); });
+            idle(db);
+            EXPECT_EQ(ids(pull(db, all, InitialRequest{2})), (Ids{1,2}));
+            write("UPDATE events SET record_crc=-1 WHERE ingestion_id=2");
+            expect_error(Error::representation, [&] { (void)db.execute(all, InitialRequest{2}); });
+            idle(db);
+            write("UPDATE events SET record_crc=0");
+            EXPECT_EQ(ids(pull(db, all, InitialRequest{2})), (Ids{1,2}));
+        }
+
+        TEST_F(WeaveQLExecution, J_ReadOnlySchemaAndContention)
+        {
+            const auto missing = directory / "missing.db";
+            expect_error(Error::unavailable, [&] { SQLiteQueryExecutor invalid(missing); });
+            EXPECT_FALSE(fs::exists(missing));
+            {
+                daemon::Sql writer(file);
+                writer.exec("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; UPDATE database_state SET last_ingestion_id=1");
+                expect_error(Error::contention, [&] { (void)reader(); });
+                writer.exec("ROLLBACK");
+            }
+            {
+                auto db = reader();
+                idle(db);
+            }
+            write("PRAGMA user_version=2");
+            const auto bytes = [&] {
+                std::ifstream input(file, std::ios::binary);
+                return std::string(std::istreambuf_iterator<char>(input), {});
+            };
+            const auto original = bytes();
+            ASSERT_FALSE(original.empty());
+            expect_error(Error::incompatible_schema, [&] { (void)reader(); });
+            EXPECT_EQ(bytes(), original);
+            write("PRAGMA user_version=3; DROP INDEX events_ingestion_id");
+            expect_error(Error::incompatible_schema, [&] { (void)reader(); });
+        }
+
+        TEST_F(WeaveQLExecution, D_EmptyAfterRetentionAndChangedNestedResult)
+        {
+            append(1, 40);
+            append(4, 30);
+            const auto earliest = op(min, field_of(subquery({}), Field::time));
+            const auto matches = program(op(greater, Field::time, earliest));
+            auto db = reader({1});
+            const auto original = pull(db, matches, InitialRequest{4});
+            EXPECT_EQ(ids(original), Ids{1});
+            append(8, 20);
+            append(9, 50);
+            append(11, 60);
+            const auto part = pull(db, matches, IncrementRequest{original.start.origin, 4, 4});
+            // ID 4 now satisfies the predicate but belongs to the prior history.
+            EXPECT_EQ(ids(part), Ids{9});
+            EXPECT_EQ(std::get<IncrementalPage>(part.next->page).continuation, 9);
+            write("DELETE FROM events WHERE ingestion_id=11");
+            const auto end = pull(db, matches, part.next.value());
+            EXPECT_TRUE(end.events.empty());
+            EXPECT_EQ(end.completed_through(), 11);
+            append(12, 1);
+            EXPECT_EQ(ids(pull(db, matches, HistoryRequest{original.start.origin, 3})), Ids{1});
+            EXPECT_TRUE(pull(db, matches, IncrementRequest{original.start.origin, 3, 11}).events.empty());
+        }
+
+        TEST_F(WeaveQLExecution, E_OpenUpperBoundDoesNotMoveLowerBound)
+        {
+            const auto lower = SemanticAnalyzer::analyze({.query = {
+                op(greater_equal, Field::time, op(subtract, Variable{"NOW"}, Value{Duration{hour}}))}});
+            auto db = reader();
+            const auto initial = pull(db, lower, InitialRequest{5});
+            time = {15 * hour};
+            append(1, 11 * hour - 1);
+            append(2, 11 * hour);
+            append(3, 14 * hour);
+            EXPECT_EQ(ids(pull(db, lower, IncrementRequest{initial.start.origin, 5, 0})), (Ids{2,3}));
+            EXPECT_EQ(samples, 1);
+        }
+
+        TEST_F(WeaveQLExecution, J_PreparationAndBindingRecovery)
+        {
+            append(1);
+            auto db = reader();
+            auto* handle = SQLiteReaderTestAccess::connection(db);
+            const auto size = sqlite3_limit(handle, SQLITE_LIMIT_VARIABLE_NUMBER, 1);
+            expect_error(Error::preparation, [&] { (void)db.execute(all, InitialRequest{1}); });
+            idle(db);
+            sqlite3_limit(handle, SQLITE_LIMIT_VARIABLE_NUMBER, size);
+
+            // A bound text value exceeds the connection's temporary resource limit.
+            const auto filter = program(op(equal, Field::message, Value{std::string(4096, 'a')}));
+            const auto length = sqlite3_limit(handle, SQLITE_LIMIT_LENGTH, 2048);
+            expect_error(Error::resource, [&] { (void)db.execute(filter, InitialRequest{1}); });
+            idle(db);
+            sqlite3_limit(handle, SQLITE_LIMIT_LENGTH, length);
+            EXPECT_EQ(ids(pull(db, all, InitialRequest{1})), Ids{1});
+        }
+
+        TEST_F(WeaveQLExecution, J_FailedCommitReleasesReader)
+        {
+            append(1);
+            auto db = reader();
+            auto* handle = SQLiteReaderTestAccess::connection(db);
+            ASSERT_EQ(sqlite3_set_authorizer(handle, [](void*, int op, const char* verb,
+                                                       const char*, const char*, const char*) {
+                return op == SQLITE_TRANSACTION && std::string_view(verb) == "COMMIT" ? SQLITE_DENY : SQLITE_OK;
+            }, nullptr), SQLITE_OK);
+            expect_error(Error::transaction, [&] { (void)db.execute(all, InitialRequest{2}); });
+            idle(db);
+            sqlite3_set_authorizer(handle, nullptr, nullptr);
+            EXPECT_EQ(ids(pull(db, all, InitialRequest{2})), Ids{1});
+        }
+
+        class MetadataLimit {
+        public:
+            explicit MetadataLimit(SQLiteQueryExecutor& reader)
+                : db_(SQLiteReaderTestAccess::connection(reader)),
+                  previous_(sqlite3_limit(db_, SQLITE_LIMIT_LENGTH, 64 * 1024)) {}
+
+            ~MetadataLimit() { sqlite3_limit(db_, SQLITE_LIMIT_LENGTH, previous_); }
+
+        private:
+            sqlite3* db_;
+            int previous_;
+        };
+
+        TEST_F(WeaveQLExecution, W31_A_ReducedEventAndField)
+        {
+            for (int i = 1; i <= 5; ++i)
+                append(i);
+            write("UPDATE events SET pid=ingestion_id, blob=zeroblob(4194304)");
+            auto db = reader();
+            const MetadataLimit limit(db);
+            const auto events = subquery({});
+            const auto run = [&](Expression pid) {
+                return ids(pull(db, program(op(equal, Field::pid, std::move(pid))), InitialRequest{10}));
+            };
+            const auto ordinary = pull(db, all, InitialRequest{10});
+            EXPECT_EQ(ids(ordinary), (Ids{1,2,3,4,5}));
+            EXPECT_EQ(ordinary.events.front().attachment.size, 4194304u);
+            for (auto end : {first, last}) {
+                const auto projected = run(op(end, field_of(events, Field::pid)));
+                EXPECT_EQ(projected, Ids{end == first ? 1 : 5});
+                EXPECT_EQ(run(field_of(op(end, events), Field::pid)), projected);
+            }
+        }
+
+        TEST_F(WeaveQLExecution, W31_A_MetadataAndCardinality)
+        {
+            append(1, 30);
+            append(2, 10, 4);
+            write("UPDATE events SET blob=zeroblob(1048576)");
+            auto db = reader();
+            const MetadataLimit limit(db);
+            const auto events = subquery({});
+            const auto one = subquery({.predicate = op(equal, Field::counter, Value{2})});
+            const auto none = subquery({.limit = 0});
+            const auto match = [&](Expression predicate) {
+                return ids(pull(db, program(std::move(predicate)), InitialRequest{10}));
+            };
+            for (auto field : {Field::storage_id, Field::counter, Field::record_crc, Field::ring, Field::received_ns,
+                               Field::time_base, Field::monotonic_ns, Field::time, Field::hostname, Field::process,
+                               Field::pid, Field::tid, Field::severity, Field::tag, Field::message, Field::format}) {
+                SCOPED_TRACE(static_cast<int>(field));
+                EXPECT_EQ(match(op(logical_and, op(equal, Field::counter, Value{1}),
+                                   op(equal, field, field_of(op(first, events), field)))), Ids{1});
+            }
+            EXPECT_EQ(match(op(equal, Field::severity, field_of(op(last, events), Field::severity))), Ids{2});
+            EXPECT_EQ(match(op(equal, Field::time, field_of(op(single, one), Field::time))), Ids{2});
+            EXPECT_EQ(match(op(is_null, op(single, op(length, field_of(events, Field::blob))))), (Ids{1,2}));
+            EXPECT_EQ(match(op(equal, op(length, field_of(op(single, one), Field::blob)), Value{1048576})), (Ids{1,2}));
+            for (const auto& absent : {op(first, none), op(last, none), op(single, events), op(single, none)}) {
+                EXPECT_EQ(match(op(logical_and, op(is_null, absent), op(is_null, field_of(absent, Field::pid)),
+                                   op(is_null, op(length, field_of(absent, Field::blob))))), (Ids{1,2}));
+            }
+        }
+
+        TEST_F(WeaveQLExecution, W31_B_OrderedAliasesAndPredicates)
+        {
+            append(1, 40);
+            append(2, 20, 4);
+            append(3, 20, 4);
+            append(4, 20, 2);
+            write("UPDATE events SET pid=ingestion_id, blob=zeroblob(1048576)");
+            auto db = reader();
+            const MetadataLimit limit(db);
+            const auto events = subquery({.order_by = {{Field::time}, {Field::severity, desc}}, .limit = 2});
+            const Variable a{"a"}, b{"b"}, c{"c"};
+            const auto candidates = subquery({
+                .predicate = op(equal, Field::pid, field_of(b, Field::pid)),
+                .order_by = {{field_of(c, Field::time)}, {Field::counter}}, .limit = 1});
+            const auto predicate = op(logical_and, since(), op(is_not_null, a), op(is_not_null, c),
+                op(equal, op(tuple, field_of(a, Field::pid), field_of(b, Field::hostname), field_of(b, Field::severity)),
+                          op(tuple, Value{2}, Value{"host"}, NamedConstant{"error"})),
+                op(equal, op(tuple, field_of(c, Field::pid), field_of(c, Field::time)),
+                          op(tuple, Value{3}, Value{Timestamp{20}})),
+                op(equal, field_of(op(first, op(list, b, c)), Field::pid), field_of(a, Field::pid)),
+                op(equal, op(count, events), Value{2}), op(exists, candidates),
+                op(in, Field::pid, field_of(events, Field::pid)),
+                op(equal, Field::pid, field_of(op(single, candidates), Field::pid)));
+            const auto input = SemanticAnalyzer::analyze({
+                .bindings = {{"events", events}, {"copy", Variable{"events"}}, {"a", op(first, Variable{"copy"})},
+                             {"other", a}, {"b", Variable{"other"}}, {"c", op(last, events)}},
+                .query = {predicate}});
+            EXPECT_EQ(ids(pull(db, input, InitialRequest{10})), Ids{2});
+        }
+
+        TEST_F(WeaveQLExecution, W31_C_LengthAndBinaryValues)
+        {
+            for (int i = 1; i <= 5; ++i)
+                append(i);
+            write("UPDATE events SET blob=zeroblob(CASE ingestion_id WHEN 1 THEN 0 WHEN 3 THEN 65536 "
+                  "WHEN 4 THEN 1048576 ELSE 4194304 END) WHERE ingestion_id<>2");
+            auto db = reader();
+            const auto events = subquery({.order_by = {{Field::counter, desc}}, .limit = 3});
+            const auto first_blob = field_of(op(first, events), Field::blob);
+            const auto blobs = field_of(events, Field::blob);
+            const auto small = subquery({.predicate = op(equal, Field::counter, Value{2})});
+            {
+                const MetadataLimit limit(db);
+                const auto input = SemanticAnalyzer::analyze({
+                    .bindings = {{"bytes", first_blob}, {"alias", Variable{"bytes"}}, {"values", blobs}},
+                    .query = {op(logical_and, since(),
+                        op(equal, field_of(op(first, events), Field::format), Value{"raw"}),
+                        op(equal, op(length, Variable{"alias"}), Value{4194304}),
+                        op(equal, op(length, op(last, op(list, Value{nullptr}, first_blob))), Value{4194304}),
+                        op(equal, op(length, field_of(op(last, events), Field::blob)), Value{65536}),
+                        op(equal, op(length, op(first, Variable{"values"})), Value{4194304}),
+                        op(equal, op(length, op(last, blobs)), Value{65536}),
+                        op(equal, op(length, op(single, field_of(small, Field::blob))), Value{3}),
+                        op(is_not_null, first_blob),
+                        op(in, Value{1048576}, op(length, blobs)),
+                        op(exists, subquery({.predicate = op(equal, op(length, Field::blob), Value{4194304})})))}});
+                const auto chunk = pull(db, input, InitialRequest{10});
+                EXPECT_EQ(ids(chunk), (Ids{1,2,3,4,5}));
+                const std::array sizes{0u, 3u, 65536u, 1048576u, 4194304u};
+                for (std::size_t i = 0; i < sizes.size(); ++i)
+                    EXPECT_EQ(chunk.events.at(i).attachment.size, sizes[i]);
+                EXPECT_EQ(chunk.bytes, 5 * (sizeof(RetrievedEvent) + 16));
+            }
+            const Binary bytes{std::byte{0}, std::byte{1}, std::byte{255}};
+            const auto binary = program(op(logical_and,
+                op(equal, field_of(op(first, small), Field::blob), Value{bytes}),
+                op(equal, op(length, first_blob), Value{4194304}),
+                op(equal, first_blob, Field::blob)));
+            EXPECT_EQ(ids(pull(db, binary, InitialRequest{10})), Ids{5});
+            EXPECT_EQ(db.read_attachment({2, 0, 3}).data, bytes);
+            EXPECT_EQ(db.read_attachment({5, 4194302, 5}).data, Binary(2));
+            idle(db);
+        }
+
+        TEST_F(WeaveQLExecution, W31_D_UnusedAndDeliveredText)
+        {
+            append(1, 12, 4);
+            append(2);
+            write("UPDATE events SET message=printf('%.*c',131072,'x')||char(0)||'tail', "
+                  "tag=printf('%.*c',131072,'t'), format=printf('%.*c',131072,'f'), "
+                  "hostname=printf('%.*c',131072,'h'), process=printf('%.*c',131072,'p') WHERE ingestion_id=1");
+            auto db = reader({10, 1024});
+            const auto begin = op(first, subquery({.limit = 1}));
+            {
+                const MetadataLimit limit(db);
+                const auto input = program(op(logical_and, op(equal, Field::counter, Value{2}),
+                    op(equal, field_of(begin, Field::pid), Value{23}),
+                    op(equal, field_of(begin, Field::severity), NamedConstant{"error"})));
+                EXPECT_EQ(ids(pull(db, input, InitialRequest{10})), Ids{2});
+            }
+            const auto text = std::string(131072, 'x') + std::string("\0tail", 5);
+            const auto input = program(op(equal, field_of(begin, Field::message), Value{text}));
+            const auto part = pull(db, input, InitialRequest{10});
+            EXPECT_EQ(ids(part), Ids{1});
+            EXPECT_GT(part.bytes, 1024u);
+            EXPECT_EQ(part.events.at(0).message, text);
+            EXPECT_EQ(part.events.at(0).tag, std::string(131072, 't'));
+            EXPECT_EQ(part.events.at(0).attachment.format, std::string(131072, 'f'));
+            EXPECT_EQ(ids(pull(db, input, part.next.value())), Ids{2});
+        }
+
+        TEST_F(WeaveQLExecution, W31_E_HistorySearchAndIntervals)
+        {
+            append(1, 12 * hour);
+            append(2, 11 * hour);
+            write("UPDATE events SET blob=zeroblob(1048576)");
+            auto db = reader({1});
+            const auto earlier = subquery({.predicate = op(equal, Field::time, Variable{"NOW"})});
+            const auto key = field_of(op(first, earlier), Field::pid);
+            const auto filter = op(equal, Field::pid, key);
+            const auto search = SemanticAnalyzer::analyze_search(
+                {.query = {op(logical_and, since(), filter)}},
+                op(equal, Field::counter, field_of(op(last, subquery({})), Field::counter)));
+            const auto& input = search.program();
+            const MetadataLimit limit(db);
+            const auto start = pull(db, input, InitialRequest{3});
+            EXPECT_EQ(ids(start), Ids{1});
+            const auto origin = start.start.origin;
+            append(3);
+            append(4);
+            time = {15 * hour};
+            EXPECT_EQ(ids(pull(db, input, start.next.value())), Ids{2});
+            EXPECT_EQ(ids(pull(db, search, HistoryRequest{origin, 1, 1})), Ids{2});
+            auto part = pull(db, input, IncrementRequest{origin, 5, 2});
+            EXPECT_EQ(ids(part), Ids{3});
+            append(5);
+            part = pull(db, input, part.next.value());
+            EXPECT_EQ(ids(part), Ids{4});
+            EXPECT_EQ(part.completed_through(), 4);
+            write("DELETE FROM events WHERE ingestion_id=1");
+            EXPECT_TRUE(pull(db, input, start.next.value()).events.empty());
+            EXPECT_TRUE(pull(db, program(op(logical_not, filter)), start.next.value()).events.empty());
+            EXPECT_EQ(ids(pull(db, program(op(is_null, filter)), start.next.value())), Ids{2});
+            EXPECT_EQ(samples, 1);
+        }
+
+    } // namespace
+
+} // namespace logweaver::impl::query

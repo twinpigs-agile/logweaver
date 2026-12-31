@@ -2,6 +2,7 @@
 
 - **Date** 2026-12-31
 - **Status** Accepted
+- **Superseded by** [ADR 0013](0013-pull-based-weaveql-execution.md) in part, for physical attachment delivery only.
 
 ## Context
 

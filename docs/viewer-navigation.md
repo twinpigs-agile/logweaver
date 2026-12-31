@@ -3,7 +3,8 @@
 **Future design.** This document describes the agreed interaction model for
 the [desktop viewer](viewer-design.md). W1 provides static WeaveQL analysis.
 W2 adds [SQL generation](weaveql-sql-generation.md). The viewer, production
-execution service and transport are still future work. The curve
+network service and transport are still future work.
+W3 provides [local query execution](weaveql-query-execution.md). The curve
 parameters and horizontal control below are proposals for prototyping.
 All textual queries illustrate intended semantics.
 
@@ -158,7 +159,7 @@ without moving the reader. Provide a direct **Jump to latest** action.
 Historical pagination and incremental retrieval can run concurrently.
 The client owns [both continuation contexts](viewer-design.md#two-independent-ways-to-continue).
 Advancing an incremental watermark leaves the original history watermark,
-execution timestamp and historical position intact. Suspending automatic
+execution timestamp and historical position intact. All later intervals reuse that same timestamp. Suspending automatic
 scrolling need not suspend receipt of new events.
 
 ## Delivery and display have independent sizes
@@ -166,13 +167,14 @@ scrolling need not suspend receipt of new events.
 | Quantity | What it controls |
 | --- | --- |
 | Logical query page size | The number of matches requested before a continuation is needed |
+| Executor chunk limits | Count and byte targets for one local pull, independent of page and block sizes |
 | Transport serialization block size | How much data is serialized and delivered together |
 | Viewer cache capacity | The number and memory footprint of display records retained locally |
 
 One response may span multiple independently serialized blocks. The server
 should be able to send each block as rows become available. The viewer
 converts events into its own visualization structures and can release a
-block after conversion. Retained strings and attachments must remain valid.
+block after conversion. Retained strings and separately fetched attachment bytes must remain valid.
 Block boundaries affect neither pagination nor event identity. The display
 model is independent of the serialization library. The format remains open.
 
@@ -185,7 +187,7 @@ inherits that program's temporal scope and execution context. It needs no
 independent lower bound. A time comparison in a navigation filter can
 restrict the search for a target, but cannot redefine the primary history.
 
-W2 supports the first two steps through the C++ interface. Restoring a view remains future work.
+W2 compiles the first two steps and W3 executes them locally. Restoring a view remains future work.
 
 1. **Analyze a reusable event predicate.** Use the existing
    [IR](../openspec/specs/weaveql-ir/spec.md), [event types](../openspec/specs/weaveql-types/spec.md)

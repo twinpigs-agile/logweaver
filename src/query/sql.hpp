@@ -28,7 +28,7 @@ namespace logweaver::impl::query {
     struct GeneratedQuery {
         std::string sql;
         std::vector<Value> parameters; // Owned values. Slot 0 binds parameter 1.
-        // event_schema() in order, then the signed database ingestion ID.
+        // Event slots with attachment size replacing content, then ingestion ID.
         bool operator==(const GeneratedQuery&) const = default;
     };
 

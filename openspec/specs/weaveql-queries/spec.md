@@ -8,7 +8,7 @@ Define the main predicate, nested event selections and the common history shared
 
 ### Requirement: Current event scope
 
-Every query SHALL select complete [events](../weaveql-types/spec.md) from the common history. Bare fields resolve by exact name or predefined field in a main or nested predicate or nested sort key. Each nested query has its own current event. A binding has no implicit event.
+Every query SHALL select complete logical [events](../weaveql-types/spec.md) from the common history. Bare fields resolve by exact name or predefined field in a main or nested predicate or nested sort key. Each nested query has its own current event. A binding has no implicit event.
 
 #### Scenario: No implicit correlation
 
@@ -36,7 +36,7 @@ The required main predicate and any nested predicate SHALL have scalar Boolean t
 
 ### Requirement: Nested ordering
 
-Only nested queries SHALL support ordered comparable sort keys with independent directions and an optional logical count limit. Future execution uses database ingestion order by default and to break ties. The main result's delivery direction and page size are independent execution choices.
+Only nested queries SHALL support ordered comparable sort keys with independent directions and an optional logical count limit. Execution uses database ingestion order by default and to break ties. The main result's delivery direction and page size are independent execution choices.
 
 #### Scenario: Multiple keys
 

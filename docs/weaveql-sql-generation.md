@@ -2,9 +2,9 @@
 
 [ADR 0011](adr/0011-weaveql-sql-generation.md) defines the boundary. W2
 translates a resolved event selection into a single parameterized retrieval.
-Only [functional tests](../tests/query/test_sql.cpp) open a connection to
-execute the generated queries. There is no text parser or production query
-service. Textual WeaveQL examples below illustrate future syntax.
+The [W3 executor](weaveql-query-execution.md) runs the statement on a
+read-only connection and owns no logical cursor between calls.
+Textual WeaveQL examples below illustrate future syntax.
 
 ## Compile a page
 
@@ -81,7 +81,7 @@ unused literals receive no slot. Only compiler aliases and schema names appear a
 The generator target `logweaver_query` uses no SQLite headers. The
 `LOGWEAVER_BUILD_SQLITE_QUERY` option builds the separate
 `logweaver_query_sqlite` adapter, defaulting to the daemon option. It can
-be enabled independently. On each future reader connection, call
+be enabled independently. On each reader connection, call
 [`register_sqlite_functions`](../src/query/sqlitefunctions.hpp) before
 preparing SQL. Bind each slot with `bind_sqlite_value(stmt, i + 1, parameters[i])`.
 Both functions return SQLite status codes. The binding helper asks SQLite
@@ -92,13 +92,17 @@ Check all return codes and keep the statement alive while reading its rows.
 
 Positions below are one-based. SQLite column APIs use zero-based indexes.
 The [17 public fields](../openspec/specs/weaveql-types/spec.md) retain W1 order.
+[ADR 0013](adr/0013-pull-based-weaveql-execution.md) updates the physical projection.
+The [shared layout](../src/query/sqlitelayout.hpp) substitutes the INTEGER
+byte length for the last logical field. Predicates and nested queries
+can still use blob. Only a separate attachment range read delivers bytes.
 
 | Positions | Physical columns |
 | --- | --- |
 | 1–4 | storage_id, counter, record_crc, ring |
 | 5–8 | received_ns, time_base, monotonic_ns, utc_ns |
 | 9–12 | hostname, process, pid, tid |
-| 13–17 | severity, tag, message, format, blob |
+| 13–17 | severity, tag, message, format, attachment_size |
 | 18 | ingestion_id, separate delivery metadata |
 
 `(storage_id, counter)` identifies the source event. Logical `time` means
@@ -115,7 +119,7 @@ reformatted for reading, is
 SELECT m.storage_id, m.counter, m.record_crc, m.ring,
        m.received_ns, m.time_base, m.monotonic_ns, m.utc_ns,
        m.hostname, m.process, m.pid, m.tid, m.severity,
-       m.tag, m.message, m.format, m.blob, m.ingestion_id
+       m.tag, m.message, m.format, length(m.blob) AS attachment_size, m.ingestion_id
 FROM events AS m
 WHERE m.ingestion_id <= ?1 AND m.utc_ns >= ?2
   AND m.ingestion_id > ?3 AND ((m.utc_ns >= ?2))
@@ -143,14 +147,13 @@ queries see all applicable history through U, including events at or below
 L. A newly arrived event can qualify even with an older occurrence timestamp.
 Changing a nested result cannot replay previously delivered candidates.
 
-The future reader acquires a consistent watermark and execution timestamp
-and retains both across the interval. For a page size N it can request
-N+1 when representable, deliver at most N and resume strictly after the
-last delivered match. Never acknowledge the lookahead row. Alternatively,
-continue a full page with another request until exhaustion. Once all matches
-are acknowledged, even a completely empty interval can advance L to U.
-The caller chooses when to sample a new time. Keep the historical cursor
-independent of this progress.
+The executor samples the clock only when starting an independent query.
+Historical pages, navigation, retries and every later incremental interval
+all reuse the original NOW. It reads H or a new U inside the transaction
+that returns the first chunk. With effective chunk count N, the executor
+requests N+1 rows and resumes from the last delivered match. Retain U until
+exhaustion. Only then can the caller accept U, including when there were
+no matches. Keep the historical cursor independent of this progress.
 
 ### Navigation without changing history
 
@@ -261,6 +264,28 @@ input, reversing all directions for LAST. The delivery limit never enters
 a nested query. For fields of FIRST or LAST of a nested event query, a
 one-row CTE shares the chosen endpoint across references to the same source
 and direction. Its scalar field projections yield NULL on an empty input.
+
+W3.1 collects field references while compiling the main and navigation
+predicates, including dependencies reached through bindings. It renders
+each common table expression (CTE) once all references are known. The
+nested source supplies ingestion ID, order keys and the union of fields
+its consumers need. The FIRST and LAST endpoints each retain only their
+own distinct requested columns. A field used only in a local predicate
+can be read directly from the event table. COUNT, EXISTS and tuple
+presence do not request the values of unused components.
+
+For example, `FIRST($events).pid` needs only ingestion ID and PID for
+default ordering. For the byte length of a selected attachment, the source
+can expose `length(blob) AS attachment_size` instead of carrying the BLOB.
+The same applies when the binary field collection is reduced first.
+Binary equality and ordering still have access to the bytes. These are
+internal SQL choices. W1 still types the selection as complete events.
+
+SINGLE consumes up to two positions of the already limited source. This
+distinguishes zero, one and many and keeps the size calculation below the
+aggregate. Its inner `SELECT *` sees the narrowed source. The other local
+wildcard over explicit VALUES sees only the ordinal and constructed
+components. See the [measured plans](weaveql-sql-verification.md#w31-nested-event-fields).
 
 Explicit list tables use a local VALUES expression with named columns
 and an ordinal. Ordering uses that ordinal even for duplicate values.

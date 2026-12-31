@@ -8,6 +8,8 @@
 
 ## WeaveQL
 
+- [Query execution](weaveql-query-execution.md) covers local reads, caller-owned continuations and attachment ranges.
+- [W3 verification](weaveql-execution-verification.md) records transaction checks, limits, measurements and test results.
 - [SQL generation](weaveql-sql-generation.md) describes the C++ interface, parameters, result columns and SQLite semantics.
 - [W2 through W2.2 verification](weaveql-sql-verification.md) covers operations, numeric precision, query plans and limitations.
 

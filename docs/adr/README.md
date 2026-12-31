@@ -23,6 +23,9 @@ research notes and carry no decision status.
 | 0010 | 2026-12-31 | [Pre-release persistent format compatibility policy](0010-pre-release-persistent-format-compatibility-policy.md) | Accepted |
 | 0011 | 2026-12-31 | [WeaveQL SQL generation](0011-weaveql-sql-generation.md) | Accepted |
 | 0012 | 2026-12-31 | [Exact mixed numeric comparisons](0012-exact-mixed-numeric-comparisons.md) | Accepted |
+| 0013 | 2026-12-31 | [Pull-based WeaveQL execution](0013-pull-based-weaveql-execution.md) | Accepted |
+
+[ADR 0013](0013-pull-based-weaveql-execution.md) replaces only physical attachment delivery in [ADR 0011](0011-weaveql-sql-generation.md).
 
 [ADR 0010](0010-pre-release-persistent-format-compatibility-policy.md) replaces only the automatic migration provisions of [ADR 0007](0007-database-local-event-ingestion-sequence.md). Its ingestion sequence remains in force.
 
