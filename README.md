@@ -60,6 +60,8 @@ LogWeaver is under active development.
 The current implementation supports local event collection and persistent
 SQLite storage. Additional database backends, distributed logging, time
 synchronization and a [native desktop viewer](docs/viewer-design.md) are planned.
+The [viewer navigation design](docs/viewer-navigation.md) describes relative
+scrolling, search and live updates.
 
 The client library is available under the **Apache License 2.0** and can
 be used in proprietary applications. The daemon is licensed under
@@ -531,7 +533,8 @@ source roots, build inputs or new file types.
 ## Architecture decisions
 
 See the [architecture decision index](docs/adr/README.md) for the decision
-history and how it relates to OpenSpec changes.
+history and how it relates to OpenSpec changes. The [documentation index](docs/README.md)
+links to design documents and engineering reviews.
 
 ## Licensing
 

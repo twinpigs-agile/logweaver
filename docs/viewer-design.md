@@ -119,36 +119,17 @@ can move between events matching `severity >= @error` and still see nearby
 info and debug events. [ADR 0009](adr/0009-ascending-severity-codes.md)
 defines that severity ordering.
 
-Support searching forward and backward, moving to the next or previous
-match, jumping to a time and locating a known event or database position.
-Let users edit and reuse navigation conditions involving severity, process,
-host, tag or other exposed fields. Reuse WeaveQL expression semantics.
-The treatment of multiple events at a requested time and of expired
-navigation targets needs prototyping.
+See [viewer navigation](viewer-navigation.md) for named filters, contextual
+search, bookmarks and restoration of historical views.
 
 ## Relative movement through an unknown history
 
-The viewer may know neither the total match count nor the first available
-event. It should start displaying a page without counting all matches.
-A scrollbar should request movement relative to the current position.
-Its signed displacement x is a fraction of available control travel.
-A half-travel gesture has no fixed relationship to the fraction of history
-already read.
-
-Small movements should step precisely through nearby records. Large
-movements should cover substantially more ground, with symmetric behavior
-in both directions. An initial candidate is an odd polynomial.
-
-```text
--1 <= x <= 1
-delta_records = round(A * x + B * x^3)
-```
-
-A sets sensitivity near the center. B increases the contribution of large
-displacements. The result is a signed distance in **matching events**.
-Adding that number to an ingestion position would count gaps and unrelated
-events. The strategy for large jumps, coefficients, other odd powers,
-interaction details and visual feedback remain open for measurement.
+The vertical scrollbar rests at the center. Each drag requests a signed
+distance in matching events from the position captured at the start of the
+gesture. Readers can navigate before the total number of matches is known.
+The [navigation design](viewer-navigation.md#proposed-displacement-curve)
+describes the experimental curve and the distinction between matching
+event counts and database ingestion positions.
 
 ## Ownership from delivery to display
 
