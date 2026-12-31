@@ -2,13 +2,13 @@
 
 ## Purpose
 
-Define the self-contained v6 event bytes shared by storage, readers and copied records. Storage UUID and ring number belong to the enclosing storage context.
+Define the self-contained v7 event bytes shared by storage, readers and copied records. Storage UUID and ring number belong to the enclosing storage context.
 
 ## Requirements
 
 ### Requirement: Event identity and order
 
-Each stored event SHALL retain its own severity, origin (host, process, PID and TID), time base, boot-relative monotonic nanoseconds, tag, message, format and blob. Within a storage UUID the allocated counter identifies the event and orders writes. Ring navigation SHALL treat both time fields as opaque. Severity codes 0 through 7 denote system, fatal, critical, error, warning, info, debug and trace respectively.
+Each stored event SHALL retain its own severity, origin (host, process, PID and TID), time base, boot-relative monotonic nanoseconds, tag, message, format and blob. Within a storage UUID the allocated counter identifies the event and orders writes. Ring navigation SHALL treat both time fields as opaque. Severity codes 0 through 7 denote trace, debug, info, warning, error, critical, fatal and system respectively.
 
 #### Scenario: Time moves backwards
 
@@ -35,7 +35,7 @@ The header SHALL use these unsigned fields at fixed byte offsets.
 
 | Byte offset | Width in bytes | Content in order |
 | --- | --- | --- |
-| 0 | 8 | ASCII LGWVREC followed by version byte 6 |
+| 0 | 8 | ASCII LGWVREC followed by version byte 7 |
 | 8 | 4 × 8 | previous distance, its bitwise complement, next distance, its complement |
 | 40 | 4 | payload CRC |
 | 44 | 5 × 8 | counter, time base, monotonic ns, PID, TID |
@@ -50,8 +50,13 @@ The header SHALL use these unsigned fields at fixed byte offsets.
 
 #### Scenario: Unsupported frame
 
-- **WHEN** the signature identifies the older absolute-link format or the declared body exceeds the input
+- **WHEN** the signature identifies an earlier version including v6 or the declared body exceeds the input
 - **THEN** decoding returns no record
+
+#### Scenario: Ascending severity
+
+- **WHEN** each level is encoded and decoded in version 7
+- **THEN** byte 100 carries its ascending code and the original CRC covers it
 
 ### Requirement: Safe serialization and borrowing
 

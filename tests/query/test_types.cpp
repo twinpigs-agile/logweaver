@@ -22,8 +22,8 @@ namespace logweaver::impl::query {
             const ResultType event{event_schema()};
             const auto& columns = std::get<RecordType>(event.shape).fields;
             constexpr std::array expected{
-                uuid, integer, integer, integer, integer, integer, integer, integer, text,
-                text, integer, integer, integer, text, text, text, binary
+                uuid, integer, integer, integer, timestamp, timestamp, duration, timestamp, text,
+                text, integer, integer, severity, text, text, text, binary
             };
             ASSERT_EQ(columns.size(), expected.size());
             for (std::size_t i = 0; i < expected.size(); ++i)
@@ -56,7 +56,7 @@ namespace logweaver::impl::query {
         }
 
 
-        TEST(WeaveQL, ProjectedRecordsOwnNamesAndRetainOrderAcrossCopiesAndMoves)
+        TEST(WeaveQL, RecordTypesOwnNamesAndRetainOrderAcrossCopiesAndMoves)
         {
             std::string alias = "latency";
             ResultType row{RecordType{{
@@ -66,7 +66,7 @@ namespace logweaver::impl::query {
             }}};
             alias.clear();
             auto copy = row;
-            const auto projected = collection_of(row);
+            const auto records = collection_of(row);
             auto& fields = std::get<RecordType>(row.shape).fields;
             std::get<NamedField>(fields[1].name).name.clear();
             EXPECT_NE(row, copy);
@@ -75,7 +75,7 @@ namespace logweaver::impl::query {
             std::swap(std::get<RecordType>(row.shape).fields[0], std::get<RecordType>(row.shape).fields[1]);
             EXPECT_NE(row, moved);
 
-            const auto& element = *std::get<SequenceType>(projected.shape).element;
+            const auto& element = *std::get<SequenceType>(records.shape).element;
             EXPECT_EQ(element, moved);
             const auto& columns = std::get<RecordType>(element.shape).fields;
             ASSERT_EQ(columns.size(), 3u);
@@ -83,7 +83,7 @@ namespace logweaver::impl::query {
             EXPECT_EQ(std::get<NamedField>(columns[1].name).name, "latency");
             EXPECT_EQ(columns[1].type, (ResultType{integer, true}));
             EXPECT_EQ(columns[2].type, list_of({real}));
-            EXPECT_EQ(projected, collection_of(moved));
+            EXPECT_EQ(records, collection_of(moved));
         }
 
 

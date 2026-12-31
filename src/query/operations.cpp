@@ -12,7 +12,8 @@ namespace logweaver::impl::query {
     {
         std::string result;
         if (const auto* scalar = std::get_if<ScalarType>(&type.shape)) {
-            constexpr std::array names{"NULL", "boolean", "integer", "real", "text", "uuid", "binary"};
+            constexpr std::array names{"NULL", "boolean", "integer", "real", "text", "uuid", "binary",
+                                       "timestamp", "duration", "severity"};
             result = names.at(static_cast<std::size_t>(*scalar));
         } else if (const auto* sequence = std::get_if<SequenceType>(&type.shape)) {
             result = sequence->kind == SequenceType::Kind::list ? "list<" : "collection<";
@@ -107,23 +108,6 @@ namespace logweaver::impl::query {
             return true;
         }
 
-        // Membership consumes a projected row as one value or an ordered tuple.
-        ResultType membership_type(const ResultType& element)
-        {
-            const auto* row = std::get_if<RecordType>(&element.shape);
-            if (!row)
-                return element;
-            if (row->fields.size() == 1) {
-                auto type = row->fields.front().type;
-                type.nullable |= element.nullable;
-                return type;
-            }
-            TupleType tuple;
-            for (const auto& field : row->fields)
-                tuple.elements.push_back(field.type);
-            return {std::move(tuple), element.nullable};
-        }
-
         constexpr std::array op_names{
             "add", "subtract", "multiply", "divide", "modulo", "negate",
             "equal", "not_equal", "less", "less_equal", "greater", "greater_equal",
@@ -150,10 +134,6 @@ namespace logweaver::impl::query {
                 if (size >= 2)
                     return;
                 fail(op, "requires at least two operands", Error::invalid_arity);
-            case count:
-                least = 0;
-                most = 1;
-                break;
             case substring:
                 most = 3;
                 break;
@@ -162,7 +142,7 @@ namespace logweaver::impl::query {
                 break;
             case negate: case logical_not: case is_null: case is_not_null: case exists:
             case length: case lower: case upper: case trim: case abs: case floor: case ceil: case sqrt:
-            case sum: case min: case max: case avg: case first: case last: case single:
+            case count: case sum: case min: case max: case avg: case first: case last: case single:
                 least = most = 1;
                 break;
             default:
@@ -174,34 +154,95 @@ namespace logweaver::impl::query {
                      std::to_string(size), Error::invalid_arity);
         }
 
-        ResultType aggregate(AnalyzedOperation& operation)
+        ResultType aggregate(const AnalyzedOperation& operation)
         {
             using enum Opcode;
             const auto op = operation.opcode;
-            const auto& operands = operation.operands;
-            const auto* seq = operands.empty() ? nullptr : std::get_if<SequenceType>(&operands[0].type.shape);
-            operation.group_aggregate = !seq;
+            const auto& input = operation.operands[0].type;
+            const auto* seq = std::get_if<SequenceType>(&input.shape);
+            if (!seq)
+                fail(op, "requires a list or collection, got " + type_name(input), Error::invalid_aggregate);
             if (op == count)
                 return {integer};
-            const auto& input = operands[0].type;
-            auto result = seq ? *seq->element : input;
-            if (op == first || op == last || op == single) {
-                if (!seq)
-                    fail(op, "requires a list or collection, got " + type_name(input));
-            } else if (op == sum || op == avg) {
+            auto result = *seq->element;
+            if (op == sum || op == avg) {
                 if (!numeric(result))
-                    fail(op, "requires numeric elements, got " + type_name(result));
+                    fail(op, "requires numeric elements, got " + type_name(result), Error::invalid_aggregate);
                 if (op == avg)
                     result.shape = real;
-            } else if (!comparable(result)) {
-                fail(op, "requires comparable elements, got " + type_name(result));
+            } else if ((op == min || op == max) && !comparable(result)) {
+                fail(op, "requires comparable elements, got " + type_name(result), Error::invalid_aggregate);
             }
-            // Empty input can yield NULL even for a non-nullable element.
-            result.nullable = true;
+            result.nullable = true; // An empty sequence can yield NULL.
             return result;
         }
 
         using Types = std::vector<const ResultType*>;
+
+        ResultType temporal(Opcode op, const Types& args, bool nullable)
+        {
+            using enum Opcode;
+            const auto& a = *args[0];
+            if (op == negate && is(a, duration))
+                return {duration, nullable};
+            if (args.size() == 2) {
+                const auto& b = *args[1];
+                if (op == add || op == subtract) {
+                    if (is(a, timestamp) && is(b, duration))
+                        return {timestamp, nullable};
+                    if (op == add && is(a, duration) && is(b, timestamp))
+                        return {timestamp, nullable};
+                    if (is(a, duration) && is(b, duration))
+                        return {duration, nullable};
+                    if (op == subtract && is(a, timestamp) && is(b, timestamp))
+                        return {duration, nullable};
+                }
+                if (op == multiply && ((is(a, duration) && is(b, integer)) ||
+                                       (is(a, integer) && is(b, duration))))
+                    return {duration, nullable};
+                if (op == divide && is(a, duration) && is(b, duration))
+                    return {real, nullable};
+            }
+            fail(op, "unsupported temporal operands " + type_name(a) +
+                     (args.size() == 2 ? " and " + type_name(*args[1]) : ""));
+        }
+
+        ResultType comparison(Opcode op, const ResultType& left, const ResultType& right)
+        {
+            auto common = left;
+            if (!merge(common, right))
+                fail(op, "expected compatible operands, got " + type_name(left) + " and " + type_name(right));
+            if (!comparable(common))
+                fail(op, "cannot compare " + type_name(common));
+            return {boolean, may_compare_null(common)};
+        }
+
+        // A scalar between two collections must not hide a change of source.
+        struct Alignment {
+            std::optional<std::size_t> source;
+            bool nullable{};
+
+            const ResultType& element(const AnalyzedExpression& arg, Opcode op)
+            {
+                const auto* seq = std::get_if<SequenceType>(&arg.type.shape);
+                if (!seq || seq->kind != Kind::collection)
+                    return arg.type;
+                if (source && source != arg.source_id)
+                    fail(op, "cannot combine unrelated collections", Error::unrelated_collections);
+                source = arg.source_id;
+                nullable |= arg.type.nullable;
+                return *seq->element;
+            }
+
+            ResultType lift(ResultType type) const
+            {
+                if (!source)
+                    return type;
+                auto result = collection_of(std::move(type));
+                result.nullable = nullable;
+                return result;
+            }
+        };
 
         ResultType scalar_operation(Opcode op, const Types& args)
         {
@@ -235,20 +276,15 @@ namespace logweaver::impl::query {
                 for (std::size_t i = 0; i < args.size(); ++i)
                     require(i, is(*args[i], boolean), "boolean");
                 return {boolean, nullable};
-            case in: case not_in:
-            case equal: case not_equal: case less: case less_equal: case greater: case greater_equal: {
-                auto common = *args[0];
-                if (op == in || op == not_in) {
-                    const auto* sequence = std::get_if<SequenceType>(&args[1]->shape);
-                    if (!sequence)
-                        fail(op, "requires a list or collection, got " + type_name(*args[1]));
-                    compatible(common, membership_type(*sequence->element));
-                } else {
-                    compatible(common, *args[1]);
-                }
-                if (!comparable(common))
-                    fail(op, "cannot compare " + type_name(common));
-                return {boolean, nullable || may_compare_null(common)};
+            case equal: case not_equal: case less: case less_equal: case greater: case greater_equal:
+                return comparison(op, *args[0], *args[1]);
+            case in: case not_in: {
+                const auto* sequence = std::get_if<SequenceType>(&args[1]->shape);
+                if (!sequence)
+                    fail(op, "requires a list or collection, got " + type_name(*args[1]));
+                auto result = comparison(op, *args[0], *sequence->element);
+                result.nullable |= nullable;
+                return result;
             }
             case contains: case starts_with: case ends_with: case like:
             case concat: case lower: case upper: case trim: case substring:
@@ -264,6 +300,8 @@ namespace logweaver::impl::query {
                 return {integer, nullable};
             case add: case subtract: case multiply: case divide: case modulo: case negate:
             case abs: case round: case floor: case ceil: case sqrt: case power: {
+                if (std::ranges::any_of(args, [](auto arg) { return is(*arg, timestamp) || is(*arg, duration); }))
+                    return temporal(op, args, nullable);
                 bool floating = op == divide || op == sqrt || op == power;
                 for (std::size_t i = 0; i < args.size(); ++i) {
                     const bool integral = op == modulo || (op == round && i == 1);
@@ -297,31 +335,46 @@ namespace logweaver::impl::query {
             return {std::move(op), std::move(type)};
         }
 
-        // Scalar operations lift over aligned projections. IN consumes its
-        // right operand as a set, so that sequence does not participate in alignment.
+        Alignment alignment;
         Types types;
         types.reserve(op.operands.size());
-        std::optional<std::size_t> source;
-        bool nullable = false;
         for (const auto& arg : op.operands) {
-            const bool membership = (code == Opcode::in || code == Opcode::not_in) && types.size() == 1;
-            const auto* seq = std::get_if<SequenceType>(&arg.type.shape);
-            if (!membership && seq && seq->kind == SequenceType::Kind::collection) {
-                if (source && source != arg.source_id)
-                    fail(code, "cannot combine unrelated collections", Error::unrelated_collections);
-                source = arg.source_id;
-                nullable |= arg.type.nullable;
-                types.push_back(seq->element.get());
-            } else {
-                types.push_back(&arg.type);
-            }
+            // Membership consumes its right sequence independently of the probe.
+            const bool set = (code == Opcode::in || code == Opcode::not_in) && types.size() == 1;
+            types.push_back(set ? &arg.type : &alignment.element(arg, code));
         }
         auto type = scalar_operation(code, types);
-        if (source) {
-            type = collection_of(std::move(type));
-            type.nullable = nullable;
+        return {std::move(op), alignment.lift(std::move(type)), alignment.source};
+    }
+
+
+    AnalyzedExpression SemanticAnalyzer::visit(const ComparisonChain& input, Source source)
+    {
+        using enum Opcode;
+        if (input.operators.empty() || input.operands.size() != input.operators.size() + 1)
+            throw SemanticError(Error::invalid_chain, "Expected one ordering operator between adjacent operands");
+        const auto ascending = [](Opcode op) { return op == less || op == less_equal; };
+        for (const auto op : input.operators) {
+            if (!ascending(op) && op != greater && op != greater_equal)
+                throw SemanticError(Error::invalid_chain, "Chain requires <, <=, > or >=", op);
+            if (ascending(op) != ascending(input.operators.front()))
+                throw SemanticError(Error::mixed_directions, "Comparison chain changes direction", op);
         }
-        return {std::move(op), std::move(type), source};
+
+        AnalyzedComparisonChain chain{{}, input.operators};
+        chain.operands.reserve(input.operands.size());
+        Alignment alignment;
+        ResultType type{boolean};
+        const ResultType* previous = nullptr;
+        for (std::size_t i = 0; i < input.operands.size(); ++i) {
+            const auto code = input.operators[i ? i - 1 : 0];
+            const auto& operand = chain.operands.emplace_back(expression(input.operands[i], source));
+            const auto& current = alignment.element(operand, code);
+            if (previous)
+                type.nullable |= comparison(code, *previous, current).nullable;
+            previous = &current; // Stable in the reserved vector.
+        }
+        return {std::move(chain), alignment.lift(std::move(type)), alignment.source};
     }
 
 } // namespace logweaver::impl::query

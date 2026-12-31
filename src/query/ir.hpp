@@ -4,6 +4,7 @@
 
 #include "types.hpp"
 #include "../clockmetadata.hpp"
+#include "../severity.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -19,7 +20,8 @@ namespace logweaver::impl::query {
 
     using Binary = std::vector<std::byte>;
     // NULL is nullptr. Timestamps and durations use signed integer nanoseconds.
-    using Value = std::variant<std::nullptr_t, bool, std::int64_t, double, std::string, Uuid, Binary>;
+    using Value = std::variant<std::nullptr_t, bool, std::int64_t, double, std::string, Uuid, Binary,
+                               Timestamp, Duration, Severity>;
 
     enum class Opcode {
         add, subtract, multiply, divide, modulo, negate,
@@ -37,14 +39,20 @@ namespace logweaver::impl::query {
         std::string name; // Without the leading '$'.
     };
 
+    struct NamedConstant {
+        std::string name; // Without the leading '@'.
+    };
+
+    struct ComparisonChain;
     struct Query;
     struct Operation;
     struct FieldAccess;
 
-    // A bare FieldRef refers to the current source. Copies share immutable
+    // A bare FieldRef refers to the current event. Copies share immutable
     // subqueries and field sources. Operations own their operands by value.
     using Subquery = std::shared_ptr<const Query>;
-    using Expression = std::variant<Value, FieldRef, Variable, Operation, Subquery, FieldAccess>;
+    using Expression = std::variant<Value, FieldRef, Variable, NamedConstant, Operation,
+                                    ComparisonChain, Subquery, FieldAccess>;
 
     struct Operation {
         Opcode opcode;
@@ -56,9 +64,9 @@ namespace logweaver::impl::query {
         FieldRef field;
     };
 
-    struct Projection {
-        Expression expression;
-        std::optional<std::string> alias;
+    struct ComparisonChain {
+        std::vector<Expression> operands;
+        std::vector<Opcode> operators; // Ordered comparisons only, checked by analysis.
     };
 
     enum class Direction { ascending, descending };
@@ -68,12 +76,12 @@ namespace logweaver::impl::query {
         Direction direction{Direction::ascending};
     };
 
+    struct MainQuery {
+        Expression predicate;
+    };
+
     struct Query {
-        std::optional<Expression> from; // Omitted selects the default event collection.
-        std::vector<Projection> select; // Empty selects all fields of the source.
-        std::optional<Expression> where;
-        std::vector<Expression> group_by;
-        std::optional<Expression> having;
+        std::optional<Expression> predicate;
         std::vector<Ordering> order_by;
         std::optional<std::uint64_t> limit;
     };
@@ -85,7 +93,7 @@ namespace logweaver::impl::query {
 
     struct Program {
         std::vector<Binding> bindings;
-        Query query;
+        MainQuery query;
     };
 
 

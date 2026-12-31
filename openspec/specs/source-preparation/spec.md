@@ -8,17 +8,22 @@ Maintain path annotations and review bundles for repository developers. These Gi
 
 ### Requirement: Selection and annotation
 
-The root preparation command SHALL annotate before packing. The tools process tracked and nonignored untracked .cpp and .hpp files in repository-relative order, excluding symlinks and files outside the tree. Annotation puts the project-relative forward-slash path on the first line, replacing an earlier generated path and preserving the UTF-8 BOM and existing content below it. Multiline filenames are rejected.
+The root command SHALL annotate project .cpp and .hpp files before packing. Annotation replaces the generated first-line path, preserving UTF-8 BOM and following content. Review selection SHALL also include project C and C++ sources, headers, inline files, tests, build inputs, example configs and maintenance scripts without annotating additional types. Exclude generated output, third-party code, local settings, symlinks and outside paths. Reject multiline names.
 
 #### Scenario: Renamed source
 
-- **WHEN** a selected file still carries its old generated path
+- **WHEN** a selected C++ file still carries its old generated path
 - **THEN** the new path replaces it without duplicating the comment
 
 #### Scenario: Other file types
 
-- **WHEN** a C header and generated ignored untracked C++ files are present
-- **THEN** neither receives an annotation or an entry in the complete bundle
+- **WHEN** the public C and C++ headers, a C client test, project scripts and ignored generated files are present
+- **THEN** the headers, test and scripts appear once, only the C++ header receives a path annotation and generated files stay out
+
+#### Scenario: Review coverage
+
+- **WHEN** project sources use .c, .h, .cc, .cpp, .cxx, .hh, .hpp, .hxx, .inl, .ipp or .tpp
+- **THEN** both source inventories apply the same selection including the public interfaces, C client fixture and query tests
 
 #### Scenario: Unsafe name
 
@@ -27,14 +32,14 @@ The root preparation command SHALL annotate before packing. The tools process tr
 
 ### Requirement: Full and pending review bundles
 
-Packing SHALL publish separate UTF-8 files under build. logweaver-sources.txt contains complete selected files between named begin/end markers. logweaver-changes.txt includes the pending Git subset across index and working tree, identifies additions and records deletions by name alone. Renames are represented as deletion and addition. Each file is published by replacement.
+Publish four UTF-8 files by replacement under build. Each pair SHALL share selection across tracked and nonignored untracked files, in unique sorted relative path order with forward slashes. Full files use named begin/end markers around current text with BOM removed, LF newlines and a final newline. Pending files include staged and unstaged changes, flag additions and mark deletions by name alone. Renames are deletion plus addition.
 
 #### Scenario: Mixed edits
 
-- **WHEN** one tracked header has staged and unstaged edits, one source is untracked and another is removed
-- **THEN** the pending bundle contains the current header once, a marked new file and a deletion marker
+- **WHEN** one header has staged and unstaged edits, a file with spaces is untracked and another file is removed
+- **THEN** logweaver-changes.txt contains the current header once, a marked new file and a deletion marker while logweaver-sources.txt includes only current files
 
 #### Scenario: No uncommitted C++ changes
 
-- **WHEN** only a Markdown document changed
-- **THEN** the pending bundle is empty and the complete bundle still includes existing sources
+- **WHEN** only a design document under docs changes
+- **THEN** it appears in logweaver-openspec.txt and logweaver-openspec-changes.txt alongside applicable ADR and OpenSpec entries and the pending source bundle is empty

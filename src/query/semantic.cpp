@@ -18,7 +18,7 @@ namespace logweaver::impl::query {
                 return named->name;
             constexpr std::array names{
                 "storage_id", "counter", "record_crc", "ring", "received_ns", "time_base",
-                "monotonic_ns", "utc_ns", "hostname", "process", "pid", "tid", "severity",
+                "monotonic_ns", "time", "hostname", "process", "pid", "tid", "severity",
                 "tag", "message", "format", "blob"
             };
             const auto index = static_cast<std::size_t>(std::get<Field>(ref));
@@ -51,59 +51,19 @@ namespace logweaver::impl::query {
             return sequence && sequence->kind == SequenceType::Kind::collection ? sequence->element.get() : nullptr;
         }
 
-        // Aggregation belongs to a query scope. Subqueries and resolved bindings
-        // have already been checked in their own scopes.
-        std::optional<Opcode> group_operation(const AnalyzedExpression& expr)
+        void require_predicate(const AnalyzedExpression& expression, bool main)
         {
-            if (const auto* op = std::get_if<AnalyzedOperation>(&expr.node)) {
-                if (op->group_aggregate)
-                    return op->opcode;
-                for (const auto& arg : op->operands)
-                    if (const auto found = group_operation(arg))
-                        return found;
-            }
-            if (const auto* field = std::get_if<ResolvedField>(&expr.node); field && field->source)
-                return group_operation(*field->source);
-            return {};
-        }
-
-        bool grouped(const AnalyzedExpression& expr)
-        {
-            return group_operation(expr).has_value();
-        }
-
-        void check_group(const AnalyzedExpression& expr, const AnalyzedQuery& query, const RecordType& row)
-        {
-            if (std::ranges::find(query.group_by, expr) != query.group_by.end())
-                return;
-            if (const auto* field = std::get_if<ResolvedField>(&expr.node)) {
-                if (field->source)
-                    return check_group(*field->source, query, row);
-                const auto name = field_name(row.fields[field->index].name);
-                throw SemanticError(Error::invalid_grouping, "Ungrouped field '" + name + "'", {}, name);
-            }
-            if (const auto* op = std::get_if<AnalyzedOperation>(&expr.node); op && !op->group_aggregate)
-                for (const auto& arg : op->operands)
-                    check_group(arg, query, row);
-        }
-
-        void predicate(const AnalyzedExpression& expr, const char* clause)
-        {
-            const auto* scalar = std::get_if<ScalarType>(&expr.type.shape);
+            const auto* scalar = std::get_if<ScalarType>(&expression.type.shape);
             if (!scalar || *scalar != ScalarType::boolean)
-                throw SemanticError(Error::invalid_predicate, std::string(clause) +
-                    " requires a scalar boolean, got " + type_name(expr.type));
+                throw SemanticError(main ? Error::invalid_main_predicate : Error::invalid_subquery_predicate,
+                    std::string(main ? "Main query" : "Subquery") +
+                    " requires a scalar boolean predicate, got " + type_name(expression.type));
         }
 
-        FieldRef output_name(const Projection& projection, std::size_t index)
+        bool current_time(const AnalyzedExpression& expression)
         {
-            if (projection.alias)
-                return NamedField{*projection.alias};
-            if (const auto* field = std::get_if<FieldRef>(&projection.expression))
-                return *field;
-            if (const auto* access = std::get_if<FieldAccess>(&projection.expression))
-                return access->field;
-            return NamedField{"column_" + std::to_string(index + 1)};
+            const auto* field = std::get_if<ResolvedField>(&expression.node);
+            return field && !field->source && event_schema().fields[field->index].name == FieldRef{Field::time};
         }
 
     } // namespace
@@ -127,8 +87,10 @@ namespace logweaver::impl::query {
     {
         for (std::size_t i = 0; i < bindings_.size(); ++i) {
             const auto& name = input_.bindings[i].name;
-            if (name == "NOW" || !names_.emplace(name, i).second)
-                throw SemanticError(Error::duplicate_binding, "Duplicate or reserved binding $" + name, {}, name);
+            if (name == "NOW")
+                throw SemanticError(Error::reserved_binding, "Cannot redefine $NOW", {}, name);
+            if (!names_.emplace(name, i).second)
+                throw SemanticError(Error::duplicate_binding, "Duplicate binding $" + name, {}, name);
             bindings_[i].name = name;
         }
     }
@@ -139,8 +101,11 @@ namespace logweaver::impl::query {
         SemanticAnalyzer pass(program);
         for (std::size_t i = 0; i < program.bindings.size(); ++i)
             pass.resolve(i);
-        auto main = pass.query(program.query, 0);
-        return {std::move(pass.bindings_), std::move(main)};
+        auto main = std::make_shared<const AnalyzedExpression>(
+            pass.expression(program.query.predicate, &event_schema()));
+        require_predicate(*main, true);
+        auto scope = pass.time_scope(main);
+        return {std::move(pass.bindings_), std::move(scope), {std::move(main)}};
     }
 
 
@@ -158,6 +123,7 @@ namespace logweaver::impl::query {
                     error.binding = binding.name;
                 throw;
             }
+            binding.depends_on_events = depends_on_events(binding.expression);
             states_[index] = State::resolved;
         }
         return binding.expression;
@@ -177,10 +143,12 @@ namespace logweaver::impl::query {
     AnalyzedExpression SemanticAnalyzer::visit(const Value& value, Source)
     {
         using enum ScalarType;
-        constexpr std::array types{null, boolean, integer, real, text, uuid, binary};
+        constexpr std::array types{null, boolean, integer, real, text, uuid, binary, timestamp, duration, severity};
         static_assert(types.size() == std::variant_size_v<Value>);
         if (value.valueless_by_exception())
             throw SemanticError(Error::invalid_node, "Invalid literal");
+        if (const auto* level = std::get_if<Severity>(&value); level && !valid_severity(*level))
+            throw SemanticError(Error::invalid_node, "Invalid severity literal");
         const auto type = types[value.index()];
         return {value, {type, type == null}};
     }
@@ -189,7 +157,7 @@ namespace logweaver::impl::query {
     AnalyzedExpression SemanticAnalyzer::visit(const Variable& variable, Source)
     {
         if (variable.name == "NOW")
-            return {Builtin::now, {ScalarType::integer}};
+            return {Builtin::now, {ScalarType::timestamp}};
         const auto found = names_.find(variable.name);
         if (found == names_.end())
             throw SemanticError(Error::undefined_variable, "Undefined variable $" + variable.name, {}, variable.name);
@@ -239,7 +207,7 @@ namespace logweaver::impl::query {
         else if (!it->second)
             throw SemanticError(Error::invalid_node, "Cyclic subquery");
         const auto& result = it->second;
-        return {result, collection_of({result->schema}), result->source_id};
+        return {result, collection_of({event_schema()}), result->source_id};
     }
 
 
@@ -249,12 +217,15 @@ namespace logweaver::impl::query {
         op.operands.reserve(input.operands.size());
         for (const auto& child : input.operands)
             op.operands.push_back(expression(child, source));
-        auto result = operation(std::move(op));
-        const auto& resolved = std::get<AnalyzedOperation>(result.node);
-        if (resolved.group_aggregate && (!source || std::ranges::any_of(resolved.operands, grouped)))
-            throw SemanticError(Error::invalid_aggregate, source ? "Nested group aggregate" :
-                                "Aggregate requires a query source", input.opcode);
-        return result;
+        return operation(std::move(op));
+    }
+
+
+    AnalyzedExpression SemanticAnalyzer::visit(const NamedConstant& constant, Source)
+    {
+        if (const auto level = severity_named(constant.name))
+            return {Value{*level}, {ScalarType::severity}};
+        throw SemanticError(Error::unknown_constant, "Unknown constant @" + constant.name, {}, constant.name);
     }
 
 
@@ -263,91 +234,83 @@ namespace logweaver::impl::query {
         AnalyzedQuery result;
         result.source_id = id;
         result.limit = input.limit;
-        const auto* row = &event_schema();
-        if (input.from) {
-            result.from = expression(*input.from, nullptr);
-            const auto* element = collection_element(result.from->type);
-            row = element ? std::get_if<RecordType>(&element->shape) : nullptr;
-            if (!row)
-                throw SemanticError(Error::invalid_source, "FROM requires a collection of records, got " +
-                                    type_name(result.from->type));
+        if (input.predicate) {
+            result.predicate = expression(*input.predicate, &event_schema());
+            require_predicate(*result.predicate, false);
         }
-
-        if (input.where) {
-            result.where = expression(*input.where, row);
-            if (const auto opcode = group_operation(*result.where))
-                throw SemanticError(Error::invalid_aggregate, "Group aggregate in WHERE", opcode);
-            predicate(*result.where, "WHERE");
-        }
-        for (const auto& key : input.group_by) {
-            auto value = expression(key, row);
-            if (const auto opcode = group_operation(value))
-                throw SemanticError(Error::invalid_aggregate, "Group aggregate in GROUP BY", opcode);
-            if (!comparable(value.type))
-                throw SemanticError(Error::invalid_grouping, "Invalid GROUP BY type " + type_name(value.type));
-            result.group_by.push_back(std::move(value));
-        }
-
-        if (input.select.empty())
-            result.schema = *row;
-        for (const auto& projection : input.select) {
-            auto value = expression(projection.expression, row);
-            auto field = output_name(projection, result.select.size());
-            const auto name = field_name(field);
-            if (find_field(result.schema, name))
-                throw SemanticError(Error::duplicate_output, "Duplicate output '" + name + "'", {}, name);
-            if (collection_element(value.type))
-                throw SemanticError(Error::type_mismatch, "SELECT requires a value per row, got " +
-                                    type_name(value.type), {}, name);
-            result.schema.fields.push_back({std::move(field), value.type});
-            result.select.push_back(std::move(value));
-        }
-
-        if (input.having) {
-            result.having = expression(*input.having, row);
-            predicate(*result.having, "HAVING");
-        }
-
-        // A standalone ORDER BY name can refer to an output column. Do not
-        // silently prefer a different input column with the same name.
-        const auto ordering = [&](const Expression& key) -> AnalyzedExpression {
-            if (const auto* ref = std::get_if<FieldRef>(&key); ref && !result.select.empty()) {
-                const auto name = field_name(*ref);
-                if (const auto index = find_field(result.schema, name)) {
-                    const auto& output = result.select[*index];
-                    if (find_field(*row, name) && output != visit(*ref, row))
-                        throw SemanticError(Error::ambiguous_field, "Ambiguous ORDER BY '" + name + "'", {}, name);
-                    return {ProjectionRef{*index}, output.type};
-                }
-            }
-            return expression(key, row);
-        };
-        bool aggregate = std::ranges::any_of(result.select, grouped) || (result.having && grouped(*result.having));
         for (const auto& key : input.order_by) {
-            auto value = ordering(key.expression);
+            auto value = expression(key.expression, &event_schema());
             if (key.direction != Direction::ascending && key.direction != Direction::descending)
                 throw SemanticError(Error::invalid_ordering, "Invalid ORDER BY direction");
             if (!comparable(value.type))
-                throw SemanticError(Error::invalid_ordering, "Invalid ORDER BY type " + type_name(value.type));
-            aggregate |= grouped(value);
+                throw SemanticError(Error::invalid_ordering, "ORDER BY requires a comparable value, got " +
+                                    type_name(value.type));
             result.order_by.push_back({std::move(value), key.direction});
         }
-
-        if (aggregate || !result.group_by.empty()) {
-            if (result.select.empty()) {
-                for (std::size_t i = 0; i < row->fields.size(); ++i)
-                    check_group({ResolvedField{i, {}}, row->fields[i].type}, result, *row);
-            }
-            for (const auto& value : result.select)
-                check_group(value, result, *row);
-            if (result.having)
-                check_group(*result.having, result, *row);
-            for (const auto& key : result.order_by)
-                check_group(key.expression, result, *row);
-        } else if (result.having) {
-            throw SemanticError(Error::invalid_grouping, "HAVING requires grouping or an aggregate");
-        }
         return result;
+    }
+
+
+    bool SemanticAnalyzer::depends_on_events(const AnalyzedExpression& value) const
+    {
+        // Resolution has already classified every referenced binding. A scalar
+        // aggregate still depends on its input, even after losing source_id.
+        if (const auto* ref = std::get_if<BindingRef>(&value.node))
+            return bindings_[ref->index].depends_on_events;
+        const auto dependent = [this](const auto& arg) { return depends_on_events(arg); };
+        if (const auto* op = std::get_if<AnalyzedOperation>(&value.node))
+            return std::ranges::any_of(op->operands, dependent);
+        if (const auto* chain = std::get_if<AnalyzedComparisonChain>(&value.node))
+            return std::ranges::any_of(chain->operands, dependent);
+        return std::holds_alternative<ResolvedField>(value.node) ||
+               std::holds_alternative<AnalyzedSubquery>(value.node);
+    }
+
+
+    TimeScope SemanticAnalyzer::time_scope(const std::shared_ptr<const AnalyzedExpression>& predicate) const
+    {
+        using enum Opcode;
+        TimeScope scope;
+        const auto edge = [&](Opcode code, const AnalyzedExpression& left, const AnalyzedExpression& right) {
+            const bool time_first = current_time(left);
+            if (!time_first && !current_time(right))
+                return;
+            const auto& value = time_first ? right : left;
+            const auto* type = std::get_if<ScalarType>(&value.type.shape);
+            if (!type || *type != ScalarType::timestamp || depends_on_events(value))
+                return;
+
+            // Share the original typed operand even when both adjacent edges use it.
+            const TimeBoundary bound{{predicate, &value}, code == equal || code == less_equal || code == greater_equal};
+            const bool ascending = code == less || code == less_equal;
+            if (code == equal || time_first != ascending)
+                scope.lower.push_back(bound);
+            if (code == equal || time_first == ascending)
+                scope.upper.push_back(bound);
+        };
+        const auto collect = [&](const auto& self, const AnalyzedExpression& term) -> void {
+            if (const auto* op = std::get_if<AnalyzedOperation>(&term.node)) {
+                switch (op->opcode) {
+                case logical_and:
+                    for (const auto& arg : op->operands)
+                        self(self, arg);
+                    break;
+                case equal: case less: case less_equal: case greater: case greater_equal:
+                    edge(op->opcode, op->operands[0], op->operands[1]);
+                    break;
+                default:
+                    break;
+                }
+            } else if (const auto* chain = std::get_if<AnalyzedComparisonChain>(&term.node)) {
+                for (std::size_t i = 0; i < chain->operators.size(); ++i)
+                    edge(chain->operators[i], chain->operands[i], chain->operands[i + 1]);
+            }
+        };
+        collect(collect, *predicate);
+        if (scope.lower.empty())
+            throw SemanticError(Error::missing_time_lower_bound,
+                                "Main predicate requires a mandatory lower bound on time", {}, "time");
+        return scope;
     }
 
 } // namespace logweaver::impl::query

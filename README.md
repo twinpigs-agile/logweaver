@@ -59,7 +59,7 @@ LogWeaver is under active development.
 
 The current implementation supports local event collection and persistent
 SQLite storage. Additional database backends, distributed logging, time
-synchronization and an interactive log viewer are planned.
+synchronization and a [native desktop viewer](docs/viewer-design.md) are planned.
 
 The client library is available under the **Apache License 2.0** and can
 be used in proprietary applications. The daemon is licensed under
@@ -286,36 +286,43 @@ configured directory. SQLite uses write-ahead logging (WAL) with
 while the daemon commits new events. SQLite manages the companion
 `-wal` and `-shm` files. Use the SQLite backup API for live backups.
 
-### Schema upgrade and compatibility
+### Pre-release format compatibility
 
-Stop **all** old writers and back up the database before upgrading.
-The daemon creates schema version 2 directly for an empty database.
-For an unversioned database it numbers existing rows from 1 in
-`received_ns, storage_id, counter` order. For version 1 it uses
-`batch_id, storage_id, counter` order, including historical rows with
-zero as their old number. This establishes a deterministic initial
-sequence. The exact historical order within ties is unknown.
+Development builds support **local storage v7 and SQLite schema 3** only.
+[ADR 0010](docs/adr/0010-pre-release-persistent-format-compatibility-policy.md)
+requires explicit versioning. Backward compatibility and migrations become
+requirements with the first stable public release.
 
-The upgrade rebuilds the events table in the same database and removes
-the version 1 ordering column, index, trigger and state. It preserves
-original fields and checkpoints, creates the indexes and initializes
-the new watermark to the number of surviving events. Allow time and
-free space for the table copy, sorting, indexes and WAL. The transaction
-publishes `PRAGMA user_version=2` with the data or rolls back completely.
-Older writers cannot insert ordinary unnumbered rows. Upgrade all writers
-before resuming collection. Restore the backup if a downgrade is needed.
+Rebuild all clients and stop old writers before switching versions. Public
+and stored severity codes now increase from trace (0), debug (1), info (2),
+warning (3), error (4), critical (5) and fatal (6) to internal system (7).
+The one-byte width and named routes are unchanged. Old binaries would send
+the wrong levels. See [ADR 0009](docs/adr/0009-ascending-severity-codes.md).
 
-Reopening version 2 validates the committed schema in a read transaction
+Keep incompatible files separately and start with a fresh directory.
+Use matching old binaries to read historical data. LogWeaver leaves
+incompatible files in place without conversion or deletion. An unsupported
+ring version returns `unsupported_version`. Normal interrupted-write recovery
+still applies to v7. An unsupported or inconsistent database returns a
+database error, including a nonempty unversioned database.
+
+The daemon initializes an empty database (user_version 0, no schema objects)
+directly with the event and checkpoint tables, both event indexes, a zero
+`last_ingestion_id` watermark and `PRAGMA user_version=3` in one transaction.
+
+Reopening version 3 validates the committed schema in a read transaction
 without trial writes. SQLite [metadata](https://www.sqlite.org/pragma.html#pragma_table_xinfo)
 and [stored definitions](https://www.sqlite.org/schematab.html) establish
-the required columns, keys, indexes and constraints. All tables are STRICT.
+the required columns, keys, indexes and constraints. The non-unique
+`events_utc_ns` and unique `events_ingestion_id` indexes each need one
+ordinary BINARY key on their respective column. Both index directions work.
+SQLite may append auxiliary primary key columns. All tables are STRICT.
 Events and checkpoints use WITHOUT ROWID. The singleton `database_state`
 has an integer primary key constrained to 1 and a nonnegative watermark.
 Missing or inconsistent state and unsupported layouts cause a database
 error. The daemon never reconstructs a lost watermark from surviving events.
 
-The daemon compares the event and state definitions by SQL token. It also
-checks the version 1 state and insertion guard before migration. Spacing,
+The daemon compares the event and state definitions by SQL token. Spacing,
 line breaks, indentation, keyword case, SQL comments outside literals and
 one optional final semicolon may vary. Token boundaries, internal semicolons,
 operators, numbers and quoted strings remain significant. Reordered constraints,
@@ -443,7 +450,7 @@ its own database event, still stop synchronization.
 
 The collector checks snapshots outside the lock. If it detects corruption,
 it immediately validates the live mapping, repairs it if necessary and
-retries with a fresh copy. Storage format v6 is unchanged.
+retries with a fresh copy. The retry uses the current v7 format.
 
 After an actual repair, the recovering process tries to record a SYSTEM
 event with the reason, affected rings, counts and counter changes. Reports
@@ -451,6 +458,17 @@ never evict survivors. The client silently drops unavailable diagnostics.
 Check the returned status. A failed repair leaves recovery pending. See
 [local client diagnostics](docs/adr/0004-local-client-diagnostics.md) and
 [daemon destinations](#where-to-find-daemon-diagnostics).
+
+## WeaveQL static analysis
+
+The [internal C++ module](src/query/) analyzes in-memory programs. A main
+predicate selects complete events and must supply a lower bound on `time`
+(the stored `utc_ns`). For example, `$NOW - 5m <= time AND severity >= @error`
+illustrates future syntax. The analyzer keeps the time expression symbolic.
+Nested selections inherit that scope and can filter, sort and limit events
+locally. Aggregates take explicit sequences. Database ingestion order belongs
+to future delivery. See [ADR 0008](docs/adr/0008-event-oriented-weaveql-query-model.md).
+There is no text parser or query execution yet.
 
 ## Build and install the client
 
@@ -489,6 +507,26 @@ For static linking from C, enable C++ as a project language so the linker
 can include the C++ runtime. The shared library exposes the two functions
 in [logger.h](include/logweaver/logger.h). The [C++ wrapper](include/logweaver/logger.hpp)
 calls that same ABI.
+
+## Review packages
+
+Run `bash prepare_texts.sh` from the project root with Git and Python 3.9+
+available. Then run `python -B scripts/check_bundles.py` (or use `python3`)
+to compare all four UTF-8 bundles with the current checkout without writing files.
+
+| Under `build/` | Contents |
+| --- | --- |
+| `logweaver-sources.txt` | C and C++ code, tests, examples, build inputs and preparation scripts |
+| `logweaver-changes.txt` | Pending changes to those files |
+| `logweaver-openspec.txt` | Specifications, archived changes, ADRs, project guides and design documents |
+| `logweaver-openspec-changes.txt` | Pending changes to that documentation and OpenSpec tooling |
+
+Only project `.cpp` and `.hpp` files receive the generated path comment.
+Packing reads current working text, including staged, unstaged and nonignored
+untracked files. It removes the UTF-8 BOM, normalizes line endings to LF and
+adds a missing final newline. New and deleted paths get explicit markers.
+Review the selection in [pack_sources.py](scripts/pack_sources.py) when adding
+source roots, build inputs or new file types.
 
 ## Architecture decisions
 

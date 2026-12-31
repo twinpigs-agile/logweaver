@@ -2,111 +2,62 @@
 
 ## Purpose
 
-Define semantic validity of source, projection, filtering, grouping and ordering in a query. The same rules apply independently to nested queries.
+Define the main predicate, nested event selections and the common history shared by all queries.
 
 ## Requirements
 
-### Requirement: Source and field scope
+### Requirement: Current event scope
 
-An omitted source SHALL use the [event schema](../weaveql-types/spec.md). Explicit FROM must produce a collection of records. Its expression has no current row. A nested query establishes its own scope. Named and predefined fields resolve by their exact field names within the current source. An outer query may reference projected aliases through either a nested query or a binding.
-
-#### Scenario: Computed alias
-
-- **WHEN** a bound query projects hostname and a computed latency and supplies FROM
-- **THEN** the outer filter resolves latency to the second slot and cannot see omitted pid
-
-#### Scenario: Invalid source
-
-- **WHEN** FROM receives a single record, a list or a projected collection of integers
-- **THEN** analysis reports invalid_source
+Every query SHALL select complete [events](../weaveql-types/spec.md) from the common history. Bare fields resolve by exact name or predefined field in a main or nested predicate or nested sort key. Each nested query has its own current event. A binding has no implicit event.
 
 #### Scenario: No implicit correlation
 
-- **WHEN** a nested filter names a field present only on the outer source
-- **THEN** the inner scope reports unknown_field
+- **WHEN** a nested query tests pid
+- **THEN** it refers to its own event even inside another event predicate
 
-### Requirement: Ordered output
+#### Scenario: Explicit access
 
-Each explicit projection SHALL supply a value per row without implicit collection scalarization. An alias supplies the output name, otherwise a field retains its name and an unnamed computation uses column_N with its one-based projection position. Duplicate output names are invalid. Empty SELECT preserves the entire input schema. A subquery remains a collection of records even with one column.
+- **WHEN** a binding requests the PID field of FIRST of a bound query
+- **THEN** it receives a nullable integer
 
-#### Scenario: Computed column
+### Requirement: Event predicates
 
-- **WHEN** a second projection computes an expression without an alias
-- **THEN** its output name is column_2 and its inferred type is preserved
-
-#### Scenario: Name clash
-
-- **WHEN** one projection preserves tag and another aliases pid to tag
-- **THEN** analysis reports duplicate_output
-
-#### Scenario: Unreduced projection
-
-- **WHEN** a SELECT item is a collection of integers from another query
-- **THEN** analysis rejects it rather than selecting an arbitrary element
-
-### Requirement: Predicate scope
-
-WHERE and HAVING SHALL require scalar Boolean types, allowing nullable Boolean. WHERE cannot use a group aggregate of its own query. Current projection aliases do not introduce fields into the input scope. HAVING requires grouping or a current group aggregate. Reductions over independent explicit sequences do not establish a current group.
+The required main predicate and any nested predicate SHALL have scalar Boolean type, possibly nullable. An omitted nested predicate selects all events in the common scope. A local predicate can narrow that history only for its own query.
 
 #### Scenario: Nested predicate
 
-- **WHEN** WHERE tests existence of an independent subquery
+- **WHEN** a nested predicate tests existence of another subquery
 - **THEN** its scalar Boolean is accepted
 
 #### Scenario: Lifted predicate
 
-- **WHEN** WHERE receives a collection of Boolean results
-- **THEN** analysis reports invalid_predicate
+- **WHEN** a predicate is a collection of Boolean results
+- **THEN** analysis rejects it and identifies the query context
 
-#### Scenario: Premature aggregation
+### Requirement: Nested ordering
 
-- **WHEN** WHERE compares the current group COUNT with zero
-- **THEN** invalid_aggregate identifies COUNT
+Only nested queries SHALL support ordered comparable sort keys with independent directions and an optional logical count limit. Future execution uses database ingestion order by default and to break ties. The main result's delivery direction and page size are independent execution choices.
 
-#### Scenario: No groups
+#### Scenario: Multiple keys
 
-- **WHEN** a plain ungrouped projection has HAVING with a Boolean literal
-- **THEN** analysis reports invalid_grouping
-
-### Requirement: Group validity
-
-GROUP BY keys SHALL be comparable expressions without current group aggregates. A group aggregate in SELECT, HAVING or ORDER BY or a nonempty grouping list activates group checks. In those scopes each current-row field outside a group aggregate must be covered by a resolved group expression. Derived uses of grouped fields are valid. Implicit all-fields selection checks every field. Group aggregates cannot nest in one scope or be used without a query source.
-
-#### Scenario: Derived expression
-
-- **WHEN** the query groups by severity and selects severity plus one and COUNT
-- **THEN** both projections are valid
-
-#### Scenario: One-way derivation
-
-- **WHEN** the group key is lower(tag) and the projection is raw tag
-- **THEN** invalid_grouping identifies tag
-
-#### Scenario: Nested aggregate
-
-- **WHEN** SUM consumes arithmetic containing AVG of a current field
-- **THEN** analysis reports invalid_aggregate for SUM
-
-#### Scenario: Independent scopes
-
-- **WHEN** an inner grouped projection exposes a numeric total and an outer query aggregates that column
-- **THEN** each aggregation belongs to its own query and is accepted
-
-### Requirement: Ordering resolution
-
-ORDER BY SHALL accept ascending or descending comparable keys. A standalone field name may refer to an output slot. A different input expression under the same name makes the reference ambiguous. Other expressions use input scope. Group checks apply to ordering as well as selected values. Analysis retains key order and the optional limit.
-
-#### Scenario: Order by alias
-
-- **WHEN** a grouped query sorts by a unique COUNT alias descending
-- **THEN** the ordering references the resolved projection index and direction
-
-#### Scenario: Shadowed key
-
-- **WHEN** pid is aliased to tid while the input already has tid and the order key is tid
-- **THEN** analysis reports ambiguous_field
+- **WHEN** a nested query sorts by descending time then ascending tag with a limit of ten
+- **THEN** analysis preserves both keys, directions and limit
 
 #### Scenario: Invalid sort
 
 - **WHEN** a sort expression yields a list or collection
 - **THEN** analysis reports invalid_ordering
+
+### Requirement: Common event history
+
+The program SHALL constrain every query to the intersection of all [extracted bounds](../weaveql-analysis/spec.md). Preserve strictness and all runtime expressions without endpoint arithmetic or evaluation. An absent upper bound leaves the interval open. A required bound evaluating to NULL or an empty intersection selects no events.
+
+#### Scenario: Concurrent constraints
+
+- **WHEN** two lower and two upper bounds depend on runtime values
+- **THEN** analysis retains all four without assuming which is tightest
+
+#### Scenario: Additional local time
+
+- **WHEN** a nested predicate compares time against another timestamp
+- **THEN** the local test remains in that predicate and leaves the shared interval unchanged

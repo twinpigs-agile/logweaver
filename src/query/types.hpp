@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <utility>
@@ -13,11 +14,11 @@ namespace logweaver::impl::query {
 
     enum class Field {
         storage_id, counter, record_crc, ring, received_ns,
-        time_base, monotonic_ns, utc_ns, hostname, process, pid, tid,
+        time_base, monotonic_ns, time, hostname, process, pid, tid,
         severity, tag, message, format, blob
     };
 
-    // Keep an alias distinct from both a string literal and a variable.
+    // Keep a field name distinct from both a string literal and a variable.
     struct NamedField {
         std::string name;
         bool operator==(const NamedField&) const = default;
@@ -25,7 +26,17 @@ namespace logweaver::impl::query {
 
     using FieldRef = std::variant<Field, NamedField>;
 
-    enum class ScalarType { null, boolean, integer, real, text, uuid, binary };
+    enum class ScalarType { null, boolean, integer, real, text, uuid, binary, timestamp, duration, severity };
+
+    struct Timestamp {
+        std::int64_t ns{};
+        bool operator==(const Timestamp&) const = default;
+    };
+
+    struct Duration {
+        std::int64_t ns{};
+        bool operator==(const Duration&) const = default;
+    };
 
     struct ResultType;
     struct RecordField;
@@ -85,15 +96,15 @@ namespace logweaver::impl::query {
             {Field::counter, {integer}},
             {Field::record_crc, {integer}},
             {Field::ring, {integer}},
-            {Field::received_ns, {integer}},
-            {Field::time_base, {integer}},
-            {Field::monotonic_ns, {integer}},
-            {Field::utc_ns, {integer}},
+            {Field::received_ns, {timestamp}},
+            {Field::time_base, {timestamp}},
+            {Field::monotonic_ns, {duration}},
+            {Field::time, {timestamp}},
             {Field::hostname, {text}},
             {Field::process, {text}},
             {Field::pid, {integer}},
             {Field::tid, {integer}},
-            {Field::severity, {integer}},
+            {Field::severity, {severity}},
             {Field::tag, {text}},
             {Field::message, {text}},
             {Field::format, {text}},

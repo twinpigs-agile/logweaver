@@ -2,13 +2,13 @@
 
 ## Purpose
 
-Define structural type compatibility and projection identity used by [operations](../weaveql-operations/spec.md) and [queries](../weaveql-queries/spec.md).
+Define structural type compatibility and field collection alignment used by [operations](../weaveql-operations/spec.md) and [queries](../weaveql-queries/spec.md).
 
 ## Requirements
 
 ### Requirement: Scalar and composite shapes
 
-Literal types SHALL distinguish NULL, Boolean, signed 64-bit integer, double precision real, text, UUID and binary. A list is a value with an element type. A collection is a sequence of query results, including projected values. Tuples preserve ordered component types and records preserve ordered names and types. Each level has independent nullability. Literal NULL is nullable. An empty sequence alone does not make its container nullable.
+Literal types SHALL distinguish NULL, Boolean, signed 64-bit integer, double precision real, text, UUID, binary, timestamp, duration and severity. A list is a value with an element type. A collection is a sequence of query results, including field values. Tuples preserve ordered component types and records preserve ordered names and types. Each level has independent nullability. Literal NULL is nullable. An empty sequence alone does not make its container nullable.
 
 #### Scenario: Nested nullability
 
@@ -18,29 +18,38 @@ Literal types SHALL distinguish NULL, Boolean, signed 64-bit integer, double pre
 #### Scenario: Empty result
 
 - **WHEN** a subquery has limit zero
-- **THEN** its type is still a non-null collection of its projected record schema
+- **THEN** its type is still a non-null collection of complete events
 
 ### Requirement: Default event schema
 
-The default source SHALL use an ordinary record with the following ordered non-null fields. The SQL encoding of an identifier does not change its logical query type.
+Queries SHALL return these non-null fields. Time maps to utc_ns.
 
 | Positions (1-based) | Fields in order | Type |
 | --- | --- | --- |
 | 1 | storage_id | UUID |
-| 2–8 | counter, record_crc, ring, received_ns, time_base, monotonic_ns, utc_ns | integer |
+| 2–4 | counter, record_crc, ring | integer |
+| 5–6 | received_ns, time_base | timestamp |
+| 7 | monotonic_ns | duration |
+| 8 | time | timestamp |
 | 9–10 | hostname, process | text |
-| 11–13 | pid, tid, severity | integer |
+| 11–12 | pid, tid | integer |
+| 13 | severity | severity |
 | 14–16 | tag, message, format | text |
 | 17 | blob | binary |
 
+#### Scenario: Temporal origin
+
+- **WHEN** a boot-relative monotonic duration is added to the Unix timestamp time_base
+- **THEN** the result is a timestamp and both types store signed 64-bit nanoseconds
+
 #### Scenario: Event selection
 
-- **WHEN** the default query has an empty projection list
+- **WHEN** a predicate selects an event
 - **THEN** all 17 fields appear in this order
 
 #### Scenario: Unknown event column
 
-- **WHEN** a current event reference names latency with no such source projection
+- **WHEN** a field reference names ingestion_id, utc_ns or an unknown name
 - **THEN** analysis reports unknown_field
 
 ### Requirement: Common types for lists and tuples
@@ -69,11 +78,11 @@ Explicit field access SHALL require a record or collection of records. It propag
 #### Scenario: Aligned projections
 
 - **WHEN** arrival and event time come through different bindings of the same query
-- **THEN** subtraction yields an integer collection with that same source identity
+- **THEN** subtraction yields a duration collection with that same source identity
 
 #### Scenario: Independent queries
 
-- **WHEN** two separately constructed identical queries supply numeric projections to addition
+- **WHEN** two separately constructed identical queries supply numeric fields to addition
 - **THEN** analysis reports unrelated_collections
 
 #### Scenario: Nullable event
@@ -85,3 +94,12 @@ Explicit field access SHALL require a record or collection of records. It propag
 
 - **WHEN** an integer is used as the source of a field access
 - **THEN** analysis reports type_mismatch for that field
+
+### Requirement: Severity order
+
+Severity SHALL use the ascending public codes 0 through 7 for trace, debug, info, warning, error, critical, fatal and system in comparisons, sorting and extrema. Severity has no implicit numeric conversion.
+
+#### Scenario: Error threshold
+
+- **WHEN** severity is at least @error
+- **THEN** the matching levels in logical order are error, critical, fatal and system

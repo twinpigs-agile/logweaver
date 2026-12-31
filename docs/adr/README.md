@@ -18,6 +18,11 @@ research notes and carry no decision status.
 | 0005 | 2026-12-30 | [Standalone daemon diagnostic delivery](0005-standalone-daemon-diagnostic-delivery.md) | Accepted |
 | 0006 | 2026-12-31 | [Database-local ingestion batch identifiers](0006-database-local-ingestion-batch-identifiers.md) | Superseded |
 | 0007 | 2026-12-31 | [Database-local event ingestion sequence](0007-database-local-event-ingestion-sequence.md) | Accepted |
+| 0008 | 2026-12-31 | [Event-oriented WeaveQL query model](0008-event-oriented-weaveql-query-model.md) | Accepted |
+| 0009 | 2026-12-31 | [Ascending severity codes](0009-ascending-severity-codes.md) | Accepted |
+| 0010 | 2026-12-31 | [Pre-release persistent format compatibility policy](0010-pre-release-persistent-format-compatibility-policy.md) | Accepted |
+
+[ADR 0010](0010-pre-release-persistent-format-compatibility-policy.md) replaces only the automatic migration provisions of [ADR 0007](0007-database-local-event-ingestion-sequence.md). Its ingestion sequence remains in force.
 
 [ADR 0005](0005-standalone-daemon-diagnostic-delivery.md) replaces only the daemon fallback destination in [ADR 0004](0004-local-client-diagnostics.md). The client policy remains in force.
 

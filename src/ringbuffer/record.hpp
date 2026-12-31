@@ -69,9 +69,9 @@ namespace logweaver::impl {
 
     struct RecordHeader {
 
-        // "LGWVREC" + version 6
-        static constexpr std::uint64_t signature_v6 =
-            0x064345525657474CULL;
+        // "LGWVREC" + version 7
+        static constexpr std::uint64_t signature_v7 =
+            0x074345525657474CULL;
 
         std::uint64_t signature{};
 

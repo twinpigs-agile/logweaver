@@ -8,7 +8,7 @@ Define placement, bounded history and counter publication under exclusive access
 
 ### Requirement: Independent routing
 
-Routed writes SHALL select the persisted severity route. Ordinary routed writes reject system severity. Internal system writes set it explicitly. Indexed writes bypass routing while retaining a valid supplied level. Only the selected history may change.
+Routed writes SHALL select the persisted severity route. Ordinary routed writes reject system severity. Internal system writes set code 7 explicitly. INFO remains the entry default. Routing indexes the mapping directly by code. Indexed writes bypass routing while retaining a valid supplied level. Only the selected history may change.
 
 #### Scenario: Shared route
 

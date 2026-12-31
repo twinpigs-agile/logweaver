@@ -28,14 +28,14 @@ extern "C" {
 /* Fixed-width ABI types, independent of the compiler's enum representation. */
 typedef uint8_t logweaver_severity_t;
 enum {
-    LOGWEAVER_SEVERITY_SYSTEM = 0, /* Reserved for internal diagnostics. */
-    LOGWEAVER_SEVERITY_FATAL = 1,
-    LOGWEAVER_SEVERITY_CRITICAL = 2,
-    LOGWEAVER_SEVERITY_ERROR = 3,
-    LOGWEAVER_SEVERITY_WARNING = 4,
-    LOGWEAVER_SEVERITY_INFO = 5,
-    LOGWEAVER_SEVERITY_DEBUG = 6,
-    LOGWEAVER_SEVERITY_TRACE = 7
+    LOGWEAVER_SEVERITY_TRACE = 0,
+    LOGWEAVER_SEVERITY_DEBUG = 1,
+    LOGWEAVER_SEVERITY_INFO = 2,
+    LOGWEAVER_SEVERITY_WARNING = 3,
+    LOGWEAVER_SEVERITY_ERROR = 4,
+    LOGWEAVER_SEVERITY_CRITICAL = 5,
+    LOGWEAVER_SEVERITY_FATAL = 6,
+    LOGWEAVER_SEVERITY_SYSTEM = 7 /* Reserved for internal diagnostics. */
 };
 
 typedef int32_t logweaver_status_t;

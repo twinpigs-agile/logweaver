@@ -45,7 +45,7 @@ namespace logweaver::impl {
         constexpr auto configured =
             "[buffers]\n0=4K\n1=8K\n"
             "[routing]\nsystem=0\nfatal=0\ncritical=0\nerror=0\nwarning=1\ninfo=1\ndebug=1\ntrace=1\n";
-        constexpr SeverityMapping configured_routes{0, 0, 0, 0, 1, 1, 1, 1};
+        constexpr SeverityMapping configured_routes{1, 1, 1, 1, 0, 0, 0, 0};
 
         std::string_view interrupt_at;
         std::size_t recovery_attempts{};
@@ -382,7 +382,7 @@ namespace logweaver::impl {
             EXPECT_EQ(access->buffer(i)->capacity() + RingHeader::serialized_size, mib[i] * 1024 * 1024);
             EXPECT_EQ(access->buffer(i)->count(), i == 4 ? 2u : 0u);
         }
-        EXPECT_EQ(access->severity_mapping(), (SeverityMapping{0, 1, 1, 2, 3, 4, 5, 5}));
+        EXPECT_EQ(access->severity_mapping(), (SeverityMapping{5, 5, 4, 3, 2, 1, 1, 0}));
         EXPECT_EQ(access->counter(), 2u);
     }
 
@@ -902,9 +902,30 @@ namespace logweaver::impl {
         EXPECT_EQ(reopened.lock()->buffer(0)->first()->record.message(), "original");
     }
 
+    TEST_F(StorageTest, VersionSixIsRejectedWithoutChangingTheFile)
+    {
+        Storage{path, sizes};
+        MappedFile file;
+        ASSERT_TRUE(file.open(path));
+        const auto bytes = file.bytes();
+        for (auto side : {0, 1}) {
+            auto config = storage::config_bytes(bytes, side);
+            config[7] = std::byte{6};
+            fixture::checksum<storage::Config>(config);
+        }
+        const std::vector<std::byte> previous(bytes.begin(), bytes.end());
+        try {
+            Storage old(path, sizes);
+            FAIL() << "Unexpected upgrade";
+        } catch (const StorageError& error) {
+            EXPECT_EQ(error.error(), RingError::unsupported_version);
+        }
+        EXPECT_TRUE(std::ranges::equal(bytes, previous));
+    }
+
     TEST_F(StorageTest, PersistAndRecoverCustomSeverityMapping)
     {
-        constexpr SeverityMapping mapping{1, 1, 1, 1, 0, 0, 0, 0};
+        constexpr SeverityMapping mapping{0, 0, 0, 0, 1, 1, 1, 1};
         auto invalid = mapping;
         invalid.back() = sizes.size();
         EXPECT_THROW((Storage{path, sizes, invalid}), std::invalid_argument);

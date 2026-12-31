@@ -91,7 +91,7 @@ namespace logweaver::impl {
         return read_at<std::uint64_t>(
             source,
             signature_offset
-        ) == Header::signature_v6;
+        ) == Header::signature_v7;
     }
 
 
@@ -254,7 +254,7 @@ namespace logweaver::impl {
         write_at(
             record,
             signature_offset,
-            Header::signature_v6
+            Header::signature_v7
         );
 
         return true;
@@ -303,7 +303,7 @@ namespace logweaver::impl {
 
     bool check_payload(const Record& record) noexcept
     {
-        return record.signature() == Header::signature_v6 &&
+        return record.signature() == Header::signature_v7 &&
                valid_severity(record.severity()) &&
                record.crc() == crc32(record.raw().subspan(covered_offset));
     }

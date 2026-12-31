@@ -8,12 +8,12 @@ Define in-memory construction and traversal independently of semantic validity. 
 
 ### Requirement: Program and query structure
 
-A program SHALL preserve ordered named expression bindings and one main query. Each query can carry an optional source, ordered projections with optional aliases, optional WHERE, ordered grouping expressions, optional HAVING, ordered sort expressions with directions and an optional unsigned 64-bit limit. Omitted source denotes the event collection. Empty projections denote the entire input row. Default ordering direction is ascending.
+A program SHALL preserve ordered named expression bindings and one main query containing only a required predicate. A nested event query carries an optional predicate, ordered sort keys with individual directions (ascending by default) and an optional unsigned 64-bit limit. All results are collections of complete events.
 
 #### Scenario: Default query
 
-- **WHEN** a query is constructed with no clauses
-- **THEN** the source and limit are absent and all event fields are requested
+- **WHEN** a nested query is constructed with no clauses
+- **THEN** it requests all events in the common scope without a local limit
 
 #### Scenario: Zero limit
 
@@ -22,7 +22,7 @@ A program SHALL preserve ordered named expression bindings and one main query. E
 
 ### Requirement: Recursive expression ownership
 
-Expressions SHALL distinguish scalar literals, field references, variables, ordered opcode operands, nested queries and explicit field access. A named field differs from a string literal, a variable and a predefined field even with the same spelling. Copies own mutable literal bytes, names and operand vectors and may share immutable recursive targets. Variant traversal must reach nested sources, operands, projections and clauses without executing them.
+Expressions SHALL distinguish scalar literals, field references, variables, named constants, ordered comparison chains, ordered opcode operands, nested queries and explicit field access. Named fields remain distinct from text, variables and predefined fields. Copies own mutable literal bytes, names and operand vectors and may share immutable recursive targets. Variant traversal must reach nested predicates, chain operands, field sources and sort keys without executing them.
 
 #### Scenario: Copied binary literal
 
@@ -41,14 +41,23 @@ Expressions SHALL distinguish scalar literals, field references, variables, orde
 
 ### Requirement: Separate time context
 
-Time and duration operands SHALL use signed 64-bit integer nanoseconds. A separate query context carries a shared inclusive UTC lower bound, optional exclusive upper bound and NOW sample for the main query and nested queries. Explicit time comparisons remain ordinary operations. Analysis does not inject a filter or evaluate the sample.
+The IR SHALL distinguish timestamp and duration literals from integers. The main predicate supplies the common time bounds. An execution context supplies one NOW timestamp shared by every binding and query. The analyzed program stores no clock sample, ingestion coordinates, page size or delivery direction.
 
 #### Scenario: Unbounded interval
 
-- **WHEN** a context omits its upper endpoint
-- **THEN** it represents a scope beginning at the inclusive lower endpoint with no upper bound
+- **WHEN** only a mandatory lower bound is supplied
+- **THEN** the analyzed upper boundary list is empty
 
 #### Scenario: Independent contexts
 
 - **WHEN** two different NOW samples accompany the same program
 - **THEN** the variable and predicate nodes remain unchanged
+
+### Requirement: Named constants and chains
+
+The IR SHALL distinguish a constant name without its @ prefix from a variable, field and text. A chain stores operands in order with one ordering operator per adjacent pair. Each interior expression occurs once.
+
+#### Scenario: Severity interval
+
+- **WHEN** a warning-to-error interval is built
+- **THEN** the chain contains two named constants around one severity field and two operators

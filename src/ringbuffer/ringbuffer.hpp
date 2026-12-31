@@ -13,9 +13,9 @@ namespace logweaver::impl {
 
     struct RingState {
 
-        // "LGWRING" + version 6
-        static constexpr std::uint64_t signature_v6 =
-            0x06474E495257474CULL;
+        // "LGWRING" + version 7
+        static constexpr std::uint64_t signature_v7 =
+            0x07474E495257474CULL;
 
         std::uint64_t signature{};
 

@@ -45,7 +45,7 @@ namespace logweaver::impl::daemon {
             process TEXT NOT NULL,
             pid INTEGER NOT NULL,
             tid INTEGER NOT NULL,
-            severity INTEGER NOT NULL,
+            severity INTEGER NOT NULL CHECK (severity BETWEEN 0 AND 7),
             tag TEXT NOT NULL,
             message TEXT NOT NULL,
             format TEXT NOT NULL,
@@ -58,16 +58,6 @@ namespace logweaver::impl::daemon {
             id INTEGER PRIMARY KEY CHECK (id = 1),
             last_ingestion_id INTEGER NOT NULL CHECK (last_ingestion_id >= 0)
         ) STRICT)";
-
-        // Version 1 definitions are only used to validate an upgrade source.
-        constexpr auto legacy_state = R"(CREATE TABLE database_state (
-            id INTEGER PRIMARY KEY CHECK (id = 1),
-            last_batch_id INTEGER NOT NULL CHECK (last_batch_id >= 0)
-        ) STRICT)";
-
-        constexpr auto legacy_guard = R"(CREATE TRIGGER events_require_batch
-            BEFORE INSERT ON events WHEN NEW.batch_id <= 0
-            BEGIN SELECT RAISE(ABORT, 'A positive batch_id is required'); END)";
 
         constexpr auto read_watermark = "SELECT last_ingestion_id FROM database_state WHERE id=1";
 
@@ -120,7 +110,7 @@ namespace logweaver::impl::daemon {
             check(db, sqlite3_exec(db, sql, nullptr, nullptr, nullptr));
         }
 
-        void initialize_schema(sqlite3* db);
+        bool check_schema(sqlite3* db, bool create);
 
         Connection open_file(const fs::path& path)
         {
@@ -132,6 +122,8 @@ namespace logweaver::impl::daemon {
             check(handle, code);
             // Let brief readers finish before treating lock contention as an outage.
             check(handle, sqlite3_busy_timeout(handle, 100));
+            // Reject incompatible files before any persistent journal-mode change.
+            const bool initialized = check_schema(handle, false);
             bool wal{};
             check(handle, sqlite3_exec(handle, "PRAGMA journal_mode = WAL",
                 [](void* result, int columns, char** values, char**) {
@@ -142,7 +134,8 @@ namespace logweaver::impl::daemon {
             if (!wal)
                 throw DatabaseError("SQLite WAL unavailable");
             execute(handle, "PRAGMA synchronous = FULL");
-            initialize_schema(handle);
+            if (!initialized)
+                check_schema(handle, true);
             return db;
         }
 
@@ -301,22 +294,12 @@ namespace logweaver::impl::daemon {
             bool not_null{true};
         };
 
-        // Version 0 ends before the last column of version 1.
         constexpr Column checkpoints[] = {
             {"storage_id", "BLOB", 1}, {"ring", "INTEGER", 2}, {"counter", "INTEGER"}, {"record_crc", "INTEGER"}
         };
-        constexpr Column legacy_events[] = {
-            {"storage_id", "BLOB", 1}, {"counter", "INTEGER", 2}, {"record_crc", "INTEGER"}, {"ring", "INTEGER"},
-            {"received_ns", "INTEGER"}, {"time_base", "INTEGER"}, {"monotonic_ns", "INTEGER"}, {"utc_ns", "INTEGER"},
-            {"hostname", "TEXT"}, {"process", "TEXT"}, {"pid", "INTEGER"}, {"tid", "INTEGER"},
-            {"severity", "INTEGER"}, {"tag", "TEXT"}, {"message", "TEXT"}, {"format", "TEXT"},
-            {"blob", "BLOB"}, {"batch_id", "INTEGER"}
-        };
-
         // The INTEGER PRIMARY KEY aliases rowid. SQLite reports pk=1 but
         // notnull=0 for this declaration without an explicit NOT NULL.
         constexpr Column state[] = {{"id", "INTEGER", 1, false}, {"last_ingestion_id", "INTEGER"}};
-        constexpr Column legacy_state_columns[] = {{"id", "INTEGER", 1, false}, {"last_batch_id", "INTEGER"}};
 
         enum class Layout { without_rowid, rowid };
 
@@ -334,7 +317,7 @@ namespace logweaver::impl::daemon {
             for (const auto& column : columns) {
                 if (!query.next() || query.string(0) != column.name || query.string(1) != column.type ||
                     query.integer(2) != column.key_position || query.integer(3) != column.not_null || query.integer(4) ||
-                    (column.name == "batch_id" ? query.string(5) != "0" : !query.is_null(5)))
+                    !query.is_null(5))
                     throw DatabaseError("Unsupported SQLite column " + std::string(name) + "." + std::string(column.name));
             }
             if (query.next())
@@ -344,106 +327,40 @@ namespace logweaver::impl::daemon {
         void validate_index(sqlite3* db, std::string_view index, std::string_view column, bool unique = false)
         {
             const auto statement = prepare(db, R"(
-                SELECT c.name FROM pragma_index_list('events') i JOIN pragma_index_info(i.name) c
-                WHERE i.name=?1 AND i.[unique]=?2 AND NOT i.partial
+                SELECT c.cid, c.name, c.coll = 'BINARY' COLLATE NOCASE
+                FROM pragma_index_list('events') i JOIN pragma_index_xinfo(i.name) c
+                WHERE i.name=?1 AND i.[unique]=?2 AND NOT i.partial AND c.[key]
             )");
             Execution query(statement);
             query.text(1, index);
             query.number(2, unique);
-            if (!query.next() || query.string(0) != column || query.next())
+            // Ignore WITHOUT ROWID auxiliary columns, but count every key,
+            // including expressions (negative cid) and incompatible collations.
+            if (!query.next() || query.integer(0) < 0 || query.string(1) != column ||
+                !query.integer(2) || query.next())
                 throw DatabaseError("Missing or invalid SQLite index " + std::string(index));
         }
 
-        // Column metadata omits CHECK expressions and the trigger program.
-        // Reuse the creation definitions as the sole source of those rules.
-        void validate_definition(sqlite3* db, std::string_view type, std::string_view name,
-                                 std::string_view table, std::string_view expected)
+        // Column metadata omits CHECK expressions. Compare tokens against
+        // the same definitions used to create these tables.
+        void validate_definition(sqlite3* db, std::string_view name, std::string_view expected)
         {
             const auto statement = prepare(db, "SELECT sql FROM main.sqlite_schema "
-                                               "WHERE type=?1 AND name=?2 AND tbl_name=?3");
+                                               "WHERE type='table' AND name=?1 AND tbl_name=?1");
             Execution query(statement);
-            query.text(1, type);
-            query.text(2, name);
-            query.text(3, table);
+            query.text(1, name);
             if (!query.next() || !ddl::same_definition(query.string(0), expected))
                 throw DatabaseError("Missing or invalid SQLite definition for " + std::string(name));
         }
 
-        void validate_previous(sqlite3* db, bool version_one)
+        void validate_ingestion_schema(sqlite3* db)
         {
-            const std::span<const Column> layout = legacy_events;
-            validate_table(db, "events", version_one ? layout : layout.first(layout.size() - 1));
-            validate_index(db, "events_utc_ns", "utc_ns");
-            if (!version_one)
-                return;
-
-            validate_index(db, "events_batch_id", "batch_id");
-            validate_table(db, "database_state", legacy_state_columns, Layout::rowid);
-            validate_definition(db, "table", "database_state", "database_state", legacy_state);
-            validate_definition(db, "trigger", "events_require_batch", "events", legacy_guard);
-            if (!scalar(db, R"(
-                SELECT (SELECT count(*) FROM database_state)=1 AND EXISTS(
-                    SELECT 1 FROM database_state WHERE id=1 AND last_batch_id>=0
-                      AND NOT EXISTS(SELECT 1 FROM events WHERE batch_id>last_batch_id)
-                      AND NOT EXISTS(SELECT 1 FROM events WHERE batch_id<0)
-                )
-            )"))
-                throw DatabaseError("Missing or inconsistent SQLite version 1 watermark");
-        }
-
-        void create_or_upgrade(sqlite3* db, bool version_one)
-        {
-            if (!version_one && !scalar(db, "SELECT EXISTS(SELECT 1 FROM sqlite_schema)")) {
-                execute(db, create_checkpoints);
-                execute(db, create_events);
-            } else {
-                validate_table(db, "checkpoints", checkpoints);
-                validate_previous(db, version_one);
-                execute(db, "ALTER TABLE events RENAME TO previous_events");
-                execute(db, create_events);
-
-                // The old layout lacks a total insertion order. Break ties by
-                // the original key and copy every source field without conversion.
-                std::string copy = R"(
-                    INSERT INTO events
-                    SELECT storage_id, counter, record_crc, ring, received_ns, time_base, monotonic_ns,
-                           utc_ns, hostname, process, pid, tid, severity, tag, message, format, blob,
-                           row_number() OVER (ORDER BY )";
-                copy += version_one ? "batch_id" : "received_ns";
-                copy += ", storage_id, counter) FROM previous_events";
-                execute(db, copy.c_str());
-                execute(db, "DROP TABLE previous_events");
-                if (version_one)
-                    execute(db, "DROP TABLE database_state");
-            }
-
-            execute(db, "CREATE INDEX events_utc_ns ON events(utc_ns)");
-            execute(db, "CREATE UNIQUE INDEX events_ingestion_id ON events(ingestion_id)");
-            execute(db, create_state);
-            execute(db, "INSERT INTO database_state(id,last_ingestion_id) SELECT 1,count(*) FROM events");
-            execute(db, "PRAGMA user_version=2");
-        }
-
-        void initialize_schema(sqlite3* db)
-        {
-            constexpr auto version = "PRAGMA user_version";
-            // Recheck under writer ownership in case another opener upgraded
-            // the file. A current database needs only a consistent read view.
-            const auto observed = scalar(db, version);
-            const bool upgrade = observed == 0 || observed == 1;
-            Transaction transaction(db, upgrade ? "BEGIN IMMEDIATE" : "BEGIN");
-            const auto current = scalar(db, version);
-            if (upgrade && (current == 0 || current == 1))
-                create_or_upgrade(db, current == 1);
-            else if (current != 2)
-                throw DatabaseError("Unsupported SQLite schema version " + std::to_string(current));
-
             validate_table(db, "checkpoints", checkpoints);
-            validate_definition(db, "table", "events", "events", create_events);
+            validate_definition(db, "events", create_events);
             validate_index(db, "events_utc_ns", "utc_ns");
             validate_index(db, "events_ingestion_id", "ingestion_id", true);
             validate_table(db, "database_state", state, Layout::rowid);
-            validate_definition(db, "table", "database_state", "database_state", create_state);
+            validate_definition(db, "database_state", create_state);
             if (!scalar(db, R"(
                 SELECT (SELECT count(*) FROM database_state)=1 AND EXISTS(
                     SELECT 1 FROM database_state WHERE id=1 AND last_ingestion_id>=0
@@ -452,7 +369,31 @@ namespace logweaver::impl::daemon {
                 )
             )"))
                 throw DatabaseError("Missing or inconsistent SQLite ingestion watermark");
+        }
+
+        bool check_schema(sqlite3* db, bool create)
+        {
+            // Recheck under writer ownership if the first read found an empty file.
+            Transaction transaction(db, create ? "BEGIN IMMEDIATE" : "BEGIN");
+            const auto version = scalar(db, "PRAGMA user_version");
+            if (version == 0 && !scalar(db, "SELECT EXISTS(SELECT 1 FROM sqlite_schema)")) {
+                if (!create) {
+                    transaction.commit();
+                    return false;
+                }
+                execute(db, create_checkpoints);
+                execute(db, create_events);
+                execute(db, "CREATE INDEX events_utc_ns ON events(utc_ns)");
+                execute(db, "CREATE UNIQUE INDEX events_ingestion_id ON events(ingestion_id)");
+                execute(db, create_state);
+                execute(db, "INSERT INTO database_state(id,last_ingestion_id) VALUES(1,0)");
+                execute(db, "PRAGMA user_version=3");
+            } else if (version != 3) {
+                throw DatabaseError("Unsupported SQLite schema version " + std::to_string(version));
+            }
+            validate_ingestion_schema(db);
             transaction.commit();
+            return true;
         }
 
         sqlite3_int64 checked_key(std::uint64_t value, const char* name)

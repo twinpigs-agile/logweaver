@@ -194,9 +194,8 @@ namespace logweaver::impl {
 
     TEST_F(RecordTest, SeverityEncodingAndInvalidValues)
     {
-        constexpr std::array levels{Severity::system, Severity::fatal, Severity::critical,
-                                    Severity::error, Severity::warning, Severity::info,
-                                    Severity::debug, Severity::trace};
+        constexpr std::array levels{Severity::trace, Severity::debug, Severity::info, Severity::warning,
+                                    Severity::error, Severity::critical, Severity::fatal, Severity::system};
         constexpr auto offset = Layout::offset<&Header::severity>();
         static_assert(levels.size() == severity_count);
         EXPECT_EQ(LogEntry{}.severity, Severity::info);
@@ -233,7 +232,9 @@ namespace logweaver::impl {
     TEST_F(RecordTest, RejectsAbsoluteLinkFormat)
     {
         ASSERT_TRUE(write());
-        EXPECT_EQ(buffer[7], std::byte{6});
+        EXPECT_EQ(buffer[7], std::byte{7});
+        buffer[7] = std::byte{6};
+        EXPECT_FALSE(read());
         buffer[7] = std::byte{5};
         EXPECT_FALSE(has_signature(buffer));
         EXPECT_FALSE(read());
@@ -248,7 +249,7 @@ namespace logweaver::impl {
 
         ASSERT_TRUE(record);
 
-        EXPECT_EQ(record->signature(), Header::signature_v6);
+        EXPECT_EQ(record->signature(), Header::signature_v7);
         EXPECT_EQ(record->prev(), prev);
         EXPECT_EQ(record->prev_inv(), ~prev);
         EXPECT_EQ(record->next(), next);

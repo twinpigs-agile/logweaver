@@ -44,18 +44,15 @@ namespace logweaver::impl::query {
         }
 
 
-        TEST(WeaveQL, DefaultQueryUsesAllEventsAndFields)
+        TEST(WeaveQL, MainAndNestedQueriesHaveDifferentShapes)
         {
-            const Program program;
+            const Program program{.query = {Value{true}}};
             EXPECT_TRUE(program.bindings.empty());
-            const auto& query = program.query;
-            EXPECT_FALSE(query.from);
-            EXPECT_TRUE(query.select.empty());
-            EXPECT_FALSE(query.where);
-            EXPECT_TRUE(query.group_by.empty());
-            EXPECT_FALSE(query.having);
-            EXPECT_TRUE(query.order_by.empty());
-            EXPECT_FALSE(query.limit);
+            EXPECT_TRUE(literal<bool>(program.query.predicate));
+            const Query nested;
+            EXPECT_FALSE(nested.predicate);
+            EXPECT_TRUE(nested.order_by.empty());
+            EXPECT_FALSE(nested.limit);
             EXPECT_EQ(Query{.limit = 0}.limit, 0u);
         }
 
@@ -64,18 +61,13 @@ namespace logweaver::impl::query {
         {
             constexpr std::array fields{
                 Field::storage_id, Field::counter, Field::record_crc, Field::ring, Field::received_ns,
-                Field::time_base, Field::monotonic_ns, Field::utc_ns, Field::hostname, Field::process,
+                Field::time_base, Field::monotonic_ns, Field::time, Field::hostname, Field::process,
                 Field::pid, Field::tid, Field::severity, Field::tag, Field::message, Field::format, Field::blob
             };
-            Query query;
-            for (const auto field : fields)
-                query.select.push_back({field, std::nullopt});
             std::set<Field> seen;
-            for (std::size_t i = 0; i < fields.size(); ++i) {
-                const auto& projection = query.select[i];
-                EXPECT_FALSE(projection.alias);
-                EXPECT_EQ(event_field(projection.expression), fields[i]);
-                EXPECT_TRUE(seen.insert(fields[i]).second);
+            for (const auto field : fields) {
+                EXPECT_EQ(event_field(field), field);
+                EXPECT_TRUE(seen.insert(field).second);
             }
             const auto& schema = event_schema();
             ASSERT_EQ(schema.fields.size(), fields.size());
@@ -114,42 +106,39 @@ namespace logweaver::impl::query {
 
         TEST(WeaveQL, HalfOpenUtcPredicateAndExecutionContextAreIndependent)
         {
-            constexpr QueryContext bounded{-100, 200, 150};
-            constexpr QueryContext unbounded{0, std::nullopt, std::numeric_limits<std::int64_t>::max()};
-            static_assert(bounded.from_ns == -100 && bounded.to_ns == 200 && bounded.now_ns == 150);
-            static_assert(!unbounded.to_ns && unbounded.now_ns > bounded.now_ns);
-
-            const Query query{.where = op(logical_and,
-                op(greater_equal, Field::utc_ns, Value{bounded.from_ns}),
-                op(less, Field::utc_ns, Value{*bounded.to_ns}))};
-            const auto& range = operands(query.where.value(), logical_and, 2);
+            constexpr QueryContext context{Timestamp{150}};
+            static_assert(context.now.ns == 150);
+            const Query query{.predicate = op(logical_and,
+                op(greater_equal, Field::time, Value{Timestamp{-100}}),
+                op(less, Field::time, Value{Timestamp{200}}))};
+            const auto& range = operands(query.predicate.value(), logical_and, 2);
             const auto& lower_bound = operands(range.at(0), greater_equal, 2);
             const auto& upper_bound = operands(range.at(1), less, 2);
-            EXPECT_EQ(event_field(lower_bound.at(0)), Field::utc_ns);
-            EXPECT_EQ(event_field(upper_bound.at(0)), Field::utc_ns);
-            EXPECT_EQ(literal<std::int64_t>(lower_bound.at(1)), -100);
-            EXPECT_EQ(literal<std::int64_t>(upper_bound.at(1)), 200);
+            EXPECT_EQ(event_field(lower_bound.at(0)), Field::time);
+            EXPECT_EQ(event_field(upper_bound.at(0)), Field::time);
+            EXPECT_EQ(literal<Timestamp>(lower_bound.at(1)).ns, -100);
+            EXPECT_EQ(literal<Timestamp>(upper_bound.at(1)).ns, 200);
         }
 
 
         TEST(WeaveQL, TimeArithmeticUsesFieldsAndNamedVariables)
         {
-            const Query query{.where = op(logical_and,
-                op(greater, op(subtract, Field::received_ns, Field::utc_ns), Value{1'000'000}),
-                op(greater_equal, Field::utc_ns, op(subtract, Variable{"NOW"}, Value{300'000'000'000LL})),
+            const Query query{.predicate = op(logical_and,
+                op(greater, op(subtract, Field::received_ns, Field::time), Value{Duration{1'000'000}}),
+                op(greater_equal, Field::time, op(subtract, Variable{"NOW"}, Value{Duration{300'000'000'000LL}})),
                 op(not_equal, Field::pid, Field::tid))};
 
-            const auto& clauses = operands(query.where.value(), logical_and, 3);
+            const auto& clauses = operands(query.predicate.value(), logical_and, 3);
             const auto& lag = operands(clauses.at(0), greater, 2);
             const auto& difference = operands(lag.at(0), subtract, 2);
             EXPECT_EQ(event_field(difference.at(0)), Field::received_ns);
-            EXPECT_EQ(event_field(difference.at(1)), Field::utc_ns);
-            EXPECT_EQ(literal<std::int64_t>(lag.at(1)), 1'000'000);
+            EXPECT_EQ(event_field(difference.at(1)), Field::time);
+            EXPECT_EQ(literal<Duration>(lag.at(1)).ns, 1'000'000);
             const auto& time = operands(clauses.at(1), greater_equal, 2);
-            EXPECT_EQ(event_field(time.at(0)), Field::utc_ns);
+            EXPECT_EQ(event_field(time.at(0)), Field::time);
             const auto& threshold = operands(time.at(1), subtract, 2);
             EXPECT_EQ(std::get<Variable>(threshold.at(0)).name, "NOW");
-            EXPECT_EQ(literal<std::int64_t>(threshold.at(1)), 300'000'000'000LL);
+            EXPECT_EQ(literal<Duration>(threshold.at(1)).ns, 300'000'000'000LL);
             const auto& comparison = operands(clauses.at(2), not_equal, 2);
             EXPECT_EQ(event_field(comparison.at(0)), Field::pid);
             EXPECT_EQ(event_field(comparison.at(1)), Field::tid);
@@ -179,61 +168,20 @@ namespace logweaver::impl::query {
         }
 
 
-        TEST(WeaveQL, ComputedProjectionsGroupsHavingOrderingAndLimit)
+        TEST(WeaveQL, MembershipUsesAnOrderedLimitedFieldCollection)
         {
-            const auto lag = op(subtract, Field::received_ns, Field::utc_ns);
-            const Query query{
-                .select = {{Field::process, std::nullopt},
-                           {op(Opcode::round, op(divide, op(avg, lag), Value{1'000'000.0})), "mean_ms"},
-                           {op(count), "total"}},
-                .group_by = {Field::process, op(lower, Field::hostname)},
-                .having = op(greater, op(count), Value{10}),
-                .order_by = {{op(avg, lag), Direction::descending}, {Field::process}},
-                .limit = 100
-            };
-
-            ASSERT_EQ(query.select.size(), 3u);
-            EXPECT_FALSE(query.select[0].alias);
-            EXPECT_EQ(query.select[1].alias, "mean_ms");
-            const auto& rounded = operands(query.select[1].expression, Opcode::round, 1);
-            const auto& division = operands(rounded.at(0), divide, 2);
-            const auto& mean = operands(division.at(0), avg, 1);
-            EXPECT_EQ(event_field(operands(mean.at(0), subtract, 2).at(0)), Field::received_ns);
-            EXPECT_DOUBLE_EQ(literal<double>(division.at(1)), 1'000'000.0);
-            EXPECT_EQ(query.select[2].alias, "total");
-            EXPECT_TRUE(operands(query.select[2].expression, count, 0).empty());
-            ASSERT_EQ(query.group_by.size(), 2u);
-            EXPECT_EQ(event_field(query.group_by[0]), Field::process);
-            EXPECT_EQ(event_field(operands(query.group_by[1], lower, 1).at(0)), Field::hostname);
-            const auto& having = operands(query.having.value(), greater, 2);
-            EXPECT_TRUE(operands(having.at(0), count, 0).empty());
-            EXPECT_EQ(literal<std::int64_t>(having.at(1)), 10);
-            ASSERT_EQ(query.order_by.size(), 2u);
-            EXPECT_EQ(query.order_by[0].direction, Direction::descending);
-            EXPECT_EQ(query.order_by[1].direction, Direction::ascending);
-            EXPECT_EQ(event_field(query.order_by[1].expression), Field::process);
-            EXPECT_EQ(query.limit, 100u);
-        }
-
-
-        TEST(WeaveQL, MembershipUsesProjectedSubquery)
-        {
-            Query processes{
-                .select = {{Field::pid, "process_id"}},
-                .where = op(equal, Field::tag, Value{"network"})
-            };
-            const Query query{.where = op(in, Field::pid, subquery(processes))};
-            processes.select.clear();
-            processes.where.reset();
-
-            const auto& args = operands(query.where.value(), in, 2);
-            EXPECT_EQ(event_field(args.at(0)), Field::pid);
-            const auto& nested = std::get<Subquery>(args.at(1));
-            ASSERT_TRUE(nested);
-            ASSERT_EQ(nested->select.size(), 1u);
-            EXPECT_EQ(event_field(nested->select[0].expression), Field::pid);
-            EXPECT_EQ(nested->select[0].alias, "process_id");
-            EXPECT_EQ(literal<std::string>(operands(nested->where.value(), equal, 2).at(1)), "network");
+            Query recent{.predicate = op(greater_equal, Field::severity, NamedConstant{"error"}),
+                         .order_by = {{Field::time, Direction::descending}, {Field::process}}, .limit = 10};
+            const auto query = op(in, Field::pid, field_of(subquery(recent), Field::pid));
+            recent.predicate.reset();
+            const auto& access = std::get<FieldAccess>(operands(query, in, 2).at(1));
+            const auto& nested = *std::get<Subquery>(*access.source);
+            ASSERT_EQ(nested.order_by.size(), 2u);
+            EXPECT_EQ(nested.order_by[0].direction, Direction::descending);
+            EXPECT_EQ(nested.order_by[1].direction, Direction::ascending);
+            EXPECT_EQ(event_field(nested.order_by[1].expression), Field::process);
+            EXPECT_EQ(nested.limit, 10u);
+            EXPECT_EQ(std::get<NamedConstant>(operands(*nested.predicate, greater_equal, 2)[1]).name, "error");
         }
 
 
@@ -257,82 +205,47 @@ namespace logweaver::impl::query {
         }
 
 
-        TEST(WeaveQL, BindingsCanReferenceOtherBindingsAndSupplyTheSource)
-        {
-            const Program program{
-                .bindings = {
-                    {"errors", subquery(Query{.where = op(equal, Field::severity, Value{3})})},
-                    {"latest", op(last, Variable{"errors"})},
-                    {"boundary", field_of(Variable{"latest"}, Field::counter)}
-                },
-                .query = {
-                    .from = Variable{"errors"},
-                    .where = op(less, Field::counter, Variable{"boundary"}),
-                    .order_by = {{Field::counter, Direction::descending}},
-                    .limit = 50
-                }
-            };
-
-            ASSERT_EQ(program.bindings.size(), 3u);
-            const auto& latest = operands(program.bindings[1].expression, last, 1);
-            EXPECT_EQ(std::get<Variable>(latest.at(0)).name, program.bindings[0].name);
-            const auto& access = std::get<FieldAccess>(program.bindings[2].expression);
-            EXPECT_EQ(std::get<Variable>(*access.source).name, program.bindings[1].name);
-            EXPECT_EQ(std::get<Variable>(program.query.from.value()).name, program.bindings[0].name);
-            const auto& filter = operands(program.query.where.value(), less, 2);
-            EXPECT_EQ(std::get<Variable>(filter.at(1)).name, program.bindings[2].name);
-        }
-
-
-        TEST(WeaveQL, CopiesOwnMutableValuesAndMovesKeepNestedObjectsAlive)
+        TEST(WeaveQL, CopiesOwnMutableValuesAndShareImmutableTargets)
         {
             Program copy;
             {
                 Program original{
-                    .bindings = {{"bytes", Value{Binary{std::byte{42}}}}},
-                    .query = {
-                        .from = subquery(Query{.where = op(equal, Field::pid, Value{7})}),
-                        .select = {{field_of(op(first, Variable{"recent"}), Field::tag), "name"}},
-                        .where = op(equal, Field::tag, Value{"original"})
-                    }
+                    .bindings = {{"bytes", Value{Binary{std::byte{42}}}},
+                                 {"events", subquery({.predicate = op(equal, Field::pid, Value{7})})},
+                                 {"latest", op(last, Variable{"events"})}},
+                    .query = {ComparisonChain{{Value{Timestamp{-10}}, Field::time, Variable{"NOW"}},
+                                              {less_equal, less}}}
                 };
-                auto constructed = original;
-                copy = constructed;
+                copy = original;
+                EXPECT_EQ(std::get<Subquery>(copy.bindings[1].expression),
+                          std::get<Subquery>(original.bindings[1].expression));
+                std::get<Binary>(std::get<Value>(original.bindings[0].expression)).clear();
+                std::get<ComparisonChain>(original.query.predicate).operands.clear();
                 original.bindings.clear();
-                std::get<Binary>(std::get<Value>(constructed.bindings[0].expression)).clear();
-                constructed.query.select[0].alias = "other";
-                std::get<Operation>(*constructed.query.where).operands.clear();
-                constructed.query.from.reset();
             }
-
             auto moved = std::move(copy);
-            Program result;
-            result = std::move(moved);
-            ASSERT_EQ(result.bindings.size(), 1u);
-            EXPECT_EQ(literal<Binary>(result.bindings[0].expression), Binary{std::byte{42}});
-            const auto& nested = std::get<Subquery>(result.query.from.value());
-            ASSERT_TRUE(nested);
-            EXPECT_EQ(literal<std::int64_t>(operands(nested->where.value(), equal, 2).at(1)), 7);
-            EXPECT_EQ(result.query.select.at(0).alias, "name");
-            const auto& access = std::get<FieldAccess>(result.query.select.at(0).expression);
-            ASSERT_TRUE(access.source);
-            EXPECT_EQ(std::get<Variable>(operands(*access.source, first, 1).at(0)).name, "recent");
-            EXPECT_EQ(literal<std::string>(operands(result.query.where.value(), equal, 2).at(1)), "original");
+            EXPECT_EQ(literal<Binary>(moved.bindings[0].expression), Binary{std::byte{42}});
+            const auto& nested = std::get<Subquery>(moved.bindings[1].expression);
+            EXPECT_EQ(literal<std::int64_t>(operands(*nested->predicate, equal, 2).at(1)), 7);
+            EXPECT_EQ(std::get<Variable>(operands(moved.bindings[2].expression, last, 1).at(0)).name, "events");
+            const auto& chain = std::get<ComparisonChain>(moved.query.predicate);
+            EXPECT_EQ(chain.operands.size(), 3u);
+            EXPECT_EQ(chain.operators, (std::vector<Opcode>{less_equal, less}));
         }
 
 
         TEST(WeaveQL, MembershipPreservesLiteralAndComputedLists)
         {
             const auto severity = op(not_in, Field::severity, op(list,
-                Value{static_cast<std::int64_t>(Severity::debug)},
-                Value{static_cast<std::int64_t>(Severity::trace)},
-                Value{static_cast<std::int64_t>(Severity::info)}));
+                Value{Severity::debug},
+                Value{Severity::trace},
+                Value{Severity::info}));
             const auto& exclusion = operands(severity, not_in, 2);
             EXPECT_EQ(event_field(exclusion.at(0)), Field::severity);
             const auto& levels = operands(exclusion.at(1), list, 3);
-            EXPECT_EQ(literal<std::int64_t>(levels.at(0)), static_cast<std::int64_t>(Severity::debug));
-            EXPECT_EQ(literal<std::int64_t>(levels.at(1)), static_cast<std::int64_t>(Severity::trace));
-            EXPECT_EQ(literal<std::int64_t>(levels.at(2)), static_cast<std::int64_t>(Severity::info));
+            EXPECT_EQ(literal<Severity>(levels.at(0)), Severity::debug);
+            EXPECT_EQ(literal<Severity>(levels.at(1)), Severity::trace);
+            EXPECT_EQ(literal<Severity>(levels.at(2)), Severity::info);
 
             const auto host = op(in, Field::hostname, op(list, Value{"server1"}, Value{"server2"}));
             const auto& hosts = operands(operands(host, in, 2).at(1), list, 2);
@@ -365,7 +278,8 @@ namespace logweaver::impl::query {
             EXPECT_EQ(literal<std::int64_t>(pair.at(1)), 1234);
 
             const auto candidates = op(list, server, op(tuple, Value{"server2"}, Value{5678}));
-            const auto projected = subquery(Query{.select = {{Field::hostname, {}}, {Field::pid, {}}}});
+            const auto source = subquery({});
+            const auto keys = op(tuple, field_of(source, Field::hostname), field_of(source, Field::pid));
             for (const auto opcode : {in, not_in}) {
                 const auto test = op(opcode, key, candidates);
                 const auto& args = operands(test, opcode, 2);
@@ -375,12 +289,12 @@ namespace logweaver::impl::query {
                 EXPECT_EQ(literal<std::string>(second.at(0)), "server2");
                 EXPECT_EQ(literal<std::int64_t>(second.at(1)), 5678);
 
-                const auto with_query = op(opcode, key, projected);
-                const auto& rhs = std::get<Subquery>(operands(with_query, opcode, 2).at(1));
-                ASSERT_TRUE(rhs);
-                ASSERT_EQ(rhs->select.size(), 2u);
-                EXPECT_EQ(event_field(rhs->select[0].expression), Field::hostname);
-                EXPECT_EQ(event_field(rhs->select[1].expression), Field::pid);
+                const auto with_query = op(opcode, key, keys);
+                const auto& rhs = operands(operands(with_query, opcode, 2).at(1), tuple, 2);
+                EXPECT_EQ(std::get<Field>(std::get<FieldAccess>(rhs[0]).field), Field::hostname);
+                EXPECT_EQ(std::get<Field>(std::get<FieldAccess>(rhs[1]).field), Field::pid);
+                EXPECT_EQ(std::get<Subquery>(*std::get<FieldAccess>(rhs[0]).source),
+                          std::get<Subquery>(*std::get<FieldAccess>(rhs[1]).source));
             }
         }
 
@@ -415,58 +329,17 @@ namespace logweaver::impl::query {
         TEST(WeaveQL, TupleComparisonPreservesCursorKeyOrder)
         {
             const auto after = op(greater,
-                op(tuple, Field::utc_ns, Field::storage_id, Field::counter),
+                op(tuple, Field::time, Field::storage_id, Field::counter),
                 op(tuple, Variable{"time"}, Variable{"storage"}, Variable{"counter"}));
             const auto& sides = operands(after, greater, 2);
             const auto& key = operands(sides.at(0), tuple, 3);
             const auto& cursor = operands(sides.at(1), tuple, 3);
-            EXPECT_EQ(event_field(key.at(0)), Field::utc_ns);
+            EXPECT_EQ(event_field(key.at(0)), Field::time);
             EXPECT_EQ(event_field(key.at(1)), Field::storage_id);
             EXPECT_EQ(event_field(key.at(2)), Field::counter);
             EXPECT_EQ(std::get<Variable>(cursor.at(0)).name, "time");
             EXPECT_EQ(std::get<Variable>(cursor.at(1)).name, "storage");
             EXPECT_EQ(std::get<Variable>(cursor.at(2)).name, "counter");
-        }
-
-
-        TEST(WeaveQL, ComputedAliasIsAccessibleFromCurrentSourceAndExplicitBinding)
-        {
-            auto alias = "latency"s;
-            Query projection{.select = {
-                {Field::hostname, {}},
-                {op(subtract, Field::received_ns, Field::utc_ns), alias}
-            }};
-            Program program{
-                .bindings = {{"q", subquery(std::move(projection))}},
-                .query = {
-                    .from = Variable{"q"},
-                    .select = {{op(max, field_of(Variable{"q"}, NamedField{alias})), "worst"}},
-                    .where = op(greater, NamedField{alias}, Value{1'000'000})
-                }
-            };
-            alias.clear();
-            auto copy = program;
-            std::get<NamedField>(std::get<FieldRef>(
-                std::get<Operation>(*program.query.where).operands[0])).name.clear();
-            auto moved = std::move(copy);
-
-            const auto& source = std::get<Subquery>(moved.bindings.at(0).expression);
-            ASSERT_TRUE(source);
-            const auto& latency = source->select.at(1);
-            EXPECT_EQ(latency.alias, "latency");
-            const auto& difference = operands(latency.expression, subtract, 2);
-            EXPECT_EQ(event_field(difference.at(0)), Field::received_ns);
-            EXPECT_EQ(event_field(difference.at(1)), Field::utc_ns);
-
-            const auto& outer = moved.query;
-            EXPECT_EQ(std::get<Variable>(outer.from.value()).name, moved.bindings.at(0).name);
-            const auto& predicate = operands(outer.where.value(), greater, 2);
-            EXPECT_EQ(std::get<NamedField>(std::get<FieldRef>(predicate.at(0))).name, "latency");
-            EXPECT_EQ(literal<std::int64_t>(predicate.at(1)), 1'000'000);
-            const auto& aggregate = operands(outer.select.at(0).expression, max, 1);
-            const auto& access = std::get<FieldAccess>(aggregate.at(0));
-            EXPECT_EQ(std::get<Variable>(*access.source).name, "q");
-            EXPECT_EQ(std::get<NamedField>(access.field).name, "latency");
         }
 
 
@@ -481,6 +354,14 @@ namespace logweaver::impl::query {
             void operator()(const Value& literal) { literals.push_back(literal); }
             void operator()(const FieldRef& field) { fields.push_back(field); }
             void operator()(const Variable& variable) { names.push_back(variable.name); }
+
+            void operator()(const NamedConstant& constant) { names.push_back(constant.name); }
+
+            void operator()(const ComparisonChain& chain)
+            {
+                for (const auto& arg : chain.operands)
+                    std::visit(*this, arg);
+            }
 
             void operator()(const Operation& operation)
             {
@@ -498,67 +379,37 @@ namespace logweaver::impl::query {
             void operator()(const Subquery& query)
             {
                 ++queries;
-                if (query->from)
-                    std::visit(*this, *query->from);
-                for (const auto& projection : query->select)
-                    std::visit(*this, projection.expression);
-                if (query->where)
-                    std::visit(*this, *query->where);
-                for (const auto& group : query->group_by)
-                    std::visit(*this, group);
-                if (query->having)
-                    std::visit(*this, *query->having);
+                if (query->predicate)
+                    std::visit(*this, *query->predicate);
                 for (const auto& ordering : query->order_by)
                     std::visit(*this, ordering.expression);
             }
         };
 
 
-        TEST(WeaveQL, VisitIncludesNestedListsTuplesAliasesAndExists)
+        TEST(WeaveQL, VisitNestedChainsListsTuplesAndExistence)
         {
             auto rows = op(list, op(tuple, op(list, Value{1}, Value{2}), op(tuple, Value{"a"}, Value{true})),
                                  op(tuple, op(list), op(tuple, Value{"b"}, Value{false})));
-            const auto original = op(exists, subquery(Query{
-                .from = Variable{"q"},
-                .select = {{field_of(op(first, Variable{"samples"}), NamedField{"latency"}), "delay"}},
-                .where = op(in, NamedField{"key"}, rows)
-            }));
-            std::get<Operation>(rows).operands.clear();
-            Walk walk;
-            std::visit(walk, original);
-            EXPECT_EQ(walk.queries, 1u);
-            EXPECT_EQ(walk.operations, (std::vector<Opcode>{
-                exists, first, in, list, tuple, list, tuple, tuple, list, tuple}));
-            EXPECT_EQ(walk.fields, (std::vector<FieldRef>{NamedField{"latency"}, NamedField{"key"}}));
-            EXPECT_EQ(walk.names, (std::vector<std::string>{"q", "samples"}));
-            EXPECT_EQ(walk.literals, (std::vector<Value>{Value{1}, Value{2}, Value{"a"}, Value{true},
-                                                        Value{"b"}, Value{false}}));
-        }
-
-
-        TEST(WeaveQL, VisitTraversesMultipleNestedSourcesAndArbitraryOperands)
-        {
-            auto source = subquery(Query{.where = op(greater, Field::counter, Variable{"cursor"})});
+            auto nested = subquery({.predicate = op(in, field_of(op(first, Variable{"events"}), Field::pid), rows)});
             for (int i = 0; i < 5; ++i)
-                source = subquery(Query{.from = std::move(source), .limit = 100});
-
-            const auto root = subquery(Query{
-                .from = std::move(source),
-                .select = {{op(Opcode::abs, op(multiply, op(subtract, Field::pid, Field::tid), Value{-2})), "delta"}},
-                .where = op(equal, Field::tag, field_of(op(single, Variable{"target"}), Field::tag)),
-                .group_by = {Field::pid, Field::tid},
-                .having = op(greater, op(count), Value{1}),
-                .order_by = {{Field::pid}}
+                nested = subquery({.predicate = op(exists, std::move(nested))});
+            const auto root = subquery({
+                .predicate = op(logical_and, op(exists, nested),
+                    ComparisonChain{{NamedConstant{"error"}, Field::severity, NamedConstant{"fatal"}},
+                                    {less_equal, less_equal}}),
+                .order_by = {{op(Opcode::abs, op(subtract, Field::pid, Field::tid))}}
             });
+            std::get<Operation>(rows).operands.clear();
             Walk walk;
             std::visit(walk, root);
             EXPECT_EQ(walk.queries, 7u);
-            EXPECT_EQ(walk.operations, (std::vector<Opcode>{
-                greater, Opcode::abs, multiply, subtract, equal, single, greater, count}));
-            EXPECT_EQ(walk.fields, (std::vector<FieldRef>{Field::counter, Field::pid, Field::tid, Field::tag,
-                                                       Field::tag, Field::pid, Field::tid, Field::pid}));
-            EXPECT_EQ(walk.names, (std::vector<std::string>{"cursor", "target"}));
-            EXPECT_EQ(walk.literals, (std::vector<Value>{Value{-2}, Value{1}}));
+            EXPECT_EQ(walk.operations, (std::vector<Opcode>{logical_and, exists, exists, exists, exists, exists,
+                exists, in, first, list, tuple, list, tuple, tuple, list, tuple, Opcode::abs, subtract}));
+            EXPECT_EQ(walk.fields, (std::vector<FieldRef>{Field::pid, Field::severity, Field::pid, Field::tid}));
+            EXPECT_EQ(walk.names, (std::vector<std::string>{"events", "error", "fatal"}));
+            EXPECT_EQ(walk.literals, (std::vector<Value>{Value{1}, Value{2}, Value{"a"}, Value{true},
+                                                        Value{"b"}, Value{false}}));
         }
 
     } // namespace

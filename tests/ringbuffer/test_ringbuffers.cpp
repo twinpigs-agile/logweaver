@@ -110,7 +110,7 @@ namespace logweaver::impl {
                 minimum, header + 2 * stride, header + 3 * stride, header + 4 * stride, header + 5 * stride
             };
 
-            static constexpr SeverityMapping mapping{4, 4, 4, 1, 3, 3, 2, 2};
+            static constexpr SeverityMapping mapping{2, 2, 3, 3, 1, 4, 4, 4};
             static constexpr auto mapping_offset = storage::Config::Layout::offset<&storage::Config::mapping>();
 
             Memory memory = Memory(*RingBuffers::required_size(sizes));
@@ -1597,7 +1597,7 @@ namespace logweaver::impl {
         // Ten overlapping false candidates claim the entire remaining tail.
         for (std::size_t offset = 0; offset < 10 * stride; offset += stride) {
             const RecordHeader candidate{
-                .signature = RecordHeader::signature_v6,
+                .signature = RecordHeader::signature_v7,
                 .counter = 1,
                 .message_size = static_cast<message_size_t>(11 * stride - offset)
             };
@@ -1732,8 +1732,8 @@ namespace logweaver::impl {
         const auto healthy = memory;
         for (auto side : {0, 1}) {
             const auto check = [&]<class Header>(MutableBlob bytes) {
-                EXPECT_EQ(bytes[7], std::byte{6});
-                for (auto version : {std::byte{5}, std::byte{7}}) {
+                EXPECT_EQ(bytes[7], std::byte{7});
+                for (auto version : {std::byte{5}, std::byte{6}, std::byte{8}}) {
                     bytes[7] = version;
                     fixture::checksum<Header>(bytes);
                     const auto before = memory;

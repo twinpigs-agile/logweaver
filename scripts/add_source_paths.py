@@ -12,7 +12,23 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
 PREFIX = b"// File: "
-SOURCE_PATHS = ("*.cpp", "*.hpp")
+EXCLUSIONS = tuple(
+    f":(exclude,glob,icase)**/{directory}/**"
+    for directory in ("build", "cmake-build-*", "CMakeFiles", "_deps", "third_party", "third-party",
+                      "thirdparty", "vendor", "external", "generated", "deps", "node_modules", ".venv",
+                      ".idea", ".vs", ".vscode", "__pycache__", "tmp", "temp")
+)
+
+
+def source_paths(extensions):
+    """Only project source roots and top-level translation units."""
+    return tuple(f":(glob){prefix}*.{ext}"
+                 for prefix in ("", "include/**/", "src/**/", "tests/**/", "examples/**/")
+                 for ext in extensions)
+
+
+# Only these files use the generated // File: line. C headers use block comments.
+ANNOTATION_PATHS = source_paths(("cpp", "hpp")) + EXCLUSIONS
 
 
 def project_files(pathspecs):
@@ -65,6 +81,6 @@ def add_path(path):
 
 
 if __name__ == "__main__":
-    files = list(project_files(SOURCE_PATHS))
+    files = list(project_files(ANNOTATION_PATHS))
     changed = sum(add_path(path) for path in files)
     print(f"Updated {changed} of {len(files)} source files.")

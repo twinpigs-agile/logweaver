@@ -2,19 +2,22 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Pack OpenSpec artifacts, reports and Codex integration without editing them."""
 
+from add_source_paths import EXCLUSIONS
 from pack_sources import pack_files, text_section
 
 
 OPENSPEC_PATHS = (
     "openspec/",  # Specs, configuration, active changes and archives.
-    "docs/",
+    "docs/", "README.md", "AGENTS.md", "src/storage/README.md",
     "reports/",
     ":(glob,icase)*openspec*.md",
     ".agents/skills/.openspec-target",
     ".agents/skills/openspec/",
     ":(glob).agents/skills/openspec-*/**",
     ":(exclude,glob)**/.gitkeep",
-)
+    *(f":(exclude,glob,icase)**/*.{ext}" for ext in
+      ("db", "db-*", "sqlite", "sqlite3", "tmp", "bak", "exe", "dll", "obj", "o", "pyc")),
+) + EXCLUSIONS
 
 
 def document_section(path, name):

@@ -136,6 +136,8 @@ Detected conflicting CRCs stop synchronization and trigger reporting.
 
 ## WeaveQL
 
+These historical notes predate the accepted [event model](0008-event-oriented-weaveql-query-model.md).
+
 ### Separate query construction, semantic analysis and execution inputs
 
 The IR represents expressions and queries by value with shared recursive

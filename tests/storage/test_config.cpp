@@ -7,6 +7,8 @@
 #include "../../src/ringbuffer/storageformat.hpp"
 #include "../../src/ringbuffer/ringbuffer.hpp"
 
+#include "../ringbuffer/storage_fixture.hpp"
+
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -34,7 +36,32 @@ namespace logweaver::impl {
         const auto config = StorageConfig::load(root / "examples" / "logweaver.conf");
         EXPECT_EQ(config.sizes, (std::vector<std::uint64_t>{1 << 20, 4 << 20, 8 << 20,
                                                            16 << 20, 32 << 20, 64 << 20}));
-        EXPECT_EQ(config.mapping, (SeverityMapping{0, 1, 1, 2, 3, 4, 5, 5}));
+        EXPECT_EQ(config.mapping, (SeverityMapping{5, 5, 4, 3, 2, 1, 1, 0}));
+    }
+
+    TEST(StorageConfigTest, DistinctNamedRoutesRoundTripAllLevels)
+    {
+        const auto config = parse(
+            "[buffers]\n0=1K\n1=1K\n2=1K\n3=1K\n4=1K\n5=1K\n6=1K\n7=1K\n"
+            "[routing]\nerror=0\nsystem=4\ninfo=7\ndebug=6\nfatal=5\ntrace=3\ncritical=1\nwarning=2\n");
+        std::vector<std::byte> memory(*RingBuffers::required_size(config.sizes));
+        RingBuffers rings(memory);
+        ASSERT_EQ(rings.initialize(config.sizes, fixture::metadata, config.mapping), RingError::none);
+        constexpr std::array by_ring{Severity::error, Severity::critical, Severity::warning, Severity::trace,
+                                     Severity::system, Severity::fatal, Severity::debug, Severity::info};
+        for (const auto level : by_ring) {
+            if (level == Severity::system)
+                ASSERT_TRUE(rings.write_system({}));
+            else
+                ASSERT_TRUE(rings.write({.severity = level}));
+        }
+        ASSERT_EQ(rings.validate(), RingError::none);
+        for (std::size_t i = 0; i < by_ring.size(); ++i) {
+            const auto item = rings.buffer(i)->first();
+            ASSERT_TRUE(item);
+            EXPECT_EQ(item->record.severity(), by_ring[i]);
+            EXPECT_TRUE(check_integrity(item->record));
+        }
     }
 
     TEST(StorageConfigTest, BinaryUnitsCommentsWhitespaceAndArbitraryOrder)
@@ -44,7 +71,7 @@ namespace logweaver::impl {
             "trace = 1\r\ninfo=2\ndebug=0\nsystem=3\nfatal=1\nerror=2\ncritical=3\nwarning=0\n"
             "[buffers]\n 2 = 3M  # middle\n0\t=\t1025\n3 = 1G\n1=17K");
         EXPECT_EQ(config.sizes, (std::vector<std::uint64_t>{1025, 17 * 1024, 3 << 20, 1ULL << 30}));
-        EXPECT_EQ(config.mapping, (SeverityMapping{3, 1, 3, 2, 0, 2, 0, 1}));
+        EXPECT_EQ(config.mapping, (SeverityMapping{1, 0, 2, 0, 2, 3, 1, 3}));
     }
 
     TEST(StorageConfigTest, NativeLimitIncludesBothCollectionEdges)

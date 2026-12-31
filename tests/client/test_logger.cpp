@@ -25,6 +25,7 @@
 #include <thread>
 #include <vector>
 
+extern "C" int severity_codes_match_from_c(void);
 extern "C" logweaver_status_t write_from_c(void);
 
 #ifdef LOGWEAVER_WRAP_ATFORK
@@ -179,6 +180,22 @@ namespace logweaver {
             const auto first = access->buffer(1)->first();
             ASSERT_TRUE(first);
             EXPECT_EQ(first->record.message(), "static destructor");
+        }
+
+        TEST_F(LoggerTest, ApplicationsCanWriteTraceThroughFatal)
+        {
+            if (!child_name)
+                return run_child();
+
+            EXPECT_TRUE(severity_codes_match_from_c());
+            for (const auto level : {Severity::trace, Severity::debug, Severity::info, Severity::warning,
+                                     Severity::error, Severity::critical, Severity::fatal})
+                ASSERT_EQ(write(level, "levels", "synthetic"), Status::ok);
+            EXPECT_EQ(write(Severity::system, {}, {}), Status::invalid_argument);
+            EXPECT_EQ(logweaver_write(8, nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0),
+                      LOGWEAVER_INVALID_ARGUMENT);
+            Storage data(file);
+            EXPECT_EQ(data.lock()->counter(), 7u);
         }
 
         TEST_F(LoggerTest, LazyWriteAndCClientShareRoutesAndBinaryData)

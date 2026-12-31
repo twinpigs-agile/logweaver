@@ -16,10 +16,6 @@ namespace logweaver::impl {
 
     namespace {
 
-        constexpr std::array<std::string_view, severity_count> levels{
-            "system", "fatal", "critical", "error", "warning", "info", "debug", "trace"
-        };
-
         std::uint64_t buffer_size(std::string_view text, const IniReader& ini)
         {
             std::uint64_t scale = 1;
@@ -66,10 +62,10 @@ namespace logweaver::impl {
                 if (!sizes.emplace(ini.number(key), buffer_size(value, ini)).second)
                     ini.invalid("duplicate buffer index");
             } else {
-                const auto it = std::ranges::find(levels, key);
-                if (it == levels.end())
+                const auto level = severity_named(key);
+                if (!level)
                     ini.invalid("unknown severity");
-                const auto index = static_cast<std::size_t>(it - levels.begin());
+                const auto index = static_cast<std::size_t>(*level);
                 if (routed[index])
                     ini.invalid("duplicate severity");
                 config.mapping[index] = ini.number(value);
@@ -99,7 +95,7 @@ namespace logweaver::impl {
         if (!input.is_open()) {
             constexpr std::uint64_t mib = 1024 * 1024;
             return {{mib, 4 * mib, 8 * mib, 16 * mib, 32 * mib, 64 * mib},
-                    {0, 1, 1, 2, 3, 4, 5, 5}};
+                    {5, 5, 4, 3, 2, 1, 1, 0}};
         }
         return parse(input);
     }

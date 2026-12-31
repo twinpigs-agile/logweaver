@@ -549,7 +549,7 @@ namespace logweaver::impl {
 
     TEST_F(CollectionCrashTest, TornRepairOfWholeFrontEdge)
     {
-        constexpr SeverityMapping mapping{1, 1, 1, 0, 0, 0, 0, 0};
+        constexpr SeverityMapping mapping{0, 0, 0, 0, 0, 1, 1, 1};
         ASSERT_EQ(rings.initialize(sizes, fixture::metadata, mapping), RingError::none);
         ASSERT_TRUE(rings.write({.severity = Severity::error, .message = "one"}));
         ASSERT_TRUE(rings.write_system({.message = "safe"}));

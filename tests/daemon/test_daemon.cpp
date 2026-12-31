@@ -295,6 +295,8 @@ namespace logweaver::impl {
             Process first(home, "--foreground");
             ASSERT_TRUE(committed(archive, 1, 1));
             ASSERT_EQ(Process(home, "", client).wait(), 0);
+            // Rings commit independently. One pass can see the second write after scanning ring 0.
+            ASSERT_TRUE(committed(archive, 0, 2));
             ASSERT_TRUE(committed(archive, 2, 3));
             ASSERT_EQ(Process(home, "--stop").wait(), 0);
             ASSERT_EQ(first.wait(), 0);
@@ -529,7 +531,9 @@ namespace logweaver::impl {
         {
             // This valid system ring fits only a record with empty fields.
             constexpr std::array<std::uint64_t, 2> sizes{4096, RingBuffer::minimum_size};
-            Storage storage(home / "events.lw", sizes, SeverityMapping{1});
+            SeverityMapping routes{};
+            routes[static_cast<std::size_t>(Severity::system)] = 1;
+            Storage storage(home / "events.lw", sizes, routes);
             {
                 auto access = storage.lock();
                 ASSERT_EQ(access->write_system({.message = "x"}).error, RingError::record_too_large);

@@ -1,6 +1,6 @@
 # Shared local storage
 
-`Storage(path, sizes)` opens or creates a v6 file. Sizes include both ring
+`Storage(path, sizes)` opens or creates a v7 file. Sizes include both ring
 headers. `Storage(path)` only opens an existing file. Opening always validates
 the collection and attempts recovery if needed. A missing or conflicting UUID
 prevents access. A changed OS boot ID updates the clock generation and clears
@@ -14,7 +14,7 @@ void append(const std::filesystem::path& path)
 {
     using namespace logweaver::impl;
     constexpr std::array<std::uint64_t, 2> sizes{65536, 16384};
-    constexpr SeverityMapping mapping{0, 0, 0, 0, 0, 1, 1, 1};
+    constexpr SeverityMapping mapping{1, 1, 1, 0, 0, 0, 0, 0};
     Storage storage(path, sizes, mapping);
     auto access = storage.lock();
     const auto result = access->write({.severity = Severity::info, .message = "ready"});
@@ -25,8 +25,8 @@ void append(const std::filesystem::path& path)
 }
 ```
 
-The eight ring indices correspond to `system`, `fatal`, `critical`, `error`,
-`warning`, `info`, `debug` and `trace` in that order. Each must be less than the
+The eight ring indices correspond to `trace`, `debug`, `info`, `warning`,
+`error`, `critical`, `fatal` and `system` in that order. Each must be less than the
 ring count. The example sends info, debug and trace to ring 1. Omitting the
 mapping routes every level to ring 0 on creation and reads the stored mapping
 on reopen. An explicit mapping must match the existing one.
@@ -48,7 +48,7 @@ The [memory model](../../docs/adr/0003-supported-memory-model.md) applies to
 both 32-bit and 64-bit applications. For n rings, count both copies of the
 fixed headers and n descriptors, plus the sum of all configured ring sizes.
 Any slack also counts toward the mapped extent. The full contiguous window
-must fit the v6 unsigned 64-bit size, SIZE_MAX, PTRDIFF_MAX, INT64_MAX and
+must fit the v7 unsigned 64-bit size, SIZE_MAX, PTRDIFF_MAX, INT64_MAX and
 the native file length (POSIX off_t or Windows signed 64-bit). Conventional
 32-bit applications have a ceiling of 2,147,483,647 bytes. Actual allocation
 or mapping can fail sooner. An excessive configuration fails before creation.
@@ -82,7 +82,11 @@ and destination ranges disjoint for non-overlapping copies.
   uses separate vectors for sizes and results. The collector owns its copy
   buffer. Header encoding uses local arrays.
 
-## Record links in v6
+Version 7 uses ascending severity bytes. A version 6 file is rejected without
+repair. Drain it with the matching release, stop writers and archive it before
+creating a fresh file. Do not relabel the file. Original checksums cover severity.
+
+## Record links in v7
 
 `RingState::first`, `RingState::last` and `ReadCursor::offset` are absolute byte
 offsets from the start of the ring's data area. A record's `next()` and its
@@ -258,7 +262,7 @@ constructor always uses the supplied path.
 
 ## Deployment
 
-V6 stores fixed-width fields, including 64-bit offsets and counters, on
+V7 stores fixed-width fields, including 64-bit offsets and counters, on
 both application widths. Every participant needs a representable file and
 compatible synchronization. Windows uses a common file-derived mutex name
 and LONG marker. Linux embeds a native pthread mutex, so different ABIs
@@ -276,7 +280,7 @@ establish simultaneous mixed-width coordination.
   directory. Protect the directory from replacement by untrusted accounts.
 - Use one stable filename. Hard links are rejected. Never remove, truncate,
   resize or replace either live file. The lock file is native coordination
-  state and is separate from the portable v6 bytes.
+  state and is separate from the portable v7 bytes.
 - On Linux the volume must support open-file-description locks and shared
   futexes. All clients need a compatible pthread ABI and a consistent boot ID.
   A shared `/dev/shm` or identical absolute mount path is unnecessary.

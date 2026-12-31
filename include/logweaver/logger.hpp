@@ -13,14 +13,14 @@
 namespace logweaver {
 
     enum class Severity : std::uint8_t {
-        system = LOGWEAVER_SEVERITY_SYSTEM, // Reserved for internal diagnostics.
-        fatal = LOGWEAVER_SEVERITY_FATAL,
-        critical = LOGWEAVER_SEVERITY_CRITICAL,
-        error = LOGWEAVER_SEVERITY_ERROR,
-        warning = LOGWEAVER_SEVERITY_WARNING,
-        info = LOGWEAVER_SEVERITY_INFO,
+        trace = LOGWEAVER_SEVERITY_TRACE,
         debug = LOGWEAVER_SEVERITY_DEBUG,
-        trace = LOGWEAVER_SEVERITY_TRACE
+        info = LOGWEAVER_SEVERITY_INFO,
+        warning = LOGWEAVER_SEVERITY_WARNING,
+        error = LOGWEAVER_SEVERITY_ERROR,
+        critical = LOGWEAVER_SEVERITY_CRITICAL,
+        fatal = LOGWEAVER_SEVERITY_FATAL,
+        system = LOGWEAVER_SEVERITY_SYSTEM // Reserved for internal diagnostics.
     };
 
     enum class Status : logweaver_status_t {

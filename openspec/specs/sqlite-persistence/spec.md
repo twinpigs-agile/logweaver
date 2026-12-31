@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Persist [validated snapshots](../ring-snapshots/spec.md) in one local logweaver.db. Support database-local event ingestion order and transactional upgrades from the unversioned and version 1 layouts.
+Persist [validated snapshots](../ring-snapshots/spec.md) in one local logweaver.db. Support database-local event ingestion order with direct initialization and validation of the current schema.
 
 ## Requirements
 
@@ -169,42 +169,13 @@ The internal database API SHALL expose last_ingestion_id from a singleton indepe
 - **WHEN** later commits include earlier event times
 - **THEN** indexed selection at or below a captured watermark excludes them and the next interval includes them
 
-### Requirement: Focused schema upgrade
-
-SQLite SHALL atomically initialize or upgrade unversioned and version 1 databases to user_version 2. Preserve STRICT and WITHOUT ROWID events, source columns, keys, UTC index and checkpoints. Replace any prior ordering metadata with ingestion_id INTEGER NOT NULL CHECK (ingestion_id >= 1), a unique index and a singleton database_state.last_ingestion_id initialized to the surviving row count. Reject inconsistent layouts and unsupported versions.
-
-#### Scenario: Previous database
-
-- **WHEN** an unversioned database containing events and checkpoints opens
-- **THEN** historical fields and checkpoints survive unchanged, rows receive 1 through N by received_ns, storage_id, counter and new numbering starts at N+1
-
-#### Scenario: Intermediate database
-
-- **WHEN** version 1 contains shared or zero batch_id values
-- **THEN** rows receive 1 through N by batch_id, storage_id, counter with original fields and checkpoints intact and obsolete ordering objects removed
-
-#### Scenario: Interrupted upgrade
-
-- **WHEN** schema publication fails partway through
-- **THEN** reopening sees the complete old schema and can retry the upgrade
-
-#### Scenario: Existing watermark
-
-- **WHEN** a version 2 database reopens after some or all rows expire
-- **THEN** it retains surviving identifiers and the previous watermark and rejects a missing state row instead of resetting it
-
-#### Scenario: Old writer
-
-- **WHEN** a legacy writer omits ingestion_id or supplies a nonpositive or repeated identifier
-- **THEN** the insert fails without creating a new historical row
-
 ### Requirement: Formatting-independent schema compatibility
 
-SQLite SHALL compare definitions by token for version 2 events and database_state and for version 1 state and insertion guard before migration. Ignore spacing, line breaks, indentation, keyword case, comments outside literals and one optional final semicolon on either side. Preserve token boundaries, operators, values, quoted strings and required constraints. Ordinary reopen SHALL use a read transaction without trial writes or migration.
+SQLite SHALL compare definitions by token for the current version 3 events and database_state tables. Ignore spacing, line breaks, indentation, keyword case, comments outside literals and one optional final semicolon on either side. Preserve token boundaries, operators, values, quoted strings and required constraints. Ordinary reopen SHALL use a read transaction without trial writes or migration.
 
 #### Scenario: Existing database across formatting changes
 
-- **WHEN** the stored version 2 definitions and the application's expected definitions differ only in formatting
+- **WHEN** the stored version 3 definitions and the application's expected definitions differ only in formatting
 - **THEN** reopening preserves the version, historical rows, identities, CRCs, payloads, ingestion assignments, checkpoints and watermark, and allocation continues with the next number
 
 #### Scenario: State table constraints
@@ -215,17 +186,17 @@ SQLite SHALL compare definitions by token for version 2 events and database_stat
 #### Scenario: Ingestion constraints
 
 - **WHEN** the event identifier allows zero, NULL, a default or a different type, or its index is missing, partial, non-unique or on the wrong columns
-- **THEN** version 2 validation rejects the database even if current row values look valid
+- **THEN** version 3 validation rejects the database even if current row values look valid
 
 #### Scenario: Insertion guard
 
-- **WHEN** the version 1 BEFORE INSERT trigger on events is missing, targets another table or differs in timing, operation, condition or abort action
-- **THEN** opening fails with a database error even if the trigger name is correct
+- **WHEN** the version 3 events definition omits or weakens the severity range check
+- **THEN** opening fails with a database error even if all current severities are in range
 
 #### Scenario: Concurrent reopen
 
 - **WHEN** a writer holds a reserved SQLite writer slot in WAL mode
-- **THEN** schema validation can read the committed version 2 view without reserving that slot
+- **THEN** schema validation can read the committed version 3 view without reserving that slot
 
 #### Scenario: Optional final terminator
 
@@ -241,3 +212,41 @@ SQLite SHALL compare definitions by token for version 2 events and database_stat
 
 - **WHEN** a definition has multiple trailing semicolons, including ones separated by comments
 - **THEN** it matches neither the unterminated form nor the form with one terminator
+
+### Requirement: Current schema initialization and reopening
+
+SQLite SHALL initialize only an empty database with user_version 0 and no schema objects. Under writer ownership it SHALL recheck the schema and directly publish user_version 3 with the current STRICT tables in one transaction. Require integer severity from trace 0 through system 7. Existing databases MUST have the current version, layout and consistent watermark. Reject incompatible files without conversion, replacement or modification.
+
+#### Scenario: First open
+
+- **WHEN** a new database opens
+- **THEN** it has version 3, empty WITHOUT ROWID events and checkpoints, original identity, the UTC index, positive non-null integer ingestion_id with a unique index and a singleton database_state.last_ingestion_id initially zero
+
+#### Scenario: Superseded or future layout
+
+- **WHEN** a nonempty unversioned database, a version 1 or 2 database, a newer version or a conflicting version 3 layout opens
+- **THEN** opening returns a database error with the file intact, without assigning identifiers or translating levels
+
+#### Scenario: Existing watermark
+
+- **WHEN** version 3 reopens after some or all rows expire
+- **THEN** surviving events, identifiers, levels, checkpoints and previous watermark persist and missing or inconsistent state causes an error
+
+#### Scenario: Numeric severity order
+
+- **WHEN** all eight named levels are stored and read in ascending numeric order
+- **THEN** the result is trace, debug, info, warning, error, critical, fatal and system in that order
+
+### Requirement: Effective range indexes
+
+Schema 3 SHALL require two non-partial indexes on events, unique events_ingestion_id on ingestion_id and non-unique events_utc_ns on utc_ns. Each MUST have exactly one ordinary key column with effective BINARY collation. Ignore auxiliary columns, ordering direction, formatting and whether BINARY is explicit. A mismatch SHALL raise a database error without changing the file.
+
+#### Scenario: Equivalent traversal
+
+- **WHEN** a current database uses implicit or explicit BINARY in either direction and SQLite includes auxiliary primary key columns
+- **THEN** reopening accepts both indexes and ordinary ordered ingestion and UTC intervals support indexed range searches including limited pages
+
+#### Scenario: Incompatible keys
+
+- **WHEN** either index is missing, partial, has wrong uniqueness, uses an expression, the wrong column, extra keys, NOCASE or RTRIM
+- **THEN** reopening rejects the database with its original schema and contents intact

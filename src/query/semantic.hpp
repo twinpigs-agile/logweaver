@@ -12,10 +12,10 @@
 namespace logweaver::impl::query {
 
     enum class SemanticErrorCode {
-        unknown_field, ambiguous_field, duplicate_output, duplicate_binding,
+        unknown_field, unknown_constant, duplicate_binding, reserved_binding,
         undefined_variable, cyclic_binding, invalid_node, invalid_arity, type_mismatch,
-        unrelated_collections, invalid_source, invalid_predicate, invalid_grouping,
-        invalid_ordering, invalid_aggregate
+        unrelated_collections, invalid_main_predicate, invalid_subquery_predicate,
+        invalid_ordering, invalid_aggregate, invalid_chain, mixed_directions, missing_time_lower_bound
     };
 
     struct SemanticError : std::runtime_error {
@@ -38,11 +38,6 @@ namespace logweaver::impl::query {
         bool operator==(const BindingRef&) const = default;
     };
 
-    struct ProjectionRef {
-        std::size_t index;
-        bool operator==(const ProjectionRef&) const = default;
-    };
-
     struct ResolvedField {
         std::size_t index;
         std::shared_ptr<const AnalyzedExpression> source; // Empty for the current row.
@@ -52,15 +47,20 @@ namespace logweaver::impl::query {
     struct AnalyzedOperation {
         Opcode opcode;
         std::vector<AnalyzedExpression> operands;
-        bool group_aggregate{}; // Reduces the current group, rather than an explicit sequence.
         bool operator==(const AnalyzedOperation&) const = default;
+    };
+
+    struct AnalyzedComparisonChain {
+        std::vector<AnalyzedExpression> operands;
+        std::vector<Opcode> operators;
+        bool operator==(const AnalyzedComparisonChain&) const = default;
     };
 
     using AnalyzedSubquery = std::shared_ptr<const AnalyzedQuery>;
 
     struct AnalyzedExpression {
         std::variant<Value, ResolvedField, BindingRef, Builtin, AnalyzedOperation,
-                     AnalyzedSubquery, ProjectionRef> node;
+                     AnalyzedSubquery, AnalyzedComparisonChain> node;
         ResultType type;
         // Present only for collections. Equal IDs identify aligned rows within this program.
         std::optional<std::size_t> source_id{};
@@ -74,24 +74,39 @@ namespace logweaver::impl::query {
 
     struct AnalyzedQuery {
         std::size_t source_id{};
-        std::optional<AnalyzedExpression> from;
-        std::vector<AnalyzedExpression> select; // Empty preserves the input schema.
-        RecordType schema; // Output names and types in projection order.
-        std::optional<AnalyzedExpression> where;
-        std::vector<AnalyzedExpression> group_by;
-        std::optional<AnalyzedExpression> having;
+        std::optional<AnalyzedExpression> predicate;
         std::vector<AnalyzedOrdering> order_by;
         std::optional<std::uint64_t> limit;
+        static const RecordType& schema() { return event_schema(); }
+    };
+
+    struct AnalyzedMainQuery {
+        // Complete predicate, including any non-extractable edges of a chain.
+        std::shared_ptr<const AnalyzedExpression> predicate;
+        static const RecordType& schema() { return event_schema(); }
+    };
+
+    struct TimeBoundary {
+        // Aliases an operand in the immutable, independently owned predicate.
+        std::shared_ptr<const AnalyzedExpression> value;
+        bool inclusive;
+    };
+
+    struct TimeScope {
+        std::vector<TimeBoundary> lower;
+        std::vector<TimeBoundary> upper;
     };
 
     struct AnalyzedBinding {
         std::string name;
         AnalyzedExpression expression;
+        bool depends_on_events{};
     };
 
     struct AnalyzedProgram {
         std::vector<AnalyzedBinding> bindings; // Original declaration order.
-        AnalyzedQuery query;
+        TimeScope time_scope;
+        AnalyzedMainQuery query;
     };
 
     [[nodiscard]] std::string type_name(const ResultType& type);
@@ -103,7 +118,7 @@ namespace logweaver::impl::query {
 
     private:
         enum class State { unresolved, evaluating, resolved };
-        using Source = const RecordType*; // No current row in a binding or FROM.
+        using Source = const RecordType*; // No current event in a binding.
 
         explicit SemanticAnalyzer(const Program& program);
         const AnalyzedExpression& resolve(std::size_t index);
@@ -112,10 +127,14 @@ namespace logweaver::impl::query {
         AnalyzedExpression visit(const Value&, Source);
         AnalyzedExpression visit(const FieldRef&, Source);
         AnalyzedExpression visit(const Variable&, Source);
+        AnalyzedExpression visit(const NamedConstant&, Source);
+        AnalyzedExpression visit(const ComparisonChain&, Source);
         AnalyzedExpression visit(const Operation&, Source);
         AnalyzedExpression visit(const Subquery&, Source);
         AnalyzedExpression visit(const FieldAccess&, Source);
         static AnalyzedExpression operation(AnalyzedOperation op);
+        bool depends_on_events(const AnalyzedExpression& value) const;
+        TimeScope time_scope(const std::shared_ptr<const AnalyzedExpression>& predicate) const;
 
         const Program& input_;
         std::vector<AnalyzedBinding> bindings_;
