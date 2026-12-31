@@ -21,7 +21,7 @@ namespace logweaver::impl::daemon {
         explicit SQLiteDatabase(const std::filesystem::path& directory, SQLiteSettings settings = {});
         ~SQLiteDatabase() override;
 
-        [[nodiscard]] batch_id_t last_batch_id() override;
+        [[nodiscard]] ingestion_id_t last_ingestion_id() override;
         [[nodiscard]]
         Checkpoint checkpoint(Uuid storage_id, std::size_t ring) override;
         [[nodiscard]] counter_t maximum_counter(Uuid storage_id) override;

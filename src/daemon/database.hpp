@@ -16,7 +16,7 @@
 namespace logweaver::impl::daemon {
 
     struct DaemonConfig;
-    using batch_id_t = std::int64_t;
+    using ingestion_id_t = std::int64_t;
 
     struct Checkpoint {
         counter_t counter{};
@@ -99,7 +99,7 @@ namespace logweaver::impl::daemon {
         virtual ~Database() = default;
 
         // Database-wide insertion watermark, independent of surviving rows.
-        [[nodiscard]] virtual batch_id_t last_batch_id() = 0;
+        [[nodiscard]] virtual ingestion_id_t last_ingestion_id() = 0;
 
         // Return the last committed counter and original CRC, or {}.
         [[nodiscard]]

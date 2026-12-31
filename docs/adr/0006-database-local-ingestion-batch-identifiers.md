@@ -1,7 +1,8 @@
 # ADR 0006 — Database-local ingestion batch identifiers
 
 - **Date** 2026-12-31
-- **Status** Accepted
+- **Status** Superseded
+- **Superseded by** [ADR 0007](0007-database-local-event-ingestion-sequence.md)
 
 ## Context
 

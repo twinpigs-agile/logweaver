@@ -92,7 +92,7 @@ namespace logweaver::impl::daemon {
             using Key = std::tuple<std::uint64_t, std::uint64_t, std::uint64_t>;
 
             struct State {
-                batch_id_t watermark{};
+                ingestion_id_t watermark{};
                 std::map<Key, std::uint32_t> events;
                 std::map<Key, Checkpoint> checkpoints;
             } committed;
@@ -105,7 +105,7 @@ namespace logweaver::impl::daemon {
             std::function<void()> on_read;
             std::function<void()> on_store;
 
-            batch_id_t last_batch_id() override { return committed.watermark; }
+            ingestion_id_t last_ingestion_id() override { return committed.watermark; }
 
             counter_t maximum_counter(Uuid id) override
             {
@@ -196,8 +196,10 @@ namespace logweaver::impl::daemon {
                     }
                     if (original)
                         result.compare(record, *original);
-                    else if (counter > progress.counter)
+                    else if (counter > progress.counter) {
                         transaction.events.emplace(key, record.crc());
+                        ++transaction.watermark;
+                    }
                     if (counter > progress.counter)
                         progress = {counter, original.value_or(record.crc())};
                 }
@@ -206,8 +208,6 @@ namespace logweaver::impl::daemon {
 
                 if (fail_store == ring && !fail_after_commit)
                     throw DatabaseFailure{};
-                if (transaction.events.size() > committed.events.size())
-                    ++transaction.watermark;
                 committed = std::move(transaction);
                 if (fail_store == ring)
                     throw DatabaseFailure{};
@@ -1008,7 +1008,7 @@ namespace logweaver::impl::daemon {
         db.fail_store = 0;
         db.fail_after_commit = true;
         EXPECT_THROW(collector.collect_once(), DatabaseFailure);
-        EXPECT_EQ(db.last_batch_id(), 2);
+        EXPECT_EQ(db.last_ingestion_id(), 4);
         EXPECT_EQ(db.saved(id, 0), 4u);
         EXPECT_EQ(db.committed.events.size(), 4u);
 
@@ -1021,7 +1021,7 @@ namespace logweaver::impl::daemon {
         EXPECT_FALSE(db.attempts[2].full);
         EXPECT_EQ(db.committed.events.size(), 5u);
         EXPECT_EQ(db.saved(id, 0), 5u);
-        EXPECT_EQ(db.last_batch_id(), 3);
+        EXPECT_EQ(db.last_ingestion_id(), 5);
     }
 
 

@@ -58,16 +58,16 @@ The daemon SHALL perform maintenance only after a successful collection pass. Sh
 - **WHEN** cleanup fails after collection committed
 - **THEN** normal outage handling applies without undoing the collection commit
 
-### Requirement: Batch history through expiration
+### Requirement: Ingestion sequence through expiration
 
-Retention SHALL continue selecting by event UTC. Cleanup and ordinary maintenance SHALL leave the persistent ingestion watermark, surviving batch identifiers and checkpoints unchanged.
+Retention SHALL continue selecting by event UTC. Cleanup and ordinary maintenance SHALL leave the persistent ingestion watermark, surviving ingestion identifiers and checkpoints unchanged.
 
-#### Scenario: Partial batch
+#### Scenario: Partial expiration
 
 - **WHEN** only some events from one insertion transaction precede the cutoff
-- **THEN** only those events expire and the other rows retain their batch identifier
+- **THEN** only those events expire and surviving rows retain their identifiers even across gaps
 
 #### Scenario: Entire history removed
 
-- **WHEN** expiration removes the last surviving event of every batch
+- **WHEN** expiration removes the last surviving event
 - **THEN** the next successful insertion uses the next identifier after the retained watermark

@@ -24,50 +24,52 @@ namespace logweaver::impl::daemon {
         using Statement = std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)>;
         constexpr auto integer_max = std::numeric_limits<sqlite3_int64>::max();
 
-        constexpr auto original_schema = R"(
-            CREATE TABLE checkpoints (
-                storage_id BLOB NOT NULL,
-                ring INTEGER NOT NULL,
-                counter INTEGER NOT NULL,
-                record_crc INTEGER NOT NULL,
-                PRIMARY KEY (storage_id, ring)
-            ) STRICT, WITHOUT ROWID;
+        constexpr auto create_checkpoints = R"(CREATE TABLE checkpoints (
+            storage_id BLOB NOT NULL,
+            ring INTEGER NOT NULL,
+            counter INTEGER NOT NULL,
+            record_crc INTEGER NOT NULL,
+            PRIMARY KEY (storage_id, ring)
+        ) STRICT, WITHOUT ROWID)";
 
-            CREATE TABLE events (
-                storage_id BLOB NOT NULL,
-                counter INTEGER NOT NULL,
-                record_crc INTEGER NOT NULL,
-                ring INTEGER NOT NULL,
-                received_ns INTEGER NOT NULL,
-                time_base INTEGER NOT NULL,
-                monotonic_ns INTEGER NOT NULL,
-                utc_ns INTEGER NOT NULL,
-                hostname TEXT NOT NULL,
-                process TEXT NOT NULL,
-                pid INTEGER NOT NULL,
-                tid INTEGER NOT NULL,
-                severity INTEGER NOT NULL,
-                tag TEXT NOT NULL,
-                message TEXT NOT NULL,
-                format TEXT NOT NULL,
-                blob BLOB NOT NULL,
-                PRIMARY KEY (storage_id, counter)
-            ) STRICT, WITHOUT ROWID;
-            CREATE INDEX events_utc_ns ON events (utc_ns);
-        )";
+        constexpr auto create_events = R"(CREATE TABLE events (
+            storage_id BLOB NOT NULL,
+            counter INTEGER NOT NULL,
+            record_crc INTEGER NOT NULL,
+            ring INTEGER NOT NULL,
+            received_ns INTEGER NOT NULL,
+            time_base INTEGER NOT NULL,
+            monotonic_ns INTEGER NOT NULL,
+            utc_ns INTEGER NOT NULL,
+            hostname TEXT NOT NULL,
+            process TEXT NOT NULL,
+            pid INTEGER NOT NULL,
+            tid INTEGER NOT NULL,
+            severity INTEGER NOT NULL,
+            tag TEXT NOT NULL,
+            message TEXT NOT NULL,
+            format TEXT NOT NULL,
+            blob BLOB NOT NULL,
+            ingestion_id INTEGER NOT NULL CHECK (ingestion_id >= 1),
+            PRIMARY KEY (storage_id, counter)
+        ) STRICT, WITHOUT ROWID)";
 
         constexpr auto create_state = R"(CREATE TABLE database_state (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            last_ingestion_id INTEGER NOT NULL CHECK (last_ingestion_id >= 0)
+        ) STRICT)";
+
+        // Version 1 definitions are only used to validate an upgrade source.
+        constexpr auto legacy_state = R"(CREATE TABLE database_state (
             id INTEGER PRIMARY KEY CHECK (id = 1),
             last_batch_id INTEGER NOT NULL CHECK (last_batch_id >= 0)
         ) STRICT)";
 
-        // ALTER supplies zero to historical rows. Reject the same default
-        // on new inserts, including those from a pre-upgrade daemon.
-        constexpr auto require_batch = R"(CREATE TRIGGER events_require_batch
+        constexpr auto legacy_guard = R"(CREATE TRIGGER events_require_batch
             BEFORE INSERT ON events WHEN NEW.batch_id <= 0
             BEGIN SELECT RAISE(ABORT, 'A positive batch_id is required'); END)";
 
-        constexpr auto read_batch = "SELECT last_batch_id FROM database_state WHERE id=1";
+        constexpr auto read_watermark = "SELECT last_ingestion_id FROM database_state WHERE id=1";
 
         struct EventKey {
             std::array<std::byte, 16> storage_id;
@@ -94,7 +96,7 @@ namespace logweaver::impl::daemon {
 
         constexpr auto insert_event = R"(
             INSERT INTO events (storage_id, counter, ring, received_ns, time_base, monotonic_ns, utc_ns,
-                                hostname, process, pid, tid, severity, tag, message, format, blob, record_crc, batch_id)
+                                hostname, process, pid, tid, severity, tag, message, format, blob, record_crc, ingestion_id)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT (storage_id, counter) DO NOTHING
         )";
@@ -299,11 +301,11 @@ namespace logweaver::impl::daemon {
             bool not_null{true};
         };
 
-        // The old and new layouts differ only in the last event column.
+        // Version 0 ends before the last column of version 1.
         constexpr Column checkpoints[] = {
             {"storage_id", "BLOB", 1}, {"ring", "INTEGER", 2}, {"counter", "INTEGER"}, {"record_crc", "INTEGER"}
         };
-        constexpr Column events[] = {
+        constexpr Column legacy_events[] = {
             {"storage_id", "BLOB", 1}, {"counter", "INTEGER", 2}, {"record_crc", "INTEGER"}, {"ring", "INTEGER"},
             {"received_ns", "INTEGER"}, {"time_base", "INTEGER"}, {"monotonic_ns", "INTEGER"}, {"utc_ns", "INTEGER"},
             {"hostname", "TEXT"}, {"process", "TEXT"}, {"pid", "INTEGER"}, {"tid", "INTEGER"},
@@ -313,7 +315,8 @@ namespace logweaver::impl::daemon {
 
         // The INTEGER PRIMARY KEY aliases rowid. SQLite reports pk=1 but
         // notnull=0 for this declaration without an explicit NOT NULL.
-        constexpr Column state[] = {{"id", "INTEGER", 1, false}, {"last_batch_id", "INTEGER"}};
+        constexpr Column state[] = {{"id", "INTEGER", 1, false}, {"last_ingestion_id", "INTEGER"}};
+        constexpr Column legacy_state_columns[] = {{"id", "INTEGER", 1, false}, {"last_batch_id", "INTEGER"}};
 
         enum class Layout { without_rowid, rowid };
 
@@ -338,14 +341,15 @@ namespace logweaver::impl::daemon {
                 throw DatabaseError("Unexpected SQLite columns in " + std::string(name));
         }
 
-        void validate_index(sqlite3* db, std::string_view index, std::string_view column)
+        void validate_index(sqlite3* db, std::string_view index, std::string_view column, bool unique = false)
         {
             const auto statement = prepare(db, R"(
                 SELECT c.name FROM pragma_index_list('events') i JOIN pragma_index_info(i.name) c
-                WHERE i.name=? AND NOT i.[unique] AND NOT i.partial
+                WHERE i.name=?1 AND i.[unique]=?2 AND NOT i.partial
             )");
             Execution query(statement);
             query.text(1, index);
+            query.number(2, unique);
             if (!query.next() || query.string(0) != column || query.next())
                 throw DatabaseError("Missing or invalid SQLite index " + std::string(index));
         }
@@ -365,34 +369,18 @@ namespace logweaver::impl::daemon {
                 throw DatabaseError("Missing or invalid SQLite definition for " + std::string(name));
         }
 
-        void initialize_schema(sqlite3* db)
+        void validate_previous(sqlite3* db, bool version_one)
         {
-            constexpr auto version = "PRAGMA user_version";
-            // Recheck after reserving the writer slot in case another opener
-            // just upgraded the file. Ordinary reopens only need a read view.
-            Transaction transaction(db, scalar(db, version) == 0 ? "BEGIN IMMEDIATE" : "BEGIN");
-            const auto current = scalar(db, version);
-            if (current != 0 && current != 1)
-                throw DatabaseError("Unsupported SQLite schema version " + std::to_string(current));
-            if (!current && !scalar(db, "SELECT EXISTS(SELECT 1 FROM sqlite_schema)"))
-                execute(db, original_schema);
-
-            validate_table(db, "checkpoints", checkpoints);
-            const std::span<const Column> layout = events;
-            validate_table(db, "events", current ? layout : layout.first(layout.size() - 1));
+            const std::span<const Column> layout = legacy_events;
+            validate_table(db, "events", version_one ? layout : layout.first(layout.size() - 1));
             validate_index(db, "events_utc_ns", "utc_ns");
-            if (!current) {
-                execute(db, "ALTER TABLE events ADD COLUMN batch_id INTEGER NOT NULL DEFAULT 0 CHECK(batch_id>=0)");
-                execute(db, "CREATE INDEX events_batch_id ON events(batch_id)");
-                execute(db, create_state);
-                execute(db, "INSERT INTO database_state(id,last_batch_id) VALUES(1,0)");
-                execute(db, require_batch);
-                execute(db, "PRAGMA user_version=1");
-            }
+            if (!version_one)
+                return;
+
             validate_index(db, "events_batch_id", "batch_id");
-            validate_table(db, "database_state", state, Layout::rowid);
-            validate_definition(db, "table", "database_state", "database_state", create_state);
-            validate_definition(db, "trigger", "events_require_batch", "events", require_batch);
+            validate_table(db, "database_state", legacy_state_columns, Layout::rowid);
+            validate_definition(db, "table", "database_state", "database_state", legacy_state);
+            validate_definition(db, "trigger", "events_require_batch", "events", legacy_guard);
             if (!scalar(db, R"(
                 SELECT (SELECT count(*) FROM database_state)=1 AND EXISTS(
                     SELECT 1 FROM database_state WHERE id=1 AND last_batch_id>=0
@@ -400,7 +388,70 @@ namespace logweaver::impl::daemon {
                       AND NOT EXISTS(SELECT 1 FROM events WHERE batch_id<0)
                 )
             )"))
-                throw DatabaseError("Missing or inconsistent SQLite batch watermark");
+                throw DatabaseError("Missing or inconsistent SQLite version 1 watermark");
+        }
+
+        void create_or_upgrade(sqlite3* db, bool version_one)
+        {
+            if (!version_one && !scalar(db, "SELECT EXISTS(SELECT 1 FROM sqlite_schema)")) {
+                execute(db, create_checkpoints);
+                execute(db, create_events);
+            } else {
+                validate_table(db, "checkpoints", checkpoints);
+                validate_previous(db, version_one);
+                execute(db, "ALTER TABLE events RENAME TO previous_events");
+                execute(db, create_events);
+
+                // The old layout lacks a total insertion order. Break ties by
+                // the original key and copy every source field without conversion.
+                std::string copy = R"(
+                    INSERT INTO events
+                    SELECT storage_id, counter, record_crc, ring, received_ns, time_base, monotonic_ns,
+                           utc_ns, hostname, process, pid, tid, severity, tag, message, format, blob,
+                           row_number() OVER (ORDER BY )";
+                copy += version_one ? "batch_id" : "received_ns";
+                copy += ", storage_id, counter) FROM previous_events";
+                execute(db, copy.c_str());
+                execute(db, "DROP TABLE previous_events");
+                if (version_one)
+                    execute(db, "DROP TABLE database_state");
+            }
+
+            execute(db, "CREATE INDEX events_utc_ns ON events(utc_ns)");
+            execute(db, "CREATE UNIQUE INDEX events_ingestion_id ON events(ingestion_id)");
+            execute(db, create_state);
+            execute(db, "INSERT INTO database_state(id,last_ingestion_id) SELECT 1,count(*) FROM events");
+            execute(db, "PRAGMA user_version=2");
+        }
+
+        void initialize_schema(sqlite3* db)
+        {
+            constexpr auto version = "PRAGMA user_version";
+            // Recheck under writer ownership in case another opener upgraded
+            // the file. A current database needs only a consistent read view.
+            const auto observed = scalar(db, version);
+            const bool upgrade = observed == 0 || observed == 1;
+            Transaction transaction(db, upgrade ? "BEGIN IMMEDIATE" : "BEGIN");
+            const auto current = scalar(db, version);
+            if (upgrade && (current == 0 || current == 1))
+                create_or_upgrade(db, current == 1);
+            else if (current != 2)
+                throw DatabaseError("Unsupported SQLite schema version " + std::to_string(current));
+
+            validate_table(db, "checkpoints", checkpoints);
+            validate_definition(db, "table", "events", "events", create_events);
+            validate_index(db, "events_utc_ns", "utc_ns");
+            validate_index(db, "events_ingestion_id", "ingestion_id", true);
+            validate_table(db, "database_state", state, Layout::rowid);
+            validate_definition(db, "table", "database_state", "database_state", create_state);
+            if (!scalar(db, R"(
+                SELECT (SELECT count(*) FROM database_state)=1 AND EXISTS(
+                    SELECT 1 FROM database_state WHERE id=1 AND last_ingestion_id>=0
+                      AND NOT EXISTS(SELECT 1 FROM events WHERE ingestion_id>last_ingestion_id)
+                      AND NOT EXISTS(SELECT 1 FROM events WHERE ingestion_id<1)
+                )
+            )"))
+                throw DatabaseError("Missing or inconsistent SQLite ingestion watermark");
             transaction.commit();
         }
 
@@ -492,8 +543,8 @@ namespace logweaver::impl::daemon {
               maximum(prepare(db.get(), counter_floor)),
               lookup(prepare(db.get(), "SELECT record_crc FROM events WHERE storage_id=? AND counter=?")),
               insert(prepare(db.get(), insert_event)), advance(prepare(db.get(), advance_checkpoint)),
-              watermark(prepare(db.get(), read_batch)),
-              publish(prepare(db.get(), "UPDATE database_state SET last_batch_id=? WHERE id=1 AND last_batch_id=?"))
+              watermark(prepare(db.get(), read_watermark)),
+              publish(prepare(db.get(), "UPDATE database_state SET last_ingestion_id=? WHERE id=1 AND last_ingestion_id=?"))
         {
             if (settings.retention_days) {
                 select_keys = prepare(db.get(), retention::select_keys);
@@ -516,7 +567,7 @@ namespace logweaver::impl::daemon {
             return cutoff_ns;
         }
 
-        bool append(Uuid id, sqlite3_int64 ring, sqlite3_int64 received, const Record& record, batch_id_t batch_id)
+        bool append(Uuid id, sqlite3_int64 ring, sqlite3_int64 received, const Record& record, ingestion_id_t ingestion_id)
         {
             const Event event(record, received);
             Execution row(insert);
@@ -538,7 +589,7 @@ namespace logweaver::impl::daemon {
             row.text(15, record.format());
             row.blob(16, record.blob());
             row.number(17, record.crc());
-            row.number(18, batch_id);
+            row.number(18, ingestion_id);
             row.run();
             return sqlite3_changes(db.get()) != 0;
         }
@@ -557,14 +608,14 @@ namespace logweaver::impl::daemon {
 
     SQLiteDatabase::~SQLiteDatabase() = default;
 
-    batch_id_t SQLiteDatabase::last_batch_id()
+    ingestion_id_t SQLiteDatabase::last_ingestion_id()
     {
         Execution query(impl_->watermark);
         if (!query.next())
-            throw DatabaseError("Missing SQLite batch watermark");
+            throw DatabaseError("Missing SQLite ingestion watermark");
         const auto value = query.integer(0);
         if (value < 0)
-            throw DatabaseError("Invalid SQLite batch watermark");
+            throw DatabaseError("Invalid SQLite ingestion watermark");
         return value;
     }
 
@@ -607,9 +658,8 @@ namespace logweaver::impl::daemon {
         const auto index = checked_key(ring, "ring");
         const auto received = reception_time();
         Transaction transaction(impl_->db.get(), "BEGIN IMMEDIATE");
-        const auto previous = last_batch_id();
-        const batch_id_t candidate = previous == integer_max ? 0 : previous + 1;
-        bool inserted{};
+        const auto previous = last_ingestion_id();
+        auto latest = previous;
         CheckpointCrcs evidence;
         counter_t committed{};
         {
@@ -643,16 +693,19 @@ namespace logweaver::impl::daemon {
             const auto exact = restored.find(counter);
             const auto current = evidence.find(counter);
             const bool fresh = counter > committed && !exact && !current;
-            if (fresh && candidate && impl_->append(id, index, received, record, candidate)) {
-                inserted = true;
-                continue;
+            if (fresh && latest < integer_max) {
+                const auto candidate = latest + 1;
+                if (impl_->append(id, index, received, record, candidate)) {
+                    latest = candidate;
+                    continue;
+                }
             }
 
             // At exhaustion a key from another ring may still be a retry
             // or collision. Resolve it before rejecting a new identity.
             const auto original = current ? current : event_crc(id, counter);
-            if (!original && fresh && !candidate)
-                throw DatabaseError("SQLite ingestion batch identifiers exhausted");
+            if (!original && fresh && latest == integer_max)
+                throw DatabaseError("SQLite ingestion identifiers exhausted");
             if (!original && fresh)
                 throw ConsistencyError("Missing SQLite identity counter=" + std::to_string(counter));
             if (original && exact && *original != *exact)
@@ -665,13 +718,13 @@ namespace logweaver::impl::daemon {
             }
         }
 
-        if (inserted) {
+        if (latest != previous) {
             Execution update(impl_->publish);
-            update.number(1, candidate);
+            update.number(1, latest);
             update.number(2, previous);
             update.run();
             if (sqlite3_changes(impl_->db.get()) != 1)
-                throw DatabaseError("SQLite batch watermark update failed");
+                throw DatabaseError("SQLite ingestion watermark update failed");
         }
         if (snapshot.cursor().counter > committed) {
             Execution update(impl_->advance);

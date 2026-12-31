@@ -9,7 +9,7 @@
 
 namespace logweaver::impl::daemon::ddl {
 
-    // Only the token forms in the version 1 singleton and guard. An empty
+    // Only the token forms in the supported schema definitions. An empty
     // view means end of input. Unsupported or incomplete tokens fail closed.
     inline std::optional<std::string_view> next(std::string_view& sql) noexcept
     {

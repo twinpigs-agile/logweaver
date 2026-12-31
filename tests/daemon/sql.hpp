@@ -5,6 +5,7 @@
 #include <sqlite3.h>
 
 #include <filesystem>
+#include <initializer_list>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -33,12 +34,17 @@ namespace logweaver::impl::daemon {
                 throw std::runtime_error(sqlite3_errmsg(db_.get()));
         }
 
-        std::string scalar(const char* sql)
+        std::string scalar(const char* sql, std::initializer_list<sqlite3_int64> parameters = {})
         {
             sqlite3_stmt* raw{};
             if (sqlite3_prepare_v2(db_.get(), sql, -1, &raw, nullptr) != SQLITE_OK)
                 throw std::runtime_error(sqlite3_errmsg(db_.get()));
             const std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> stmt(raw, sqlite3_finalize);
+            int index = 1;
+            for (const auto value : parameters) {
+                if (sqlite3_bind_int64(raw, index++, value) != SQLITE_OK)
+                    throw std::runtime_error(sqlite3_errmsg(db_.get()));
+            }
             if (sqlite3_step(raw) != SQLITE_ROW || sqlite3_column_type(raw, 0) == SQLITE_NULL)
                 throw std::runtime_error("Expected a non-null result");
             const auto* value = reinterpret_cast<const char*>(sqlite3_column_text(raw, 0));

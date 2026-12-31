@@ -16,7 +16,8 @@ research notes and carry no decision status.
 | 0003 | 2026-12-30 | [Supported memory model](0003-supported-memory-model.md) | Accepted |
 | 0004 | 2026-12-30 | [Local client diagnostics](0004-local-client-diagnostics.md) | Accepted |
 | 0005 | 2026-12-30 | [Standalone daemon diagnostic delivery](0005-standalone-daemon-diagnostic-delivery.md) | Accepted |
-| 0006 | 2026-12-31 | [Database-local ingestion batch identifiers](0006-database-local-ingestion-batch-identifiers.md) | Accepted |
+| 0006 | 2026-12-31 | [Database-local ingestion batch identifiers](0006-database-local-ingestion-batch-identifiers.md) | Superseded |
+| 0007 | 2026-12-31 | [Database-local event ingestion sequence](0007-database-local-event-ingestion-sequence.md) | Accepted |
 
 [ADR 0005](0005-standalone-daemon-diagnostic-delivery.md) replaces only the daemon fallback destination in [ADR 0004](0004-local-client-diagnostics.md). The client policy remains in force.
 

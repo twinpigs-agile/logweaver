@@ -285,33 +285,41 @@ configured directory. SQLite uses write-ahead logging (WAL) with
 `synchronous=FULL`. A separate reader can keep its view of the database
 while the daemon commits new events. SQLite manages the companion
 `-wal` and `-shm` files. Use the SQLite backup API for live backups.
-Before the first upgrade, stop **all** old writers and back up the database.
-The daemon upgrades the immediately preceding unversioned layout in one
-transaction. It adds the batch column, index, insertion guard and state row
-in place and sets `PRAGMA user_version` to 1. Allow time and disk space for
-index creation. If the upgrade fails, the prior layout remains usable.
-Other layouts and inconsistent batch state cause a database error.
-The daemon never reconstructs missing state from the remaining events.
-Older daemons omit the new column and their inserts fail after upgrade.
 
-### Version 1 compatibility
+### Schema upgrade and compatibility
 
-Reopening version 1 validates the schema in a read transaction without
-trial writes. SQLite [table and column metadata](https://www.sqlite.org/pragma.html#pragma_table_xinfo)
-identify the strict tables in `main`, their rowid layout, column order,
-types, keys, nullability and defaults. The `database_state.id` integer
-primary key aliases the rowid. The other two tables use `WITHOUT ROWID`.
-Index metadata identifies the required UTC and batch indexes.
+Stop **all** old writers and back up the database before upgrading.
+The daemon creates schema version 2 directly for an empty database.
+For an unversioned database it numbers existing rows from 1 in
+`received_ns, storage_id, counter` order. For version 1 it uses
+`batch_id, storage_id, counter` order, including historical rows with
+zero as their old number. This establishes a deterministic initial
+sequence. The exact historical order within ties is unknown.
 
-The daemon also checks the [stored definitions](https://www.sqlite.org/schematab.html)
-of `database_state` and the `events_require_batch` trigger on `events`.
-The two CHECK expressions require `id = 1` and `last_batch_id >= 0`.
-The BEFORE INSERT trigger aborts unnumbered and nonpositive inserts.
-Spacing, indentation, line breaks, keyword capitalization and SQL comments
-between tokens may vary. A single final semicolon is optional. The semicolon
-inside the trigger body is required. Token boundaries, operators, numbers and quoted
-message text must match. Rewritten expressions, alternate identifier quoting
-and reordered constraints fall outside this compatibility guarantee.
+The upgrade rebuilds the events table in the same database and removes
+the version 1 ordering column, index, trigger and state. It preserves
+original fields and checkpoints, creates the indexes and initializes
+the new watermark to the number of surviving events. Allow time and
+free space for the table copy, sorting, indexes and WAL. The transaction
+publishes `PRAGMA user_version=2` with the data or rolls back completely.
+Older writers cannot insert ordinary unnumbered rows. Upgrade all writers
+before resuming collection. Restore the backup if a downgrade is needed.
+
+Reopening version 2 validates the committed schema in a read transaction
+without trial writes. SQLite [metadata](https://www.sqlite.org/pragma.html#pragma_table_xinfo)
+and [stored definitions](https://www.sqlite.org/schematab.html) establish
+the required columns, keys, indexes and constraints. All tables are STRICT.
+Events and checkpoints use WITHOUT ROWID. The singleton `database_state`
+has an integer primary key constrained to 1 and a nonnegative watermark.
+Missing or inconsistent state and unsupported layouts cause a database
+error. The daemon never reconstructs a lost watermark from surviving events.
+
+The daemon compares the event and state definitions by SQL token. It also
+checks the version 1 state and insertion guard before migration. Spacing,
+line breaks, indentation, keyword case, SQL comments outside literals and
+one optional final semicolon may vary. Token boundaries, internal semicolons,
+operators, numbers and quoted strings remain significant. Reordered constraints,
+alternate quoting and rewritten expressions can fail validation.
 
 ### Event persistence
 
@@ -346,36 +354,40 @@ replacement diagnostics. These numeric conversion diagnostics stay in SQLite.
 
 ### Database-local ingestion order
 
-Use `(storage_id, counter)` for source identity, `utc_ns` for event time and
-`batch_id` for the order in which transactions added rows to **this database**.
-One collection pass can commit multiple ring snapshots. Each transaction
-that inserts rows assigns them one shared positive number, including any
-replacement diagnostics. Other databases can assign different numbers to
-the same events. The identifier has no effect on the source record or CRC.
+Use `(storage_id, counter)` for source identity, `utc_ns` for event time
+and `ingestion_id` for insertion order in **this database**. Each new row,
+including each replacement diagnostic, receives a unique positive integer.
+The same event can receive different numbers in different databases.
+These numbers do not affect original records, CRCs or source counter floors.
 
-The singleton `database_state` row with `id = 1` holds `last_batch_id`.
-It starts at 0. The first insertion uses 1. Publication of the new rows,
-watermark and checkpoint is atomic. Empty input, retries without new rows,
-discarded collisions and checkpoint progress alone consume no number.
-After rollback the next successful insertion can use the same candidate.
-At 9,223,372,036,854,775,807 a new insertion fails without wrapping.
+The singleton `database_state.last_ingestion_id` starts at zero.
+After `BEGIN IMMEDIATE` the daemon reads it once and assigns numbers from
+1 in snapshot iteration order. Only successful insertions advance the local
+value. The daemon updates the watermark once if any row was inserted and
+commits it with the events and checkpoint. Empty input skips both statements.
+Duplicates and discarded collisions consume no number. At INT64_MAX they
+still work, but needing another number rolls back the entire transaction.
+Retry can reuse uncommitted numbers. UTC retention leaves gaps and preserves
+the watermark even if all rows expire.
 
-Read the watermark and the interval in the same SQLite read transaction
-for a consistent view. Bind the previous boundary to `?1` and the observed
-watermark to `?2`. The non-unique `events_batch_id` index supports this query.
+The unique `events_ingestion_id` index supports strict page boundaries.
+Bind the last returned number (initially 0), a captured upper watermark
+and the page size. A page can end inside a single transaction.
 
 ```sql
-SELECT storage_id, counter, utc_ns, batch_id, message
+SELECT storage_id, counter, utc_ns, ingestion_id, message
 FROM events
-WHERE batch_id > ?1 AND batch_id <= ?2
-ORDER BY batch_id, storage_id, counter;
+WHERE ingestion_id > ?1 AND ingestion_id <= ?2
+ORDER BY ingestion_id ASC
+LIMIT ?3;
 ```
 
-Historical rows upgraded from the old schema have `batch_id = 0`. Use a
-lower bound of -1 to include them in an initial read. The tie breakers
-above provide a stable display order within a batch. Retention can remove
-some or all rows of any batch without changing surviving assignments,
-the watermark or checkpoints. See [ADR 0006](docs/adr/0006-database-local-ingestion-batch-identifiers.md).
+For open-ended forward pages use `ingestion_id > ?1` in ascending order.
+For backward pages use `ingestion_id < ?1` in descending order, starting
+with an inclusive upper watermark for the first page. A fixed
+`ingestion_id <= ?1` excludes subsequent insertions even for late events.
+Use one SQLite read transaction if rows must also survive concurrent cleanup
+throughout traversal. See [ADR 0007](docs/adr/0007-database-local-event-ingestion-sequence.md).
 
 ### Retention
 
