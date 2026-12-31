@@ -9,7 +9,7 @@ context: |
   Windows, Linux and macOS use native primitives in src/platform and native daemon hosts.
   The C ABI and C++ client use no database or third-party runtime. Keep normal writes and
   ring operations allocation-free. The daemon collects snapshots into SQLite. WeaveQL
-  currently provides IR and static analysis independent of storage and execution.
+  provides IR, static analysis and connection-free SQL generation.
   Build with CMake, Conan and Ninja. Use GoogleTest via CTest, including fault injection
   and real multiprocess tests where relevant. OpenSpec is development tooling only.
   Consult docs/adr/README.md for architectural decisions and their lifecycle.

@@ -179,29 +179,29 @@ namespace logweaver::impl::query {
 
         using Types = std::vector<const ResultType*>;
 
-        ResultType temporal(Opcode op, const Types& args, bool nullable)
+        ResultType temporal(Opcode op, const Types& args)
         {
             using enum Opcode;
             const auto& a = *args[0];
             if (op == negate && is(a, duration))
-                return {duration, nullable};
+                return {duration, true};
             if (args.size() == 2) {
                 const auto& b = *args[1];
                 if (op == add || op == subtract) {
                     if (is(a, timestamp) && is(b, duration))
-                        return {timestamp, nullable};
+                        return {timestamp, true};
                     if (op == add && is(a, duration) && is(b, timestamp))
-                        return {timestamp, nullable};
+                        return {timestamp, true};
                     if (is(a, duration) && is(b, duration))
-                        return {duration, nullable};
+                        return {duration, true};
                     if (op == subtract && is(a, timestamp) && is(b, timestamp))
-                        return {duration, nullable};
+                        return {duration, true};
                 }
                 if (op == multiply && ((is(a, duration) && is(b, integer)) ||
                                        (is(a, integer) && is(b, duration))))
-                    return {duration, nullable};
+                    return {duration, true};
                 if (op == divide && is(a, duration) && is(b, duration))
-                    return {real, nullable};
+                    return {real, true};
             }
             fail(op, "unsupported temporal operands " + type_name(a) +
                      (args.size() == 2 ? " and " + type_name(*args[1]) : ""));
@@ -209,12 +209,12 @@ namespace logweaver::impl::query {
 
         ResultType comparison(Opcode op, const ResultType& left, const ResultType& right)
         {
-            auto common = left;
-            if (!merge(common, right))
+            const auto common = common_type(left, right);
+            if (!common)
                 fail(op, "expected compatible operands, got " + type_name(left) + " and " + type_name(right));
-            if (!comparable(common))
-                fail(op, "cannot compare " + type_name(common));
-            return {boolean, may_compare_null(common)};
+            if (!comparable(*common))
+                fail(op, "cannot compare " + type_name(*common));
+            return {boolean, may_compare_null(*common)};
         }
 
         // A scalar between two collections must not hide a change of source.
@@ -301,14 +301,18 @@ namespace logweaver::impl::query {
             case add: case subtract: case multiply: case divide: case modulo: case negate:
             case abs: case round: case floor: case ceil: case sqrt: case power: {
                 if (std::ranges::any_of(args, [](auto arg) { return is(*arg, timestamp) || is(*arg, duration); }))
-                    return temporal(op, args, nullable);
+                    return temporal(op, args);
                 bool floating = op == divide || op == sqrt || op == power;
                 for (std::size_t i = 0; i < args.size(); ++i) {
                     const bool integral = op == modulo || (op == round && i == 1);
                     require(i, integral ? is(*args[i], integer) : numeric(*args[i]), integral ? "integer" : "number");
                     floating |= is(*args[i], real);
                 }
-                return {floating ? real : integer, nullable};
+                // Scalar arithmetic can fail even with non-null operands.
+                const bool can_fail = op == add || op == subtract || op == multiply || op == divide ||
+                                      op == modulo || op == sqrt || op == power ||
+                                      (!floating && (op == negate || op == abs));
+                return {floating ? real : integer, nullable || can_fail};
             }
             default:
                 fail(op, "unexpected scalar operation", Error::invalid_node);
@@ -316,6 +320,14 @@ namespace logweaver::impl::query {
         }
 
     } // namespace
+
+
+    std::optional<ResultType> common_type(ResultType left, const ResultType& right)
+    {
+        if (!merge(left, right))
+            return std::nullopt;
+        return left;
+    }
 
 
     AnalyzedExpression SemanticAnalyzer::operation(AnalyzedOperation op)

@@ -110,17 +110,36 @@ namespace logweaver::impl::query {
     };
 
     [[nodiscard]] std::string type_name(const ResultType& type);
+    // Use the same recursive compatibility rules during analysis and lowering.
+    [[nodiscard]] std::optional<ResultType> common_type(ResultType left, const ResultType& right);
     [[nodiscard]] bool comparable(const ResultType& type);
+
+    // The program and predicate share local binding and subquery identities.
+    class AnalyzedSearch {
+    public:
+        const AnalyzedProgram& program() const { return program_; }
+        const AnalyzedExpression& navigation() const { return navigation_; }
+
+    private:
+        friend class SemanticAnalyzer;
+        AnalyzedSearch(AnalyzedProgram program, AnalyzedExpression navigation)
+            : program_(std::move(program)), navigation_(std::move(navigation)) {}
+
+        AnalyzedProgram program_;
+        AnalyzedExpression navigation_;
+    };
 
     class SemanticAnalyzer {
     public:
         [[nodiscard]] static AnalyzedProgram analyze(const Program& program);
+        [[nodiscard]] static AnalyzedSearch analyze_search(const Program& program, const Expression& navigation);
 
     private:
         enum class State { unresolved, evaluating, resolved };
         using Source = const RecordType*; // No current event in a binding.
 
         explicit SemanticAnalyzer(const Program& program);
+        AnalyzedMainQuery analyze_main();
         const AnalyzedExpression& resolve(std::size_t index);
         AnalyzedQuery query(const Query& input, std::size_t id);
         AnalyzedExpression expression(const Expression& input, Source source);

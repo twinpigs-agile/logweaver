@@ -99,13 +99,31 @@ namespace logweaver::impl::query {
     AnalyzedProgram SemanticAnalyzer::analyze(const Program& program)
     {
         SemanticAnalyzer pass(program);
-        for (std::size_t i = 0; i < program.bindings.size(); ++i)
-            pass.resolve(i);
+        auto main = pass.analyze_main();
+        auto scope = pass.time_scope(main.predicate);
+        return {std::move(pass.bindings_), std::move(scope), std::move(main)};
+    }
+
+
+    AnalyzedSearch SemanticAnalyzer::analyze_search(const Program& program, const Expression& navigation)
+    {
+        SemanticAnalyzer pass(program);
+        auto main = pass.analyze_main();
+        auto scope = pass.time_scope(main.predicate);
+        auto filter = pass.expression(navigation, &event_schema());
+        require_predicate(filter, true);
+        return {{std::move(pass.bindings_), std::move(scope), std::move(main)}, std::move(filter)};
+    }
+
+
+    AnalyzedMainQuery SemanticAnalyzer::analyze_main()
+    {
+        for (std::size_t i = 0; i < input_.bindings.size(); ++i)
+            resolve(i);
         auto main = std::make_shared<const AnalyzedExpression>(
-            pass.expression(program.query.predicate, &event_schema()));
+            expression(input_.query.predicate, &event_schema()));
         require_predicate(*main, true);
-        auto scope = pass.time_scope(main);
-        return {std::move(pass.bindings_), std::move(scope), {std::move(main)}};
+        return {std::move(main)};
     }
 
 

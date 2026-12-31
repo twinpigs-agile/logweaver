@@ -2,7 +2,8 @@
 
 **Future design.** This document describes the agreed interaction model for
 the [desktop viewer](viewer-design.md). W1 provides static WeaveQL analysis.
-The viewer, query execution and transport are still future work. The curve
+W2 adds [SQL generation](weaveql-sql-generation.md). The viewer, production
+execution service and transport are still future work. The curve
 parameters and horizontal control below are proposals for prototyping.
 All textual queries illustrate intended semantics.
 
@@ -175,7 +176,7 @@ block after conversion. Retained strings and attachments must remain valid.
 Block boundaries affect neither pagination nor event identity. The display
 model is independent of the serialization library. The format remains open.
 
-## Implications for future WeaveQL work
+## WeaveQL integration
 
 [ADR 0008](adr/0008-event-oriented-weaveql-query-model.md) and the current
 [query scopes](../openspec/specs/weaveql-queries/spec.md) assign the
@@ -184,7 +185,7 @@ inherits that program's temporal scope and execution context. It needs no
 independent lower bound. A time comparison in a navigation filter can
 restrict the search for a target, but cannot redefine the primary history.
 
-Future compiler and execution phases will need to address the following.
+W2 supports the first two steps through the C++ interface. Restoring a view remains future work.
 
 1. **Analyze a reusable event predicate.** Use the existing
    [IR](../openspec/specs/weaveql-ir/spec.md), [event types](../openspec/specs/weaveql-types/spec.md)
@@ -201,5 +202,5 @@ Future compiler and execution phases will need to address the following.
    ties. Investigate exact movement by a count of matching records without
    counting or materializing the whole result.
 
-These are future integration needs. W1's accepted semantics and current
-implementation remain unchanged.
+[ADR 0011](adr/0011-weaveql-sql-generation.md) keeps continuation state
+with the caller. W2 provides no graphical control or persistent session.

@@ -6,6 +6,11 @@
 - [OpenSpec capabilities](../openspec/specs/) describe current behavioral requirements.
 - [Shared local storage](../src/storage/README.md) covers configuration, deployment and recovery.
 
+## WeaveQL
+
+- [SQL generation](weaveql-sql-generation.md) describes the C++ interface, parameters, result columns and SQLite semantics.
+- [W2 through W2.2 verification](weaveql-sql-verification.md) covers operations, numeric precision, query plans and limitations.
+
 ## Future desktop viewer
 
 - [Viewer design](viewer-design.md) describes event selection, delivery and ownership.

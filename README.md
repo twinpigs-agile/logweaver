@@ -461,16 +461,20 @@ Check the returned status. A failed repair leaves recovery pending. See
 [local client diagnostics](docs/adr/0004-local-client-diagnostics.md) and
 [daemon destinations](#where-to-find-daemon-diagnostics).
 
-## WeaveQL static analysis
+## WeaveQL analysis and SQL generation
 
 The [internal C++ module](src/query/) analyzes in-memory programs. A main
 predicate selects complete events and must supply a lower bound on `time`
 (the stored `utc_ns`). For example, `$NOW - 5m <= time AND severity >= @error`
 illustrates future syntax. The analyzer keeps the time expression symbolic.
 Nested selections inherit that scope and can filter, sort and limit events
-locally. Aggregates take explicit sequences. Database ingestion order belongs
-to future delivery. See [ADR 0008](docs/adr/0008-event-oriented-weaveql-query-model.md).
-There is no text parser or query execution yet.
+locally. Aggregates take explicit sequences. See the [event model](docs/adr/0008-event-oriented-weaveql-query-model.md).
+
+The [SQL generator](docs/weaveql-sql-generation.md) compiles an analyzed
+program and caller-supplied coordinates into a parameterized SQLite SELECT.
+It supports historical pages, incremental intervals and navigation filters.
+Only functional tests prepare and run these retrievals. Text parsing, a
+production execution service and the desktop viewer remain future work.
 
 ## Build and install the client
 

@@ -70,11 +70,11 @@ namespace logweaver::impl::query {
             const auto result = SemanticAnalyzer::analyze(input);
             EXPECT_EQ(result.query.schema(), event_schema());
             const auto& filter = *result.query.predicate;
-            EXPECT_EQ(filter.type, ResultType{boolean});
+            EXPECT_EQ(filter.type, (ResultType{boolean, true}));
             const auto& time = args(filter).at(0);
             EXPECT_EQ(std::get<ResolvedField>(args(time).at(0).node).index, 7u);
             const auto& boundary = args(time).at(1);
-            EXPECT_EQ(boundary.type, ResultType{timestamp});
+            EXPECT_EQ(boundary.type, (ResultType{timestamp, true}));
             EXPECT_EQ(std::get<Builtin>(args(boundary).at(0).node), Builtin::now);
             EXPECT_EQ(args(boundary).at(0).type, ResultType{timestamp});
             EXPECT_EQ(std::get<Duration>(std::get<Value>(args(boundary).at(1).node)).ns, 300'000'000'000LL);
@@ -107,7 +107,7 @@ namespace logweaver::impl::query {
             input = {};
             EXPECT_EQ(result.bindings.at(0).name, "start");
             const auto& start = result.bindings.at(0).expression;
-            EXPECT_EQ(start.type, ResultType{timestamp});
+            EXPECT_EQ(start.type, (ResultType{timestamp, true}));
             EXPECT_EQ(std::get<BindingRef>(args(start).at(0).node).index, 2u);
             EXPECT_EQ(std::get<BindingRef>(args(start).at(1).node).index, 1u);
             EXPECT_EQ(std::get<BindingRef>(args(*result.query.predicate).at(1).node).index, 0u);
@@ -169,15 +169,15 @@ namespace logweaver::impl::query {
         TEST(WeaveQLSemantic, ArithmeticPredicatesAndFunctionsAreTypedWithoutFolding)
         {
             const auto product = analyze_value(op(multiply, op(add, Value{1}, Value{2.5}), Value{3}));
-            EXPECT_EQ(product.type, ResultType{real});
-            EXPECT_EQ(args(product)[0].type, ResultType{real});
+            EXPECT_EQ(product.type, (ResultType{real, true}));
+            EXPECT_EQ(args(product)[0].type, (ResultType{real, true}));
             EXPECT_EQ(args(args(product)[0])[0].type, ResultType{integer});
-            EXPECT_EQ(analyze_value(op(divide, Value{1}, Value{0})).type, ResultType{real});
-            EXPECT_EQ(analyze_value(op(modulo, Value{7}, Value{2})).type, ResultType{integer});
-            EXPECT_EQ(analyze_value(op(negate, Value{3})).type, ResultType{integer});
-            EXPECT_EQ(analyze_value(op(power, Value{2}, Value{3})).type, ResultType{real});
+            EXPECT_EQ(analyze_value(op(divide, Value{1}, Value{0})).type, (ResultType{real, true}));
+            EXPECT_EQ(analyze_value(op(modulo, Value{7}, Value{2})).type, (ResultType{integer, true}));
+            EXPECT_EQ(analyze_value(op(negate, Value{3})).type, (ResultType{integer, true}));
+            EXPECT_EQ(analyze_value(op(power, Value{2}, Value{3})).type, (ResultType{real, true}));
             for (const auto code : {Opcode::abs, Opcode::floor, Opcode::ceil, Opcode::round, Opcode::sqrt})
-                EXPECT_EQ(analyze_value(op(code, Value{3.5})).type, ResultType{real});
+                EXPECT_EQ(analyze_value(op(code, Value{3.5})).type, (ResultType{real, code == Opcode::sqrt}));
             for (const auto code : {lower, upper, trim})
                 EXPECT_EQ(analyze_value(op(code, Value{"text"})).type, ResultType{text});
             for (const auto code : {contains, starts_with, ends_with, like})
@@ -275,8 +275,8 @@ namespace logweaver::impl::query {
             ASSERT_TRUE(identity);
             for (const auto index : {0, 1, 2, 4})
                 EXPECT_EQ(output[index].expression.source_id, identity);
-            EXPECT_EQ(output[0].expression.type, collection_of({duration}));
-            EXPECT_EQ(output[4].expression.type, collection_of({boolean}));
+            EXPECT_EQ(output[0].expression.type, collection_of({duration, true}));
+            EXPECT_EQ(output[4].expression.type, collection_of({boolean, true}));
             EXPECT_EQ(output[5].expression.type, (ResultType{duration, true}));
             EXPECT_FALSE(output[5].expression.source_id);
             input.bindings[3].expression = subquery(Query{});
@@ -330,11 +330,11 @@ namespace logweaver::impl::query {
             EXPECT_EQ(analyze_value(t).type, ResultType{timestamp});
             EXPECT_EQ(analyze_value(d).type, ResultType{duration});
             for (const auto& expr : {op(add, t, d), op(add, d, t), op(subtract, t, d)})
-                EXPECT_EQ(analyze_value(expr).type, ResultType{timestamp});
+                EXPECT_EQ(analyze_value(expr).type, (ResultType{timestamp, true}));
             for (const auto& expr : {op(subtract, t, t), op(subtract, d, d), op(add, d, d), op(negate, d),
                                      op(multiply, d, Value{3}), op(multiply, Value{3}, d)})
-                EXPECT_EQ(analyze_value(expr).type, ResultType{duration});
-            EXPECT_EQ(analyze_value(op(divide, d, d)).type, ResultType{real});
+                EXPECT_EQ(analyze_value(expr).type, (ResultType{duration, true}));
+            EXPECT_EQ(analyze_value(op(divide, d, d)).type, (ResultType{real, true}));
             EXPECT_EQ(analyze_value(op(subtract, op(min, op(list, t)), t)).type, (ResultType{duration, true}));
             for (const auto& expr : {op(add, t, t), op(add, d, Value{1}), op(subtract, t, Value{1}),
                                      op(subtract, d, t), op(negate, t), op(multiply, d, Value{2.5}),

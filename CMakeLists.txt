@@ -113,17 +113,26 @@ install(FILES cmake/logweaverConfig.cmake DESTINATION ${CMAKE_INSTALL_LIBDIR}/cm
 
 add_library(logweaver_query STATIC EXCLUDE_FROM_ALL
         src/query/ir.hpp src/query/types.hpp src/query/context.hpp
-        src/query/semantic.hpp src/query/semantic.cpp src/query/operations.cpp)
+        src/query/semantic.hpp src/query/semantic.cpp src/query/operations.cpp
+        src/query/sql.hpp src/query/sqlitegenerator.hpp src/query/sqlitegenerator.cpp)
 target_compile_features(logweaver_query PUBLIC cxx_std_20)
 
 option(LOGWEAVER_BUILD_DAEMON "Build logweaverd and its tests" ON)
+option(LOGWEAVER_BUILD_SQLITE_QUERY "Build the SQLite query connection helpers" ${LOGWEAVER_BUILD_DAEMON})
+if(LOGWEAVER_BUILD_DAEMON OR LOGWEAVER_BUILD_SQLITE_QUERY)
+    find_package(SQLite3 CONFIG REQUIRED)
+endif()
+if(LOGWEAVER_BUILD_SQLITE_QUERY)
+    add_library(logweaver_query_sqlite STATIC src/query/sqlitefunctions.hpp src/query/sqlitefunctions.cpp)
+    target_link_libraries(logweaver_query_sqlite PUBLIC logweaver_query SQLite::SQLite3)
+endif()
+
 if(LOGWEAVER_BUILD_DAEMON)
     if(WIN32)
         set(LOGWEAVER_HOST src/daemon/host_windows.cpp)
     else()
         set(LOGWEAVER_HOST src/daemon/host_posix.cpp)
     endif()
-    find_package(SQLite3 CONFIG REQUIRED)
     set(LOGWEAVER_DAEMON_SOURCES
             src/daemon/collector.cpp
             src/daemon/collector.hpp
@@ -231,6 +240,10 @@ if(BUILD_TESTING)
                 tests/daemon/test_sqlitedatabase.cpp
                 ${LOGWEAVER_DAEMON_SOURCES})
         target_link_libraries(logweaver_daemon_tests PRIVATE logweaver_core SQLite::SQLite3 GTest::gtest_main)
+        if(LOGWEAVER_BUILD_SQLITE_QUERY)
+            target_sources(logweaver_daemon_tests PRIVATE tests/query/test_sql.cpp)
+            target_link_libraries(logweaver_daemon_tests PRIVATE logweaver_query_sqlite)
+        endif()
         add_dependencies(logweaver_daemon_tests logweaverd logweaver_example_cpp)
         if(WIN32)
             add_executable(logweaver_noisy_host

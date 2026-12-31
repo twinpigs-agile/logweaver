@@ -1,0 +1,739 @@
+// File: src/query/sqlitegenerator.cpp
+// SPDX-License-Identifier: GPL-3.0-only
+#include "sqlitegenerator.hpp"
+
+#include <array>
+#include <cmath>
+#include <limits>
+
+
+namespace logweaver::impl::query {
+
+    namespace {
+
+        using Expr = AnalyzedExpression;
+        using Parts = std::vector<std::string>;
+        using Error = GenerationErrorCode;
+        using enum Opcode;
+
+        // Physical columns by W1 schema slot. The final delivery column is separate.
+        constexpr std::array columns{
+            "storage_id", "counter", "record_crc", "ring", "received_ns", "time_base", "monotonic_ns",
+            "utc_ns", "hostname", "process", "pid", "tid", "severity", "tag", "message", "format", "blob"
+        };
+
+        void require(bool valid, const char* message)
+        {
+            if (!valid)
+                throw GenerationError(Error::inconsistent_input, message);
+        }
+
+        std::string join(const Parts& parts, const std::string& separator = ", ")
+        {
+            std::string sql;
+            for (const auto& part : parts) {
+                if (!sql.empty())
+                    sql += separator;
+                sql += part;
+            }
+            return sql;
+        }
+
+        std::string scalar(const Parts& parts)
+        {
+            if (parts.size() != 1)
+                throw GenerationError(Error::unsupported_shape, "Expected one SQLite value");
+            return parts.front();
+        }
+
+        std::string tuple_sql(const Parts& parts)
+        {
+            return parts.size() == 1 ? parts.front() : "(" + join(parts) + ")";
+        }
+
+        bool is(const ResultType& type, ScalarType kind)
+        {
+            const auto* scalar = std::get_if<ScalarType>(&type.shape);
+            return scalar && *scalar == kind;
+        }
+
+        const ResultType& item_type(const Expr& e)
+        {
+            if (!e.source_id)
+                return e.type;
+            const auto* seq = std::get_if<SequenceType>(&e.type.shape);
+            require(seq && seq->element, "Missing collection type");
+            return *seq->element;
+        }
+
+        // A logically real result of FIRST, for example, may still hold an
+        // exact integer. Promote before arithmetic, never just to compare.
+        std::string as_real(const std::string& value)
+        {
+            return "CAST(" + value + " AS REAL)";
+        }
+
+        std::string comparison(Opcode code)
+        {
+            switch (code) {
+            case equal: return " = ";
+            case not_equal: return " <> ";
+            case less: return " < ";
+            case less_equal: return " <= ";
+            case greater: return " > ";
+            case greater_equal: return " >= ";
+            default: throw GenerationError(Error::inconsistent_input, "Invalid comparison", code);
+            }
+        }
+
+        // A tuple starts with a presence column (1 or NULL), even for ().
+        // Absent components fill their entire subtree. Event records instead
+        // have 17 non-null fields, so any one field indicates presence.
+        std::size_t width(const ResultType& type)
+        {
+            if (const auto* record = std::get_if<RecordType>(&type.shape))
+                return record->fields.size();
+            std::size_t result = 1;
+            if (const auto* t = std::get_if<TupleType>(&type.shape))
+                for (const auto& element : t->elements)
+                    result += width(element);
+            return result;
+        }
+
+        ResultType compatible(const ResultType& a, const ResultType& b)
+        {
+            auto type = common_type(a, b);
+            require(type.has_value(), "Incompatible analyzed operands");
+            return std::move(*type);
+        }
+
+        // Common types determine the layout. Keep each numeric leaf in its
+        // original storage class for comparison, membership and selection.
+        Parts project(const Parts& values, const ResultType& from, const ResultType& to)
+        {
+            Parts output;
+            std::size_t index{};
+            const auto append = [&](auto&& self, const ResultType& input, const ResultType& target) -> void {
+                require(index < values.size(), "Missing value component");
+                if (is(input, ScalarType::null)) {
+                    output.insert(output.end(), width(target), values[index++]);
+                } else if (const auto* t = std::get_if<TupleType>(&input.shape)) {
+                    const auto* tuple_type = std::get_if<TupleType>(&target.shape);
+                    require(tuple_type && tuple_type->elements.size() == t->elements.size(), "Invalid tuple shape");
+                    const auto& elements = tuple_type->elements;
+                    output.push_back(values[index++]);
+                    for (std::size_t i = 0; i < elements.size(); ++i)
+                        self(self, t->elements[i], elements[i]);
+                } else {
+                    const auto count = width(input);
+                    require(count <= values.size() - index, "Incomplete record");
+                    for (std::size_t i = 0; i < count; ++i)
+                        output.push_back(values[index++]);
+                }
+            };
+            append(append, from, to);
+            require(index == values.size(), "Unexpected value component");
+            return output;
+        }
+
+        std::string compare(Opcode op, const Parts& left, const ResultType& a,
+                            const Parts& right, const ResultType& b)
+        {
+            if (std::holds_alternative<ScalarType>(a.shape) && std::holds_alternative<ScalarType>(b.shape))
+                return "(" + scalar(left) + comparison(op) + scalar(right) + ")";
+            const auto type = compatible(a, b);
+            return "(" + tuple_sql(project(left, a, type)) + comparison(op) +
+                   tuple_sql(project(right, b, type)) + ")";
+        }
+
+        Parts fields(const std::string& alias)
+        {
+            Parts result;
+            for (const auto* name : columns)
+                result.push_back(alias + "." + name);
+            return result;
+        }
+
+        struct Row {
+            std::string event; // Current predicate or sort key.
+            std::string item{}; // Aligned collection inside a sequence operation.
+            std::optional<std::size_t> source{};
+        };
+
+        struct Key {
+            std::string sql;
+            bool descending{};
+        };
+
+        std::string order_by(const std::vector<Key>& keys, bool reverse = false)
+        {
+            Parts terms;
+            for (const auto& key : keys) {
+                // Compiler constants (including tuple presence) cannot break
+                // ties. Bare integer keys would mean result column numbers.
+                if (key.sql == "1" || key.sql == "0")
+                    continue;
+                terms.push_back(key.sql + (key.descending != reverse ? " DESC" : " ASC"));
+            }
+            return terms.empty() ? "" : " ORDER BY " + join(terms);
+        }
+
+        struct Rows {
+            Parts values;
+            std::string from;
+            std::vector<Key> keys;
+        };
+
+        struct Selection {
+            std::string name;
+            std::vector<Key> keys;
+        };
+
+        class Compiler {
+        public:
+            Compiler(const AnalyzedProgram& program, const QueryContext& context)
+                : program_(program), now_(context.now) {}
+
+            GeneratedQuery generate(const DeliveryContext&, const Expr* navigation);
+
+        private:
+            std::string alias() { return "q" + std::to_string(++next_); }
+            std::string parameter(const Value&);
+            std::string limit(std::uint64_t);
+            std::string scope(const std::string& event) const;
+            const Expr& binding(BindingRef) const;
+            const Expr& resolve(const Expr&) const;
+            std::string shared_scalar(const Expr&);
+            const AnalyzedQuery& source(const Expr&) const;
+            const AnalyzedOperation* list_items(const Expr&) const;
+            const Selection& selection(const AnalyzedQuery&);
+            Rows rows(const Expr&, const Row&, const ResultType* target = nullptr, bool presence_only = false);
+            std::string field(const Expr&, const Row&, std::size_t);
+            Parts reduce(Opcode, const Expr&, const Row&, bool presence_only = false);
+            std::string tuple_presence(const Expr&, const Row&);
+            Parts value(const Expr&, const Row&);
+            Parts operation(const AnalyzedOperation&, const ResultType&, const Row&);
+            std::string chain(const AnalyzedComparisonChain&, const Row&);
+
+            const AnalyzedProgram& program_;
+            Timestamp now_;
+            std::string now_parameter_;
+            std::string horizon_;
+            Parts bounds_;
+            Parts definitions_;
+            std::size_t next_{};
+            std::map<const Expr*, std::string> shared_;
+            std::map<std::size_t, Selection> selections_;
+            std::map<std::pair<std::size_t, Opcode>, std::string> endpoints_;
+            GeneratedQuery output_;
+        };
+
+
+        std::string Compiler::parameter(const Value& v)
+        {
+            if (const auto* real = std::get_if<double>(&v); real && !std::isfinite(*real))
+                throw GenerationError(Error::unrepresentable_parameter, "Expected a finite real parameter");
+            if (output_.parameters.size() >= 32766)
+                throw GenerationError(Error::backend_limit, "Too many SQLite parameters");
+            output_.parameters.push_back(v);
+            return "?" + std::to_string(output_.parameters.size());
+        }
+
+        std::string Compiler::limit(std::uint64_t count)
+        {
+            if (count > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+                throw GenerationError(Error::unrepresentable_limit, "SQLite LIMIT exceeds INT64_MAX");
+            return " LIMIT " + parameter(static_cast<std::int64_t>(count));
+        }
+
+        std::string Compiler::scope(const std::string& event) const
+        {
+            std::string sql = event + ".ingestion_id <= " + horizon_;
+            for (const auto& bound : bounds_)
+                sql += " AND " + event + ".utc_ns " + bound;
+            return sql;
+        }
+
+        const Expr& Compiler::binding(BindingRef ref) const
+        {
+            require(ref.index < program_.bindings.size(), "Unknown analyzed binding slot");
+            return program_.bindings[ref.index].expression;
+        }
+
+        const Expr& Compiler::resolve(const Expr& value) const
+        {
+            const auto* current = &value;
+            std::size_t remaining = program_.bindings.size();
+            while (const auto* ref = std::get_if<BindingRef>(&current->node)) {
+                require(remaining-- != 0, "Cyclic analyzed binding");
+                current = &binding(*ref);
+            }
+            return *current;
+        }
+
+        // Only independent bounds and scalar bindings can enter this cache.
+        std::string Compiler::shared_scalar(const Expr& input)
+        {
+            const auto& e = resolve(input);
+            if (const auto it = shared_.find(&e); it != shared_.end())
+                return it->second;
+            auto sql = scalar(value(e, {}));
+            if (!std::holds_alternative<Value>(e.node) && !std::holds_alternative<Builtin>(e.node)) {
+                const auto name = alias();
+                definitions_.push_back(name + " AS MATERIALIZED (SELECT " + sql + " AS v)");
+                sql = "(SELECT v FROM " + name + ")";
+            }
+            shared_.emplace(&e, sql);
+            return sql;
+        }
+
+        GeneratedQuery Compiler::generate(const DeliveryContext& delivery, const Expr* navigation)
+        {
+            require(program_.query.predicate && !program_.time_scope.lower.empty(), "Incomplete program");
+            require(columns.size() == event_schema().fields.size(), "Event schema mismatch");
+            bool descending{};
+            std::optional<std::int64_t> position;
+            if (const auto* page = std::get_if<HistoricalPage>(&delivery.page)) {
+                position = page->position;
+                descending = page->direction == Direction::descending;
+                if (page->watermark < 0 || (position && (*position < 0 || *position > page->watermark)) ||
+                    (!descending && page->direction != Direction::ascending))
+                    throw GenerationError(Error::invalid_delivery, "Invalid historical coordinates");
+                horizon_ = parameter(page->watermark);
+            } else {
+                const auto& interval = std::get<IncrementalPage>(delivery.page);
+                position = interval.continuation.value_or(interval.acknowledged);
+                if (interval.acknowledged < 0 || *position < interval.acknowledged || *position > interval.upper)
+                    throw GenerationError(Error::invalid_delivery, "Invalid incremental interval");
+                horizon_ = parameter(interval.upper);
+            }
+            if (!delivery.limit)
+                throw GenerationError(Error::invalid_delivery, "Page size must be positive");
+
+            const auto collect = [&](const auto& bounds, const std::string& sign) {
+                for (const auto& bound : bounds) {
+                    require(bound.value && is(bound.value->type, ScalarType::timestamp), "Invalid time bound");
+                    bounds_.push_back(sign + (bound.inclusive ? "= " : " ") + shared_scalar(*bound.value));
+                }
+            };
+            collect(program_.time_scope.lower, ">");
+            collect(program_.time_scope.upper, "<");
+            std::string sql = "SELECT " + join(fields("m")) + ", m.ingestion_id FROM events AS m WHERE " + scope("m");
+            if (position)
+                sql += std::string(" AND m.ingestion_id ") + (descending ? "< " : "> ") + parameter(*position);
+            for (const auto* predicate : {program_.query.predicate.get(), navigation}) {
+                if (!predicate)
+                    continue;
+                require(is(predicate->type, ScalarType::boolean), "Expected an analyzed Boolean predicate");
+                sql += " AND (" + scalar(value(*predicate, {"m"})) + ")";
+            }
+            sql += descending ? " ORDER BY m.ingestion_id DESC" : " ORDER BY m.ingestion_id ASC";
+            sql += limit(delivery.limit);
+            if (!definitions_.empty())
+                sql = "WITH " + join(definitions_) + " " + sql;
+            output_.sql = std::move(sql);
+            return std::move(output_);
+        }
+
+        // Follow the already resolved collection identity, including through
+        // projections. Membership's independent right input never supplies it.
+        const AnalyzedQuery& Compiler::source(const Expr& input) const
+        {
+            const auto& e = resolve(input);
+            if (const auto* nested = std::get_if<AnalyzedSubquery>(&e.node)) {
+                require(*nested && (*nested)->source_id == e.source_id, "Missing nested selection");
+                return **nested;
+            }
+            if (const auto* field = std::get_if<ResolvedField>(&e.node); field && field->source)
+                return source(*field->source);
+            const auto find = [&](const auto& operands) -> const AnalyzedQuery& {
+                for (const auto& arg : operands)
+                    if (arg.source_id == e.source_id)
+                        return source(arg);
+                throw GenerationError(Error::inconsistent_input, "No aligned source");
+            };
+            if (const auto* op = std::get_if<AnalyzedOperation>(&e.node))
+                return find(op->operands);
+            if (const auto* chain = std::get_if<AnalyzedComparisonChain>(&e.node))
+                return find(chain->operands);
+            throw GenerationError(Error::inconsistent_input, "Unknown collection");
+        }
+
+        const Selection& Compiler::selection(const AnalyzedQuery& q)
+        {
+            if (const auto it = selections_.find(q.source_id); it != selections_.end())
+                return it->second;
+            Selection result{alias(), {}};
+            const auto event = alias();
+            std::string sql = result.name + " AS (SELECT " + event + ".*";
+            for (const auto& sort : q.order_by) {
+                const auto keys = value(sort.expression, {event});
+                for (const auto& part : keys) {
+                    const auto key = "k" + std::to_string(result.keys.size());
+                    result.keys.push_back({key, sort.direction == Direction::descending});
+                    sql += ", " + part + " AS " + key;
+                }
+            }
+            result.keys.push_back({"ingestion_id"});
+            sql += " FROM events AS " + event + " WHERE " + scope(event);
+            if (q.predicate)
+                sql += " AND (" + scalar(value(*q.predicate, {event})) + ")";
+            // Only a logical limit needs ordering before field derivation.
+            // FIRST/LAST explicitly order their own consumption of the CTE.
+            if (q.limit) {
+                sql += order_by(result.keys);
+                sql += limit(*q.limit);
+            }
+            definitions_.push_back(sql + ")");
+            return selections_.emplace(q.source_id, std::move(result)).first->second;
+        }
+
+        // An explicit list has structural positions even if its elements
+        // are computed. Resolve list-valued FIRST/LAST/SINGLE without turning
+        // a list into text or relying on a multirow scalar subquery.
+        const AnalyzedOperation* Compiler::list_items(const Expr& input) const
+        {
+            const auto& e = resolve(input);
+            if (is(item_type(e), ScalarType::null))
+                return nullptr;
+            const auto* op = std::get_if<AnalyzedOperation>(&e.node);
+            if (op && op->opcode == list)
+                return op;
+            if (op && (op->opcode == first || op->opcode == last || op->opcode == single) &&
+                !op->operands.empty() && !op->operands.front().source_id) {
+                const auto* outer = list_items(op->operands.front());
+                if (!outer || outer->operands.empty() || (op->opcode == single && outer->operands.size() != 1))
+                    return nullptr;
+                return list_items(op->opcode == last ? outer->operands.back() : outer->operands.front());
+            }
+            throw GenerationError(Error::unsupported_shape, "Cannot project a dynamic list into a SQLite cell");
+        }
+
+        Rows Compiler::rows(const Expr& input, const Row& row, const ResultType* target, bool presence_only)
+        {
+            const auto& e = resolve(input);
+            const auto& element = *std::get<SequenceType>(e.type.shape).element;
+            const auto& type = target ? *target : element;
+            const auto name = alias();
+            if (e.source_id) {
+                const auto& q = selection(source(e));
+                auto keys = q.keys;
+                for (auto& key : keys)
+                    key.sql = name + "." + key.sql;
+                // A lifted tuple constructor produces a present tuple per event.
+                Parts values{"1"};
+                if (!presence_only)
+                    values = project(value(e, {row.event, name, e.source_id}), element, type);
+                return {std::move(values), " FROM " + q.name + " AS " + name, std::move(keys)};
+            }
+
+            const auto* op = list_items(e);
+            require(op != nullptr, "Missing list");
+            // Name the VALUES columns explicitly. Keeping this CTE local to
+            // the derived table allows a list to reference the enclosing row.
+            Parts names{"ordinal"}, values, entries;
+            const auto size = presence_only ? 1 : width(type);
+            for (std::size_t i = 0; i < size; ++i) {
+                names.push_back("v" + std::to_string(i));
+                values.push_back(name + "." + names.back());
+            }
+            for (const auto& arg : op->operands) {
+                Parts item;
+                if (presence_only)
+                    item = {tuple_presence(arg, row)};
+                else
+                    item = project(value(arg, row), item_type(arg), type);
+                entries.push_back("(" + std::to_string(entries.size()) + ", " + join(item) + ")");
+            }
+            const bool empty = entries.empty();
+            if (empty)
+                entries.push_back("(0, " + join(Parts(size, "NULL")) + ")");
+            const auto table = alias();
+            auto sql = " FROM (WITH " + table + "(" + join(names) + ") AS (VALUES " + join(entries) +
+                       ") SELECT * FROM " + table + (empty ? " WHERE 0" : "") + ") AS " + name;
+            return {std::move(values), std::move(sql), {{name + ".ordinal"}}};
+        }
+
+        // Return 1 for a present tuple and NULL for an absent tuple. Do not
+        // compile data columns when only the existence of the tuple matters.
+        std::string Compiler::tuple_presence(const Expr& arg, const Row& row)
+        {
+            if (!item_type(arg).nullable)
+                return "1";
+            if (is(item_type(arg), ScalarType::null))
+                return "NULL";
+            const auto* op = std::get_if<AnalyzedOperation>(&resolve(arg).node);
+            require(op && !op->operands.empty(), "Unknown nullable tuple origin");
+            return scalar(reduce(op->opcode, op->operands.front(), row, true));
+        }
+
+        Parts Compiler::reduce(Opcode op, const Expr& arg, const Row& row, bool presence_only)
+        {
+            const auto& element = *std::get<SequenceType>(arg.type.shape).element;
+            const auto* items = arg.source_id ? nullptr : list_items(arg);
+            if (!arg.source_id && !items) {
+                if (op == exists || op == count)
+                    return {"0"};
+                return Parts(presence_only ? 1 : width(element), "NULL");
+            }
+            if (op == exists || op == count) {
+                // Neither operation observes the calculated element. Avoid
+                // generating an unused projection or orphan parameters.
+                if (!arg.source_id) {
+                    const auto size = items->operands.size();
+                    return {op == exists ? parameter(size != 0) : parameter(static_cast<std::int64_t>(size))};
+                }
+                const auto& name = selection(source(arg)).name;
+                return {op == exists ? "EXISTS (SELECT 1 FROM " + name + ")" :
+                                       "(SELECT count(*) FROM " + name + ")"};
+            }
+            auto seq = rows(arg, row, nullptr, presence_only);
+            if (op == sum || op == avg || ((op == min || op == max) &&
+                                           std::holds_alternative<ScalarType>(element.shape))) {
+                const std::string function = op == sum ? "sum" : op == avg ? "avg" : op == min ? "min" : "max";
+                auto input = scalar(seq.values);
+                if ((op == sum || op == avg) && is(element, ScalarType::real))
+                    input = as_real(input);
+                return {"(SELECT " + function + "(" + input + ")" + seq.from + ")"};
+            }
+
+            std::string suffix = seq.from;
+            if (op == min || op == max) {
+                // The leading column tracks tuple presence separately from its fields.
+                suffix += " WHERE " + seq.values.front() + " IS NOT NULL";
+                std::vector<Key> keys;
+                for (const auto& part : seq.values)
+                    keys.push_back({part});
+                suffix += order_by(keys, op == max) + " LIMIT 1";
+            } else if (op != single) {
+                suffix += order_by(seq.keys, op == last) + " LIMIT 1";
+            }
+            Parts result;
+            for (auto& part : seq.values) {
+                // A bare input value is observable only when the group has
+                // exactly one row. Zero or multiple positions return NULL.
+                if (op == single)
+                    part = "CASE WHEN count(*) = 1 THEN " + part + " END";
+                result.push_back("(SELECT " + part + suffix + ")");
+            }
+            return result;
+        }
+
+
+        std::string Compiler::field(const Expr& input, const Row& row, std::size_t index)
+        {
+            const auto& e = resolve(input);
+            if (e.source_id) {
+                require(row.source == e.source_id, "Unaligned field projection");
+                return row.item + "." + columns[index];
+            }
+            const auto* op = std::get_if<AnalyzedOperation>(&e.node);
+            if (!op || op->operands.empty() || !op->operands.front().source_id) {
+                const auto record = value(e, row);
+                require(record.size() == columns.size(), "Expected a complete event");
+                return record[index];
+            }
+
+            const auto& query = source(op->operands.front());
+            const auto& q = selection(query);
+            if (op->opcode == single)
+                return "(SELECT CASE WHEN count(*) = 1 THEN " + std::string(columns[index]) +
+                       " END FROM " + q.name + ")";
+            require(op->opcode == first || op->opcode == last, "Invalid record reduction");
+            // Select the event once for every field referring to this end
+            // of this sequence. A scalar subquery still gives NULL if empty.
+            auto [it, inserted] = endpoints_.try_emplace({query.source_id, op->opcode});
+            if (inserted) {
+                it->second = alias();
+                definitions_.push_back(it->second + " AS MATERIALIZED (SELECT * FROM " + q.name +
+                                       order_by(q.keys, op->opcode == last) + " LIMIT 1)");
+            }
+            return "(SELECT " + std::string(columns[index]) + " FROM " + it->second + ")";
+        }
+
+        Parts Compiler::value(const Expr& e, const Row& row)
+        {
+            if (const auto it = shared_.find(&e); it != shared_.end())
+                return {it->second};
+            if (const auto* literal = std::get_if<Value>(&e.node))
+                return {parameter(*literal)};
+            if (std::holds_alternative<Builtin>(e.node)) {
+                if (now_parameter_.empty())
+                    now_parameter_ = parameter(now_);
+                return {now_parameter_};
+            }
+            if (const auto* ref = std::get_if<BindingRef>(&e.node)) {
+                const auto& target = binding(*ref);
+                if (std::holds_alternative<ScalarType>(target.type.shape))
+                    return {shared_scalar(target)};
+                return value(resolve(target), row);
+            }
+            if (const auto* field = std::get_if<ResolvedField>(&e.node)) {
+                require(field->index < columns.size(), "Invalid field slot");
+                if (!field->source) {
+                    require(!row.event.empty(), "Field outside an event scope");
+                    return {row.event + "." + columns[field->index]};
+                }
+                return {this->field(*field->source, row, field->index)};
+            }
+            if (std::holds_alternative<AnalyzedSubquery>(e.node)) {
+                require(row.source && row.source == e.source_id, "Unaligned event projection");
+                return fields(row.item);
+            }
+            if (const auto* c = std::get_if<AnalyzedComparisonChain>(&e.node))
+                return {chain(*c, row)};
+            if (const auto* op = std::get_if<AnalyzedOperation>(&e.node))
+                return operation(*op, item_type(e), row);
+            throw GenerationError(Error::inconsistent_input, "Unknown expression node");
+        }
+
+        std::string Compiler::chain(const AnalyzedComparisonChain& chain, const Row& row)
+        {
+            require(!chain.operators.empty() && chain.operands.size() == chain.operators.size() + 1,
+                    "Invalid analyzed chain");
+            Parts comparisons, computed;
+            Parts prior;
+            const auto name = alias();
+            for (std::size_t i = 0; i < chain.operands.size(); ++i) {
+                const auto& operand = chain.operands[i];
+                auto current = value(operand, row);
+                // Only calculated interior operands need a local SQL name.
+                if (i && i < chain.operators.size() &&
+                    (std::holds_alternative<AnalyzedOperation>(operand.node) ||
+                     std::holds_alternative<AnalyzedComparisonChain>(operand.node) ||
+                     (std::holds_alternative<ResolvedField>(operand.node) &&
+                      std::get<ResolvedField>(operand.node).source))) {
+                    for (auto& part : current) {
+                        const auto column = "v" + std::to_string(computed.size());
+                        computed.push_back(part + " AS " + column);
+                        part = name + "." + column;
+                    }
+                }
+                if (i)
+                    comparisons.push_back(compare(chain.operators[i - 1], prior, item_type(chain.operands[i - 1]),
+                                                  current, item_type(operand)));
+                prior = std::move(current);
+            }
+            auto result = "(" + join(comparisons, " AND ") + ")";
+            if (computed.empty())
+                return result;
+            return "(SELECT " + result + " FROM (SELECT " + join(computed) + " LIMIT 1) AS " + name + ")";
+        }
+
+        Parts Compiler::operation(const AnalyzedOperation& op, const ResultType& result, const Row& row)
+        {
+            const auto code = op.opcode;
+            const auto& args = op.operands;
+            if (code == tuple) {
+                Parts parts{"1"};
+                for (const auto& arg : args) {
+                    auto item = value(arg, row);
+                    parts.insert(parts.end(), item.begin(), item.end());
+                }
+                return parts;
+            }
+            if (code == list)
+                throw GenerationError(Error::unsupported_shape, "A nested list has no scalar SQLite cell", code);
+            require(!args.empty(), "Missing operation operands");
+            const auto& a = args.front();
+            const auto& input = item_type(a);
+            if (code == exists || (code >= count && code <= single))
+                return reduce(code, a, row);
+            if (code == length && std::holds_alternative<SequenceType>(input.shape)) {
+                const auto* items = list_items(a);
+                return {items ? parameter(static_cast<std::int64_t>(items->operands.size())) : "NULL"};
+            }
+            if (code == is_null || code == is_not_null) {
+                if (!input.nullable)
+                    return {code == is_null ? "0" : "1"};
+                if (std::holds_alternative<SequenceType>(input.shape))
+                    return {parameter((list_items(a) == nullptr) == (code == is_null))};
+                if (std::holds_alternative<TupleType>(input.shape))
+                    return {"(" + tuple_presence(a, row) + (code == is_null ? " IS NULL)" : " IS NOT NULL)")};
+                const auto component = std::holds_alternative<RecordType>(input.shape) ?
+                    field(a, row, 0) : scalar(value(a, row));
+                return {"(" + component + (code == is_null ? " IS NULL)" : " IS NOT NULL)")};
+            }
+            if (code == in || code == not_in) {
+                require(args.size() == 2, "Missing membership candidates");
+                if (!args[1].source_id && !list_items(args[1]))
+                    return {"NULL"};
+                const auto& element = *std::get<SequenceType>(args[1].type.shape).element;
+                const auto type = compatible(input, element);
+                const auto probe = project(value(a, row), input, type);
+                const auto candidates = rows(args[1], row, &type);
+                return {"(" + tuple_sql(probe) + (code == in ? " IN (SELECT " : " NOT IN (SELECT ") +
+                        join(candidates.values) + candidates.from + "))"};
+            }
+            if (code >= equal && code <= greater_equal) {
+                require(args.size() == 2, "Missing comparison operand");
+                const auto left = value(a, row);
+                return {compare(code, left, input, value(args[1], row), item_type(args[1]))};
+            }
+
+            Parts parts;
+            for (const auto& arg : args)
+                parts.push_back(scalar(value(arg, row)));
+            const auto& x = parts.front();
+            const auto& y = parts.back();
+            const bool real = is(result, ScalarType::real);
+            const auto call = [&](const std::string& name) { return name + "(" + join(parts) + ")"; };
+            switch (code) {
+            case logical_and: return {"(" + join(parts, " AND ") + ")"};
+            case logical_or: return {"(" + join(parts, " OR ") + ")"};
+            case logical_not: return {"(NOT " + x + ")"};
+            case add: case subtract: case multiply: {
+                const auto sign = code == add ? " + " : code == subtract ? " - " : " * ";
+                if (real)
+                    return {"lw_real(" + as_real(x) + sign + y + ")"};
+                return {"lw_integer(" + x + sign + y + ")"};
+            }
+            case divide: return {"lw_real(" + as_real(x) + " / " + y + ")"};
+            case modulo: return {"(" + x + " % " + y + ")"};
+            case negate: return {real ? "(-" + as_real(x) + ")" : "lw_integer(-" + x + ")"};
+            case Opcode::abs:
+                return {real ? "abs(" + as_real(x) + ")" : "abs(nullif(" + x + ", -9223372036854775808))"};
+            case Opcode::round:
+                if (real)
+                    return {call("round")};
+                if (parts.size() == 1)
+                    return {x};
+                return {"(CASE WHEN " + y + " IS NOT NULL THEN " + x + " END)"};
+            case Opcode::ceil: return {real ? call("lw_ceil") : x};
+            case Opcode::floor: return {real ? call("lw_floor") : x};
+            case Opcode::sqrt: return {call("lw_sqrt")};
+            case power: return {call("lw_power")};
+            case concat: return {"(" + join(parts, " || ") + ")"};
+            case lower: return {call("lower")};
+            case upper: return {call("upper")};
+            case trim: return {call("trim")};
+            case substring: return {call("lw_substring")};
+            case like: return {call("lw_like")};
+            case length: return {call(is(input, ScalarType::binary) ? "length" : "lw_length")};
+            case contains: case starts_with:
+                return {"(instr(" + x + ", " + y + (code == contains ? ") > 0)" : ") = 1)")};
+            case ends_with:
+                return {"(substr(CAST(" + x + " AS BLOB), -length(CAST(" + y +
+                        " AS BLOB))) = CAST(" + y + " AS BLOB) OR (" + y + " = '' AND " + x + " IS NOT NULL))"};
+            default:
+                throw GenerationError(Error::unsupported_operation, "Unknown SQLite operation", code);
+            }
+        }
+
+    } // namespace
+
+
+    GeneratedQuery SQLiteGenerator::generate(const AnalyzedProgram& program, const QueryContext& context,
+                                             const DeliveryContext& delivery) const
+    {
+        return Compiler(program, context).generate(delivery, nullptr);
+    }
+
+
+    GeneratedQuery SQLiteGenerator::generate(const AnalyzedSearch& search, const QueryContext& context,
+                                             const DeliveryContext& delivery) const
+    {
+        return Compiler(search.program(), context).generate(delivery, &search.navigation());
+    }
+
+} // namespace logweaver::impl::query

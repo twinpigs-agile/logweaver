@@ -54,7 +54,7 @@ Queries SHALL return these non-null fields. Time maps to utc_ns.
 
 ### Requirement: Common types for lists and tuples
 
-List construction SHALL unify element shapes recursively. Identical scalar types agree, integer and real promote to real and NULL contributes nullability at its own level. An empty list has an unconstrained NULL element placeholder, distinct from a list containing literal NULL. Tuples permit heterogeneous operands. Merging tuples requires equal arity and compatible corresponding types. Records additionally require identical ordered field references. Sequence kinds must match.
+List construction SHALL unify element shapes recursively. Like scalars agree. Integer and real share logical type real and retain their values. NULL adds nullability at its level. An empty list has an unconstrained NULL element placeholder, distinct from a list containing literal NULL. Tuples permit heterogeneous operands. Merging tuples requires equal arity and compatible corresponding types. Records additionally require identical ordered field references. Sequence kinds must match.
 
 #### Scenario: Computed numeric list
 
@@ -70,6 +70,11 @@ List construction SHALL unify element shapes recursively. Identical scalar types
 
 - **WHEN** a list combines text and integer or differently sized tuples
 - **THEN** analysis rejects the list with type_mismatch
+
+#### Scenario: Physical representation in a mixed list
+
+- **WHEN** a list contains integer 9007199254740993 and real 1.5
+- **THEN** analysis gives it real element type and its first position retains the exact integer
 
 ### Requirement: Field access and alignment
 

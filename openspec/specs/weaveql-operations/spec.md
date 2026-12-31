@@ -2,13 +2,13 @@
 
 ## Purpose
 
-Specify static arity and result typing only. Read the tables after [collection lifting](../weaveql-types/spec.md). Entries do not prescribe runtime arithmetic, collation, NULL truth tables or syntax.
+Specify static arity and result typing only. Read the tables after [collection lifting](../weaveql-types/spec.md). See [SQL generation](../weaveql-sql/spec.md) for runtime behavior.
 
 ## Requirements
 
 ### Requirement: Scalar signatures
 
-The analyzer SHALL enforce these signatures. Numeric means integer or real. Common numeric results promote to real when an operand is real. Ordinary numeric, logical and text functions accept literal NULL in typed positions and propagate operand nullability. Null checks always return non-null Boolean. No implicit text, Boolean, temporal, severity or UUID conversions apply.
+The analyzer SHALL enforce these signatures. Numeric means integer or real. Common numeric arithmetic results promote to real when an operand is real. Comparison compatibility does not require arithmetic conversion. Ordinary numeric, logical and text functions accept literal NULL in typed positions and propagate operand nullability. Null checks always return non-null Boolean. No implicit text, Boolean, temporal, severity or UUID conversions apply.
 
 #### Scenario: Nullable arithmetic
 
@@ -195,3 +195,31 @@ An ordered chain SHALL contain one or more operators and one more operand than o
 
 - **WHEN** directions mix, an equality occurs or a final operand is missing
 - **THEN** analysis rejects the chain before evaluation
+
+### Requirement: Arithmetic failure nullability
+
+Scalar and lifted arithmetic SHALL mark potentially overflowing addition, subtraction, multiplication, integer and duration negation, integer absolute value, division, modulo, square root and power nullable even with required operands. Preserve result kinds. Signed temporal overflow and zero divisors produce NULL at execution.
+
+#### Scenario: Nullable calculation
+
+- **WHEN** a required timestamp and duration are added
+- **THEN** the result is a nullable timestamp without evaluation
+
+#### Scenario: Failed boundary
+
+- **WHEN** a duration multiplication overflows inside a required time bound
+- **THEN** the comparison cannot select a row
+
+### Requirement: Exact numeric comparison
+
+All numeric comparisons SHALL use mathematical equality and ordering of the represented signed integer and finite double values. Apply this to each chain edge, recursive tuple position, membership test and comparison of selected values. Preserve existing NULL rules.
+
+#### Scenario: Rounded neighbor
+
+- **WHEN** integer 9007199254740993 is compared with real 9007199254740992.0
+- **THEN** it is greater and unequal in either operand order with the corresponding reversed relation
+
+#### Scenario: Equal values
+
+- **WHEN** integer 1 and real 1.0 are compared
+- **THEN** equality is true and neither value is less than the other

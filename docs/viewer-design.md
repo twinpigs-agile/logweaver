@@ -1,9 +1,10 @@
 # LogWeaver desktop viewer
 
 **Future design.** This document describes how the viewer should behave.
-W1 provides an in-memory query representation and static analysis. The desktop
-application, text grammar, query execution and delivery protocol remain future
-work. Examples show intended expressions. They cannot yet be entered and run.
+W1 provides the query representation and static analysis. W2 adds
+[SQL generation](weaveql-sql-generation.md) for explicit retrieval contexts.
+The desktop application, text grammar, production execution service and delivery
+protocol remain future work. Examples show intended expressions. They cannot yet be entered and run.
 
 ## Direction and technology choices
 

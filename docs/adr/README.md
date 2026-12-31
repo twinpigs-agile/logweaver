@@ -21,6 +21,8 @@ research notes and carry no decision status.
 | 0008 | 2026-12-31 | [Event-oriented WeaveQL query model](0008-event-oriented-weaveql-query-model.md) | Accepted |
 | 0009 | 2026-12-31 | [Ascending severity codes](0009-ascending-severity-codes.md) | Accepted |
 | 0010 | 2026-12-31 | [Pre-release persistent format compatibility policy](0010-pre-release-persistent-format-compatibility-policy.md) | Accepted |
+| 0011 | 2026-12-31 | [WeaveQL SQL generation](0011-weaveql-sql-generation.md) | Accepted |
+| 0012 | 2026-12-31 | [Exact mixed numeric comparisons](0012-exact-mixed-numeric-comparisons.md) | Accepted |
 
 [ADR 0010](0010-pre-release-persistent-format-compatibility-policy.md) replaces only the automatic migration provisions of [ADR 0007](0007-database-local-event-ingestion-sequence.md). Its ingestion sequence remains in force.
 

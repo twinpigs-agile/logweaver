@@ -1,0 +1,97 @@
+## ADDED Requirements
+
+### Requirement: Portable compilation
+
+A virtual generator SHALL accept an analyzed program, execution time, delivery context and optional analyzed navigation predicate without a connection. SQLite SHALL emit one deterministic read-only statement with owned typed parameters in numbered order and fixed schema identifiers. Return the 17 public fields in schema order with utc_ns for time and ingestion_id last as metadata. Report structured generation failures.
+
+#### Scenario: Independent ownership
+
+- **WHEN** the input contains quotes, embedded zeros, UUIDs or binary data and is destroyed
+- **THEN** the result retains exact bind values and no input name becomes SQL syntax
+
+#### Scenario: Invalid representation
+
+- **WHEN** a limit exceeds INT64_MAX or delivery coordinates are inconsistent
+- **THEN** compilation reports the corresponding diagnostic
+
+#### Scenario: Unsupported list representation
+
+- **WHEN** a reduction must return a list computed separately for each event as a single SQLite cell
+- **THEN** the generator reports unsupported_shape without silently flattening the result
+
+#### Scenario: Backend size limit
+
+- **WHEN** the compiler needs more than 32766 numbered slots or more than 500 terms in a compound list table
+- **THEN** the SQLite generator reports a backend limit without truncating the selection
+
+### Requirement: Main and nested visibility
+
+All event sources SHALL apply every symbolic TimeScope constraint and the supplied upper ingestion watermark. Preserve the complete primary predicate, strict endpoints and a single NOW. Navigation, page limits and start positions apply only to the main result.
+
+#### Scenario: Historical navigation
+
+- **WHEN** a forward or backward request searches for a match around a position at a fixed horizon
+- **THEN** it resumes strictly in that direction while nested queries still see the full applicable history
+
+#### Scenario: Incremental continuation
+
+- **WHEN** newly arrived candidates in (L,U] resume after C
+- **THEN** results ascend strictly after C through U and nested selections can still see events at or below L
+
+#### Scenario: Empty scope
+
+- **WHEN** a required bound is NULL or the bounds contradict
+- **THEN** no rows qualify
+
+#### Scenario: Empty database and retained gaps
+
+- **WHEN** H is zero or a stored historical position has since expired
+- **THEN** a zero horizon returns no events and a later page uses a strict ID comparison without assuming consecutive IDs
+
+### Requirement: SQLite expressions
+
+SQLite SHALL preserve adjacent chain comparisons, three-valued predicates, signed integer temporal precision, real division and ascending severity. Reject silent representation changes. Use binary equality and ordering, literal substring matching, case-sensitive patterns and explicit lengths.
+
+#### Scenario: Checked arithmetic
+
+- **WHEN** an integer temporal result overflows or division uses zero
+- **THEN** the result is NULL
+
+#### Scenario: Text with zeros
+
+- **WHEN** text contains an embedded zero followed by a percent sign
+- **THEN** literal matching can find the percent sign independently of wildcard matching
+
+#### Scenario: UTF-8 positions
+
+- **WHEN** substring starts at position three in text containing an ASCII letter, a zero byte, a two-byte UTF-8 character and two ASCII characters
+- **THEN** the third character is the entire two-byte character and the length of the text is five
+
+#### Scenario: Negative operands
+
+- **WHEN** an integer is divided by two and a negative integer is reduced modulo three
+- **THEN** division can return a fractional result and the remainder follows the sign of the dividend
+
+### Requirement: Explicit sequences
+
+SQLite SHALL keep fields of each collection aligned and consume membership candidates independently. Preserve list order and nested ordering with ascending ingestion ID as final tie-breaker. Apply nested limits before reductions. COUNT includes NULL positions. FIRST and LAST use sequence order. SINGLE returns NULL unless exactly one position exists. SUM, AVG and scalar extrema skip NULL and return NULL for no contributing values.
+
+#### Scenario: Tied keys
+
+- **WHEN** a nested query with tied sort keys is limited independently of the main query
+- **THEN** derived fields use the same selected events in deterministic order
+
+#### Scenario: Duplicate candidates
+
+- **WHEN** two elements compare equal
+- **THEN** membership finds the value, COUNT returns two and SINGLE returns NULL
+
+#### Scenario: Nullable positions
+
+- **WHEN** a nonempty list begins with NULL and ends with a present value
+- **THEN** FIRST returns NULL, LAST returns the present value and COUNT includes both positions
+
+#### Scenario: Empty membership
+
+- **WHEN** a NULL probe is compared against an empty candidate set
+- **THEN** IN returns false and NOT IN returns true
