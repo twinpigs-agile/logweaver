@@ -130,6 +130,102 @@ namespace logweaver::impl::query {
             }
         };
 
+        TEST_F(WeaveQLExecution, W43_E_OriginsCannotCrossDatabaseInstances)
+        {
+            append(1);
+            append(2);
+            auto db = reader();
+            QueryExecutor& executor = db;
+            const auto state = executor.database_state();
+            EXPECT_EQ(state, daemon::SQLiteDatabase{directory}.database_state());
+            idle(db);
+            const auto first = pull(db, all, InitialRequest{1});
+            ASSERT_TRUE(first.next);
+            const auto origin = first.start.origin;
+            EXPECT_EQ(origin.database_id, state.database_id);
+            EXPECT_EQ(origin.history, state.last_ingestion_id);
+            EXPECT_EQ(first.next->origin.database_id, origin.database_id);
+
+            const auto folder = directory / "independent";
+            daemon::SQLiteDatabase{folder};
+            const auto path = folder / "logweaver.db";
+            daemon::Sql(path).exec("UPDATE database_state SET last_ingestion_id=2");
+            SQLiteQueryExecutor other(path);
+            ASSERT_NE(other.database_state().database_id, origin.database_id);
+            const auto nav = analyze_navigation("time >= @1970-01-01T00:00Z", "severity >= @info");
+            for (const QueryRequest& request : std::array<QueryRequest, 4>{
+                     first.start, *first.next, HistoryRequest{origin, 1, 1}, IncrementRequest{origin, 1, 2}}) {
+                expect_error(Error::database_mismatch, [&] { (void)other.execute(all, request); });
+                expect_error(Error::database_mismatch, [&] { (void)other.execute(nav, request); });
+                idle(other);
+            }
+
+            append(5);
+            auto reopened = reader();
+            EXPECT_EQ(ids(pull(reopened, all, *first.next)), Ids{2});
+            const auto next = pull(reopened, all, IncrementRequest{origin, 1, 2});
+            EXPECT_EQ(ids(next), Ids{5});
+            EXPECT_EQ(next.start.origin.database_id, state.database_id);
+            EXPECT_EQ(next.start.origin.history, 2);
+            EXPECT_EQ(reopened.database_state(), (DatabaseState{state.database_id, 5}));
+            EXPECT_EQ(ids(pull(reopened, nav, HistoryRequest{origin, 1, 1})), Ids{2});
+        }
+
+        TEST_F(WeaveQLExecution, W43_E_ReplacementAndMalformedState)
+        {
+            append(1);
+            const auto start = [&] {
+                auto db = reader();
+                return pull(db, all, InitialRequest{1}).start;
+            }();
+            fs::rename(file, directory / "old.db");
+            daemon::SQLiteDatabase{directory};
+            append(1);
+            {
+                auto db = reader();
+                expect_error(Error::database_mismatch, [&] { (void)db.execute(all, start); });
+                idle(db);
+            }
+            write("UPDATE database_state SET database_id=zeroblob(16)");
+            expect_error(Error::incompatible_schema, [&] { (void)reader(); });
+        }
+
+        TEST_F(WeaveQLExecution, W43_D_BackwardSeekKeepsNestedHorizon)
+        {
+            append(2, 10 * hour, 2);
+            append(5, 9 * hour, 3);
+            append(7, 11 * hour, 4);
+            append(9, 9 * hour - 1, 2);
+            write("UPDATE events SET utc_offset_minutes=60");
+            auto db = reader();
+            const auto input = analyze_text(
+                "LET $errors = { severity >= @error }; "
+                "@1970-01-01T09:00Z <= time AND time < @1970-01-01T12:00Z "
+                "AND @10:00 <= local_time < @12:00 AND pid IN $errors.pid");
+            // The only nested match is above P, outside the outer local-time filter.
+            const auto a = pull(db, input, InitialRequest{1, desc});
+            EXPECT_EQ(ids(a), Ids{5});
+            ASSERT_TRUE(a.next);
+            EXPECT_EQ(ids(pull(db, input, *a.next)), Ids{2});
+            EXPECT_TRUE(ids(pull(db, input, HistoryRequest{a.start.origin, 3, 0, desc})).empty());
+            EXPECT_EQ(ids(pull(db, input, InitialRequest{3})), (Ids{2, 5}));
+        }
+
+        TEST_F(WeaveQLExecution, W43_H_CoverageAndSourceIdentity)
+        {
+            write("WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<2048) "
+                  "INSERT INTO events SELECT zeroblob(16),i,0,0,0,0,0,i,'h','a',1,2,i%8,'t','m','',"
+                  "X'',NULL,i FROM seq; UPDATE database_state SET last_ingestion_id=2048");
+            daemon::Sql sql(file);
+            const auto plan = sql.plan("SELECT ingestion_id FROM events WHERE ingestion_id>? AND ingestion_id<=? "
+                                       "AND utc_ns>=? AND severity>=? ORDER BY ingestion_id LIMIT ?");
+            EXPECT_NE(plan.find("SEARCH"), plan.npos) << plan;
+            EXPECT_NE(plan.find("COVERING INDEX events_cover"), plan.npos) << plan;
+            EXPECT_EQ(plan.find("TEMP B-TREE"), plan.npos) << plan;
+            const auto lookup = sql.plan("SELECT record_crc FROM events WHERE storage_id=? AND counter=?");
+            EXPECT_NE(lookup.find("events_identity"), lookup.npos) << lookup;
+        }
+
         TEST_F(WeaveQLExecution, W42_A_C_SparsePages)
         {
             for (const auto id : {100,105,108,109,120,180})
@@ -273,7 +369,7 @@ namespace logweaver::impl::query {
             sqlite3_trace_v2(raw,0,nullptr,nullptr);
             const auto plan = daemon::Sql(file).plan(layout::event_lookup(17).c_str());
             RecordProperty("group_plan",plan);
-            EXPECT_NE(plan.find("events_ingestion_id"),plan.npos);
+            EXPECT_NE(plan.find("INTEGER PRIMARY KEY"),plan.npos);
             EXPECT_EQ(plan.find("SCAN m "),plan.npos);
         }
 
@@ -572,7 +668,7 @@ namespace logweaver::impl::query {
             idle(db);
             const auto plan = daemon::Sql(file).plan(layout::event_lookup(1).c_str());
             RecordProperty("event_lookup", plan);
-            EXPECT_NE(plan.find("events_ingestion_id"), plan.npos);
+            EXPECT_NE(plan.find("INTEGER PRIMARY KEY"), plan.npos);
         }
 
         TEST_F(WeaveQLExecution, H_RangesAndMetadata)
@@ -608,7 +704,7 @@ namespace logweaver::impl::query {
             idle(db);
             const auto plan = daemon::Sql(file).plan(layout::attachment_lookup);
             RecordProperty("attachment_lookup", plan);
-            EXPECT_NE(plan.find("events_ingestion_id"), plan.npos);
+            EXPECT_NE(plan.find("INTEGER PRIMARY KEY"), plan.npos);
         }
 
         TEST_F(WeaveQLExecution, H_ReassembleAndRetain)
@@ -766,7 +862,7 @@ namespace logweaver::impl::query {
             ASSERT_FALSE(original.empty());
             expect_error(Error::incompatible_schema, [&] { (void)reader(); });
             EXPECT_EQ(bytes(), original);
-            write("PRAGMA user_version=4; DROP INDEX events_ingestion_id");
+            write("PRAGMA user_version=5; DROP INDEX events_cover");
             expect_error(Error::incompatible_schema, [&] { (void)reader(); });
         }
 

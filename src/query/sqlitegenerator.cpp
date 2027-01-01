@@ -223,7 +223,7 @@ namespace logweaver::impl::query {
             std::optional<std::int64_t> constant_day(const Expr&) const;
             std::string threshold(std::int64_t, bool lower);
             std::string date_edge(Opcode, const Expr&, const Expr&, const Row&);
-            std::string scope(const std::string& event);
+            std::string scope(const std::string& event, const std::string& upper);
             const Expr& binding(BindingRef) const;
             const Expr& resolve(const Expr&) const;
             Cell shared_scalar(const Expr&);
@@ -444,9 +444,9 @@ namespace logweaver::impl::query {
             return "(" + test(lower, lower != inclusive) + ")";
         }
 
-        std::string Compiler::scope(const std::string& event)
+        std::string Compiler::scope(const std::string& event, const std::string& upper)
         {
-            std::string sql = event + ".ingestion_id <= " + horizon_;
+            std::string sql = event + ".ingestion_id <= " + upper;
             for (const auto& bound : bounds_)
                 sql += " AND " + event + ".utc_ns " + bound;
             for (const auto& bound : date_bounds_)
@@ -544,9 +544,14 @@ namespace logweaver::impl::query {
             };
             collect(program_.time_scope.lower, ">");
             collect(program_.time_scope.upper, "<");
-            std::string sql = "SELECT m.ingestion_id FROM events AS m WHERE " + scope("m");
-            if (position)
-                sql += std::string(" AND m.ingestion_id ") + (descending ? "< " : "> ") + parameter(*position);
+            // Two upper bounds can make SQLite restart every backward
+            // page at H. P is in [0,H], so P-1 is representable even at
+            // zero. Keep H unchanged for all nested event sources.
+            const auto upper = descending && position
+                ? "min(" + horizon_ + ", " + parameter(*position) + " - 1)" : horizon_;
+            std::string sql = "SELECT m.ingestion_id FROM events AS m WHERE " + scope("m", upper);
+            if (position && !descending)
+                sql += " AND m.ingestion_id > " + parameter(*position);
             for (const auto* predicate : {program_.query.predicate.get(), navigation}) {
                 if (!predicate)
                     continue;
@@ -606,7 +611,7 @@ namespace logweaver::impl::query {
             }
             ordering.push_back({"ingestion_id"});
             auto& sql = input.suffix;
-            sql = " FROM events AS " + event + " WHERE " + scope(event);
+            sql = " FROM events AS " + event + " WHERE " + scope(event, horizon_);
             if (q.predicate)
                 sql += " AND (" + scalar(value(*q.predicate, {event})) + ")";
             // Only a logical limit needs ordering before field derivation.

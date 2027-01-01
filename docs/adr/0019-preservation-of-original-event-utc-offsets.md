@@ -2,6 +2,7 @@
 
 - **Date** 2027-01-01
 - **Status** Accepted
+- **Superseded by** [ADR 0021](0021-sqlite-event-layout.md) in part, for the SQLite version only.
 
 ## Context
 

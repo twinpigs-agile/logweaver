@@ -13,10 +13,10 @@ namespace logweaver::impl::daemon::sqlite {
         SQLiteError(int code, const std::string& message) : DatabaseError(message), code(code) {}
     };
 
-    inline constexpr auto read_watermark = "SELECT last_ingestion_id FROM database_state WHERE id=1";
+    inline constexpr auto select_state = "SELECT database_id, last_ingestion_id FROM database_state WHERE id=1";
 
     // With create=false an uninitialized file returns false. Only the
     // collector may retry with create=true under writer ownership.
-    bool check_schema(sqlite3* db, bool create);
+    bool check_schema(sqlite3* db, bool create, Uuid* database_id = nullptr);
 
 } // namespace logweaver::impl::daemon::sqlite

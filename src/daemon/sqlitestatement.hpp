@@ -7,7 +7,6 @@
 #include <sqlite3.h>
 
 #include <array>
-#include <cstring>
 #include <limits>
 #include <string_view>
 
@@ -15,11 +14,6 @@
 namespace logweaver::impl::daemon::sqlite {
 
     using Statement = std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)>;
-
-    struct EventKey {
-        std::array<std::byte, 16> storage_id;
-        counter_t counter;
-    };
 
     inline void check(sqlite3* db, int code)
     {
@@ -61,19 +55,6 @@ namespace logweaver::impl::daemon::sqlite {
                 bytes[15 - i] = static_cast<unsigned char>(id.low >> (8 * i));
             }
             check(db_, sqlite3_bind_blob(stmt_, 1, bytes.data(), 16, SQLITE_TRANSIENT));
-        }
-
-        void read_key(EventKey& key) const
-        {
-            // Preserve the UUID's serialized byte order across SELECT and DELETE.
-            if (sqlite3_column_type(stmt_, 0) != SQLITE_BLOB ||
-                sqlite3_column_bytes(stmt_, 0) != static_cast<int>(key.storage_id.size()))
-                throw ConsistencyError("Invalid SQLite storage UUID");
-            const auto* bytes = sqlite3_column_blob(stmt_, 0);
-            if (!bytes)
-                throw DatabaseError("Cannot read SQLite storage UUID");
-            std::memcpy(key.storage_id.data(), bytes, key.storage_id.size());
-            key.counter = counter(1);
         }
 
         void null(int index) const
@@ -157,6 +138,34 @@ namespace logweaver::impl::daemon::sqlite {
         sqlite3_stmt* stmt_;
         sqlite3* db_;
     };
+
+    inline Uuid decode_uuid(const unsigned char* bytes)
+    {
+        Uuid id;
+        for (int i = 0; i < 8; ++i) {
+            id.high = (id.high << 8) | bytes[i];
+            id.low = (id.low << 8) | bytes[i + 8];
+        }
+        return id;
+    }
+
+    inline DatabaseState read_state(const Statement& statement)
+    {
+        Execution row(statement);
+        auto* stmt = statement.get();
+        if (!row.next())
+            throw DatabaseError("Missing or inconsistent SQLite database state");
+        if (sqlite3_column_type(stmt, 0) != SQLITE_BLOB || sqlite3_column_bytes(stmt, 0) != 16)
+            throw DatabaseError("Missing or invalid SQLite database UUID");
+        const auto* bytes = static_cast<const unsigned char*>(sqlite3_column_blob(stmt, 0));
+        // Both platform providers generate version 4 with the RFC variant.
+        if (!bytes || (bytes[6] & 0xf0) != 0x40 || (bytes[8] & 0xc0) != 0x80)
+            throw DatabaseError("Invalid SQLite database UUID");
+        const auto watermark = row.integer(1);
+        if (watermark < 0)
+            throw DatabaseError("Invalid SQLite ingestion watermark");
+        return {decode_uuid(bytes), watermark};
+    }
 
     class Transaction {
     public:

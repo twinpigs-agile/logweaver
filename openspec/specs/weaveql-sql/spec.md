@@ -42,7 +42,12 @@ A connection-free virtual generator SHALL accept an analyzed program or search w
 
 ### Requirement: Main and nested visibility
 
-All event sources SHALL apply every symbolic TimeScope constraint and the supplied upper ingestion watermark. Preserve the complete primary predicate, strict endpoints and a single NOW. Navigation, page limits and start positions apply only to the main result.
+All event sources SHALL apply every symbolic TimeScope constraint and the supplied upper ingestion watermark. Preserve the complete primary predicate, strict endpoints and a single NOW. Navigation, page limits and start positions apply only to the main result. For descending history SQLite SHALL combine the validated strict position and horizon into a single outer upper bound. Nested sources retain the full horizon.
+
+#### Scenario: Backward seek with nested membership
+
+- **WHEN** descending from position P at or below H while a nested result depends on an event above P
+- **THEN** the outer search visits only IDs below P while the nested result can still use every eligible ID through H, and P zero yields no outer rows
 
 #### Scenario: Historical navigation
 

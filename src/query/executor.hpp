@@ -3,6 +3,7 @@
 #pragma once
 
 #include "sql.hpp"
+#include "../databasestate.hpp"
 
 #include <span>
 
@@ -73,6 +74,7 @@ namespace logweaver::impl::query {
     struct QueryOrigin {
         QueryContext clock;
         std::int64_t history;
+        Uuid database_id;
         Parameters parameters{};
     };
 
@@ -138,7 +140,7 @@ namespace logweaver::impl::query {
     };
 
     enum class ExecutionErrorCode {
-        invalid_request, request_limit, invalid_continuation, invalid_limits, invalid_range, not_found,
+        database_mismatch, invalid_request, request_limit, invalid_continuation, invalid_limits, invalid_range, not_found,
         unavailable, incompatible_schema, contention, generation, preparation, binding,
         evaluation, representation, resource, transaction
     };
@@ -155,6 +157,7 @@ namespace logweaver::impl::query {
     class QueryExecutor {
     public:
         virtual ~QueryExecutor() = default;
+        [[nodiscard]] virtual DatabaseState database_state() = 0;
         [[nodiscard]] virtual QueryChunk execute(const AnalyzedProgram&, const QueryRequest&) = 0;
         [[nodiscard]] virtual QueryChunk execute(const AnalyzedSearch&, const QueryRequest&) = 0;
         [[nodiscard]] virtual EventBatch get_events(std::span<const IngestionId> ids) = 0;

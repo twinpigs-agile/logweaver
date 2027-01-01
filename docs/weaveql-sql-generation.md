@@ -343,7 +343,15 @@ properties even when SQLite inlines a CTE or prunes unused columns.
 
 ## SQLite capabilities and errors
 
-Use the project's schema 4 SQLite configuration with STRICT tables
+The [SQLite v5 layout](sqlite-performance.md) supports ordered time and
+severity searches through `events_cover`. SQLite chooses the access path.
+The UTC index also carries the integer rowid. On backward continuation
+the outer upper bound is `min(H, P - 1)`. Since 0 ≤ P ≤ H, subtraction
+cannot underflow and the result is exactly the integer interval below P.
+A zero position yields no positive ID. Nested sources retain H, including
+matches above P. All shared bounds and original predicates remain in force.
+
+Use the project's schema 5 SQLite configuration with STRICT tables
 (SQLite 3.37 or later), CTEs, row values and core text functions. No
 optional SQLite math extension is required. The helpers in
 [sqlitefunctions.cpp](../src/query/sqlitefunctions.cpp) propagate NULL.

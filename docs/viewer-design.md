@@ -134,8 +134,7 @@ interval with no matches can advance L again.
 An event that occurred yesterday and arrived today is a new candidate.
 The time predicate still applies. The viewer decides how to label or display
 late arrivals. The original NOW and offset remain fixed across all intervals
-and retries. A fresh query samples a new time. Detection of database replacement
-and transport encoding remain open.
+and retries. A fresh query samples a new time. Preserve the database UUID on every resume. Transport encoding remains open.
 
 ## Search without losing context
 
@@ -169,11 +168,15 @@ choose a smaller range. Missing events can be removed from the index
 without rerunning the query or changing the watermark.
 
 Keep payloads in a separate bounded cache shared by tabs using the same
-database instance. Key entries by database instance and ingestion ID.
+database instance. Key entries by `(database_id, ingestion_id)`.
 Evicting a message leaves the ID index intact. Connection management
 must invalidate caches, indexes and continuations when a database is
 replaced or continuity cannot be established. A path alone cannot prove
-identity. This phase adds no persistent identifier.
+identity. On reconnect read both UUID and watermark. A different UUID
+requires a fresh selection. A rewind or known restore also requires
+invalidation. Backups can share the UUID even after independent writes,
+so a matching UUID cannot establish continuity alone. See
+[ADR 0022](adr/0022-persistent-database-identity.md).
 
 Each retrieved event carries its attachment format and length. Request
 content separately by ingestion ID and zero-based byte range. If retention

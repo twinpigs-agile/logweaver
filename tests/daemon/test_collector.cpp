@@ -106,7 +106,7 @@ namespace logweaver::impl::daemon {
             std::function<void()> on_read;
             std::function<void()> on_store;
 
-            ingestion_id_t last_ingestion_id() override { return committed.watermark; }
+            DatabaseState database_state() override { return {{1, 2}, committed.watermark}; }
 
             counter_t maximum_counter(Uuid id) override
             {

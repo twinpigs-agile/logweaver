@@ -20,6 +20,8 @@ namespace logweaver::impl::query {
         explicit SQLiteQueryExecutor(const std::filesystem::path& file, ChunkLimits limits = {}, Clock clock = {});
         ~SQLiteQueryExecutor() override;
 
+        [[nodiscard]] DatabaseState database_state() override;
+
         [[nodiscard]] QueryChunk execute(const AnalyzedProgram&, const QueryRequest&) override;
         [[nodiscard]] QueryChunk execute(const AnalyzedSearch&, const QueryRequest&) override;
         [[nodiscard]] EventBatch get_events(std::span<const IngestionId> ids) override;
@@ -30,6 +32,7 @@ namespace logweaver::impl::query {
         std::unique_ptr<sqlite3, int(*)(sqlite3*)> db_;
         ChunkLimits limits_;
         Clock clock_;
+        Uuid database_id_; // Immutable for this validated connection.
     };
 
 } // namespace logweaver::impl::query

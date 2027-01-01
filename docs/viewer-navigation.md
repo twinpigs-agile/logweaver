@@ -128,7 +128,7 @@ For example, after jumping from a failure to a different process, Back
 should put the original failure at its former on-screen position. The
 client keeps enough state to restore the view even after cache eviction.
 
-- The database history, primary query, original `$NOW`, bound inputs and fixed UTC offset in minutes.
+- The [database UUID](adr/0022-persistent-database-identity.md), continuous history, primary query, original `$NOW`, bound inputs and fixed UTC offset in minutes.
 - The original historical ingestion watermark and relevant retrieval position.
 - The selected event's original identity and its offset within the viewport.
 - The relevant navigation filter state, including the condition used for the jump.

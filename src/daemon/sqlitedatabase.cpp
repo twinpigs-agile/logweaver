@@ -25,7 +25,7 @@ namespace logweaver::impl::daemon {
         using Connection = std::unique_ptr<sqlite3, decltype(&sqlite3_close_v2)>;
         constexpr auto integer_max = std::numeric_limits<sqlite3_int64>::max();
 
-        using CleanupBatch = std::array<EventKey, 5000>;
+        using CleanupBatch = std::array<ingestion_id_t, 5000>;
 
         constexpr auto counter_floor = R"(
             SELECT MAX(value) FROM (
@@ -159,7 +159,7 @@ namespace logweaver::impl::daemon {
         Statement lookup;
         Statement insert;
         Statement advance;
-        Statement watermark;
+        Statement state;
         Statement publish;
         Statement select_keys{nullptr, sqlite3_finalize};
         Statement delete_event{nullptr, sqlite3_finalize};
@@ -174,7 +174,7 @@ namespace logweaver::impl::daemon {
               maximum(prepare(db.get(), counter_floor)),
               lookup(prepare(db.get(), "SELECT record_crc FROM events WHERE storage_id=? AND counter=?")),
               insert(prepare(db.get(), insert_event)), advance(prepare(db.get(), advance_checkpoint)),
-              watermark(prepare(db.get(), read_watermark)),
+              state(prepare(db.get(), select_state)),
               publish(prepare(db.get(), "UPDATE database_state SET last_ingestion_id=? WHERE id=1 AND last_ingestion_id=?"))
         {
             if (settings.retention_days) {
@@ -243,15 +243,9 @@ namespace logweaver::impl::daemon {
 
     SQLiteDatabase::~SQLiteDatabase() = default;
 
-    ingestion_id_t SQLiteDatabase::last_ingestion_id()
+    DatabaseState SQLiteDatabase::database_state()
     {
-        Execution query(impl_->watermark);
-        if (!query.next())
-            throw DatabaseError("Missing SQLite ingestion watermark");
-        const auto value = query.integer(0);
-        if (value < 0)
-            throw DatabaseError("Invalid SQLite ingestion watermark");
-        return value;
+        return read_state(impl_->state);
     }
 
     Checkpoint SQLiteDatabase::checkpoint(Uuid id, std::size_t ring)
@@ -395,13 +389,12 @@ namespace logweaver::impl::daemon {
             query.number(1, cutoff);
             query.number(2, batch.size());
             while (count < batch.size() && query.next())
-                query.read_key(batch[count++]);
+                batch[count++] = query.integer(0);
         }
 
         for (std::size_t i = 0; i < count; ++i) {
             Execution remove(impl_->delete_event);
-            remove.blob(1, batch[i].storage_id);
-            remove.number(2, batch[i].counter);
+            remove.number(1, batch[i]);
             remove.run();
             if (sqlite3_changes(impl_->db.get()) != 1)
                 throw DatabaseError("SQLite retention delete failed");

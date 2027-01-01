@@ -100,13 +100,9 @@ namespace logweaver::impl::query {
             return sqlite3_column_int64(row, index);
         }
 
-        std::int64_t watermark(sqlite3* db)
+        DatabaseState state(sqlite3* db)
         {
-            const auto stmt = prepare(db, daemon::sqlite::read_watermark);
-            require(step(stmt.get()), "Missing database watermark");
-            const auto value = integer(stmt.get(), 0);
-            require(value >= 0, "Negative database watermark");
-            return value;
+            return daemon::sqlite::read_state(prepare(db, daemon::sqlite::select_state));
         }
 
         Timestamp now()
@@ -115,20 +111,25 @@ namespace logweaver::impl::query {
             return {duration_cast<nanoseconds>(system_clock::now().time_since_epoch()).count()};
         }
 
-        Continuation resolve(sqlite3* db, const QueryRequest& request, const SQLiteQueryExecutor::Clock& clock)
+        Continuation resolve(sqlite3* db, Uuid id, const QueryRequest& request, const SQLiteQueryExecutor::Clock& clock)
         {
             return std::visit([&]<class T>(const T& r) -> Continuation {
+                if constexpr (!std::is_same_v<T, InitialRequest>) {
+                    if (r.origin.database_id != id)
+                        throw ExecutionError(Error::database_mismatch, "Query origin belongs to another database");
+                }
                 if (!r.page_size)
                     throw ExecutionError(Error::invalid_request, "Page size must be positive");
                 if constexpr (std::is_same_v<T, InitialRequest>) {
-                    const auto h = watermark(db);
-                    return {{QueryContext{clock ? clock() : now(), r.utc_offset_minutes}, h, r.parameters}, r.page_size, r.page_size,
+                    const auto [database_id, h] = state(db);
+                    return {{QueryContext{clock ? clock() : now(), r.utc_offset_minutes}, h, database_id, r.parameters},
+                            r.page_size, r.page_size,
                             HistoricalPage{h, {}, r.direction}};
                 } else if constexpr (std::is_same_v<T, HistoryRequest>) {
                     return {r.origin, r.page_size, r.page_size,
                             HistoricalPage{r.origin.history, r.position, r.direction}};
                 } else if constexpr (std::is_same_v<T, IncrementRequest>) {
-                    return {r.origin, r.page_size, r.page_size, IncrementalPage{r.acknowledged, watermark(db)}};
+                    return {r.origin, r.page_size, r.page_size, IncrementalPage{r.acknowledged, state(db).last_ingestion_id}};
                 } else {
                     return r;
                 }
@@ -194,11 +195,7 @@ namespace logweaver::impl::query {
             const auto* uuid = static_cast<const unsigned char*>(sqlite3_column_blob(row, key));
             if (!uuid)
                 throw ExecutionError(Error::resource, "Cannot read storage UUID");
-            Uuid storage;
-            for (int i = 0; i < 8; ++i) {
-                storage.high = (storage.high << 8) | uuid[i];
-                storage.low = (storage.low << 8) | uuid[i + 8];
-            }
+            const auto storage = daemon::sqlite::decode_uuid(uuid);
             return {id, storage, number(Field::counter), static_cast<std::uint32_t>(crc), number(Field::ring),
                     Timestamp{number(Field::received_ns)}, Timestamp{number(Field::time_base)},
                     Duration{number(Field::monotonic_ns)}, Timestamp{number(Field::time)},
@@ -223,11 +220,11 @@ namespace logweaver::impl::query {
                 std::get<IncrementalPage>(next.page).continuation = chunk.last_id();
         }
 
-        QueryChunk retrieve(sqlite3* db, const auto& input, const QueryRequest& request,
+        QueryChunk retrieve(sqlite3* db, Uuid database_id, const auto& input, const QueryRequest& request,
                             const SQLiteQueryExecutor::Clock& clock, ChunkLimits limits)
         {
             return read(db, [&] {
-                QueryChunk chunk{resolve(db, request, clock)};
+                QueryChunk chunk{resolve(db, database_id, request, clock)};
                 const auto page = delivery(chunk.start, limits);
                 const auto query = SQLiteGenerator{}.generate(input, chunk.start.origin.clock, page);
                 const auto stmt = prepare(db, query.sql.c_str());
@@ -280,7 +277,7 @@ namespace logweaver::impl::query {
                                             SQLITE_OPEN_READONLY, nullptr);
             db_.reset(db);
             check(db, rc, Error::unavailable);
-            if (!daemon::sqlite::check_schema(db, false))
+            if (!daemon::sqlite::check_schema(db, false, &database_id_))
                 throw ExecutionError(Error::incompatible_schema, "Uninitialized database");
             check(db, register_sqlite_functions(db), Error::preparation);
         }, Error::incompatible_schema);
@@ -288,14 +285,19 @@ namespace logweaver::impl::query {
 
     SQLiteQueryExecutor::~SQLiteQueryExecutor() = default;
 
+    DatabaseState SQLiteQueryExecutor::database_state()
+    {
+        return read(db_.get(), [&] { return state(db_.get()); });
+    }
+
     QueryChunk SQLiteQueryExecutor::execute(const AnalyzedProgram& program, const QueryRequest& request)
     {
-        return retrieve(db_.get(), program, request, clock_, limits_);
+        return retrieve(db_.get(), database_id_, program, request, clock_, limits_);
     }
 
     QueryChunk SQLiteQueryExecutor::execute(const AnalyzedSearch& search, const QueryRequest& request)
     {
-        return retrieve(db_.get(), search, request, clock_, limits_);
+        return retrieve(db_.get(), database_id_, search, request, clock_, limits_);
     }
 
     EventBatch SQLiteQueryExecutor::get_events(std::span<const IngestionId> ids)

@@ -157,7 +157,7 @@ The internal database API SHALL expose last_ingestion_id from a singleton indepe
 #### Scenario: Indexed interval
 
 - **WHEN** a reader selects ingestion_id greater than a lower bound and at most an upper bound
-- **THEN** the unique events_ingestion_id index supports retrieving exactly the surviving rows in that interval regardless of timestamps
+- **THEN** the integer primary key supports retrieving exactly the surviving rows in that interval regardless of timestamps
 
 #### Scenario: Strict page boundaries
 
@@ -171,11 +171,11 @@ The internal database API SHALL expose last_ingestion_id from a singleton indepe
 
 ### Requirement: Formatting-independent schema compatibility
 
-SQLite SHALL compare definitions by token for the current version 4 events and database_state tables. Ignore spacing, line breaks, indentation, keyword case, comments outside literals and one optional final semicolon on either side. Preserve token boundaries, operators, values, quoted strings and required constraints. Ordinary reopen SHALL use a read transaction without trial writes or migration.
+SQLite SHALL compare definitions by token for the current version 5 events and database_state tables. Ignore spacing, line breaks, indentation, keyword case, comments outside literals and one optional final semicolon on either side. Preserve token boundaries, operators, values, quoted strings and required constraints. Ordinary reopen SHALL use a read transaction without trial writes or migration.
 
 #### Scenario: Existing database across formatting changes
 
-- **WHEN** the stored version 4 definitions and the application's expected definitions differ only in formatting
+- **WHEN** the stored version 5 definitions and the application's expected definitions differ only in formatting
 - **THEN** reopening preserves the version, historical rows, identities, CRCs, payloads, ingestion assignments, checkpoints and watermark, and allocation continues with the next number
 
 #### Scenario: State table constraints
@@ -185,18 +185,18 @@ SQLite SHALL compare definitions by token for the current version 4 events and d
 
 #### Scenario: Ingestion constraints
 
-- **WHEN** the event identifier allows zero, NULL, a default or a different type, or its index is missing, partial, non-unique or on the wrong columns
-- **THEN** version 4 validation rejects the database even if current row values look valid
+- **WHEN** the event definition permits stored zero or NULL identifiers, declares a default or a different type, or lacks the declared integer primary key
+- **THEN** version 5 validation rejects the database even if current row values look valid
 
 #### Scenario: Insertion guard
 
-- **WHEN** the version 4 events definition omits or weakens the severity range check
+- **WHEN** the version 5 events definition omits or weakens the severity range check
 - **THEN** opening fails with a database error even if all current severities are in range
 
 #### Scenario: Concurrent reopen
 
 - **WHEN** a writer holds a reserved SQLite writer slot in WAL mode
-- **THEN** schema validation can read the committed version 4 view without reserving that slot
+- **THEN** schema validation can read the committed version 5 view without reserving that slot
 
 #### Scenario: Optional final terminator
 
@@ -215,21 +215,21 @@ SQLite SHALL compare definitions by token for the current version 4 events and d
 
 ### Requirement: Current schema initialization and reopening
 
-SQLite SHALL initialize only an empty database with user_version 0 and no schema objects. Under writer ownership it SHALL recheck the schema and directly publish user_version 4 with the current STRICT tables in one transaction. Require integer severity from trace 0 through system 7. Existing databases MUST have the current version, layout and consistent watermark. Reject incompatible files without conversion, replacement or modification.
+SQLite SHALL initialize only an empty database with user_version 0 and no schema objects. Under writer ownership it SHALL recheck the schema and directly publish user_version 5 with the current STRICT tables in one transaction. Require integer severity from trace 0 through system 7. Existing databases MUST have the current version, layout and consistent watermark. Reject incompatible files without conversion, replacement or modification.
 
 #### Scenario: First open
 
 - **WHEN** a new database opens
-- **THEN** it has version 4, empty WITHOUT ROWID events and checkpoints, original identity, the UTC index, positive non-null integer ingestion_id with a unique index and a singleton database_state.last_ingestion_id initially zero
+- **THEN** it has version 5, empty rowid events and WITHOUT ROWID checkpoints, a unique source identity, UTC and covering indexes, positive non-null ingestion_id INTEGER PRIMARY KEY and a singleton database_state.last_ingestion_id initially zero
 
 #### Scenario: Superseded or future layout
 
-- **WHEN** a nonempty unversioned database, a version 1, 2 or 3 database, a newer version or a conflicting version 4 layout opens
+- **WHEN** a nonempty unversioned database, a version 1, 2, 3 or 4 database, a newer version or a conflicting version 5 layout opens
 - **THEN** opening returns a database error with the file intact, without assigning identifiers or translating levels
 
 #### Scenario: Existing watermark
 
-- **WHEN** version 4 reopens after some or all rows expire
+- **WHEN** version 5 reopens after some or all rows expire
 - **THEN** surviving events, identifiers, levels, checkpoints and previous watermark persist and missing or inconsistent state causes an error
 
 #### Scenario: Numeric severity order
@@ -239,16 +239,16 @@ SQLite SHALL initialize only an empty database with user_version 0 and no schema
 
 ### Requirement: Effective range indexes
 
-Schema 3 SHALL require two non-partial indexes on events, unique events_ingestion_id on ingestion_id and non-unique events_utc_ns on utc_ns. Each MUST have exactly one ordinary key column with effective BINARY collation. Ignore auxiliary columns, ordering direction, formatting and whether BINARY is explicit. A mismatch SHALL raise a database error without changing the file.
+Schema 5 SHALL require three non-partial indexes on events, unique events_identity(storage_id, counter), non-unique events_utc_ns(utc_ns) and non-unique events_cover(ingestion_id, utc_ns, severity). Each MUST have exactly the listed ordinary key columns in order with effective BINARY collation. Ignore auxiliary columns, ordering direction, formatting and whether BINARY is explicit. A mismatch SHALL raise a database error without changing the file.
 
 #### Scenario: Equivalent traversal
 
 - **WHEN** a current database uses implicit or explicit BINARY in either direction and SQLite includes auxiliary primary key columns
-- **THEN** reopening accepts both indexes and ordinary ordered ingestion and UTC intervals support indexed range searches including limited pages
+- **THEN** reopening accepts all required indexes and ordinary ordered ingestion and UTC intervals support indexed range searches including limited pages
 
 #### Scenario: Incompatible keys
 
-- **WHEN** either index is missing, partial, has wrong uniqueness, uses an expression, the wrong column, extra keys, NOCASE or RTRIM
+- **WHEN** any required index is missing, partial, has wrong uniqueness, uses an expression, the wrong column, extra keys, NOCASE or RTRIM
 - **THEN** reopening rejects the database with its original schema and contents intact
 
 ### Requirement: Original offset constraint
@@ -259,3 +259,22 @@ The nullable INTEGER utc_offset_minutes column SHALL enforce the inclusive range
 
 - **WHEN** one UTC and one unknown source are persisted
 - **THEN** the first row stores zero and the second SQL NULL
+
+### Requirement: Explicit event keys and persistent instance identity
+
+SQLite SHALL explicitly assign ingestion_id from the transactional watermark, never from automatic rowid allocation. Generate one platform UUID in the creation transaction and store database_id as a non-null 16-byte big-endian BLOB in database_state. Require the platform UUID version and variant, return it together with the committed watermark and preserve it across writes, maintenance and reopen.
+
+#### Scenario: Retention to zero
+
+- **WHEN** all events expire and a new event arrives after restart
+- **THEN** the UUID is unchanged and the new key exceeds the old watermark
+
+#### Scenario: Copy and replacement
+
+- **WHEN** a closed database is copied and a fresh one is created at its previous path
+- **THEN** the copy keeps the old UUID and the fresh instance has a different UUID
+
+#### Scenario: Invalid identifier
+
+- **WHEN** the singleton is missing, its UUID representation is invalid or its watermark trails a stored ID
+- **THEN** both writer and reader reject the file without repair

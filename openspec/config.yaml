@@ -9,7 +9,7 @@ context: |
   Before the first stable release, support only current persistent formats (ADR 0010).
   Windows, Linux and macOS use native primitives in src/platform and native daemon hosts.
   The C ABI and C++ client use no database or third-party runtime. Keep normal writes and
-  ring operations allocation-free. The daemon collects snapshots into SQLite v4. WeaveQL
+  ring operations allocation-free. The daemon collects snapshots into SQLite v5. WeaveQL
   provides textual queries, typed parameters, IR, static analysis, connection-free SQL
   generation and local SQLite retrieval.
   Build with CMake, Conan and Ninja. Use GoogleTest via CTest, including fault injection

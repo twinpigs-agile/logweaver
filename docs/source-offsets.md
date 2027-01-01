@@ -1,7 +1,7 @@
 # Original event UTC offsets
 
 [ADR 0019](adr/0019-preservation-of-original-event-utc-offsets.md) adds source clock metadata to the pre-release
-formats. Use fresh storage v8 and SQLite v4 together. There is no conversion.
+formats. Use fresh storage v8 and [SQLite v5](adr/0021-sqlite-event-layout.md) together. There is no conversion.
 Keep older stores separately with their matching binaries.
 
 ## Four distinct coordinates

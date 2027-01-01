@@ -122,6 +122,60 @@ namespace logweaver::impl::daemon {
     }
 
 
+    TEST_F(SQLiteTest, W43_AB_CreationCopyRetentionAndReplacement)
+    {
+        DatabaseState saved;
+        {
+            SQLiteDatabase db(directory, {.retention_days = 1});
+            const auto initial = db.database_state();
+            EXPECT_EQ(initial.last_ingestion_id, 0);
+            EXPECT_EQ(initial.database_id.high & 0xf000, 0x4000u);
+            EXPECT_EQ(initial.database_id.low >> 62, 2u);
+            db.store(id, 0, snapshot({{}, {}}));
+            EXPECT_FALSE(db.maintain());
+            EXPECT_TRUE(Sql(path).counters().empty());
+            saved = db.database_state();
+            EXPECT_EQ(saved, (DatabaseState{initial.database_id, 2}));
+        }
+        const auto backup = root / "backup";
+        ASSERT_TRUE(fs::create_directory(backup));
+        ASSERT_TRUE(fs::copy_file(path, backup / "logweaver.db"));
+        {
+            SQLiteDatabase reopened(directory);
+            EXPECT_EQ(reopened.database_state(), saved);
+            reopened.store(id, 0, snapshot({{}}, 2));
+            EXPECT_EQ(Sql(path).integer("SELECT ingestion_id FROM events"), 3);
+            EXPECT_EQ(reopened.database_state(), (DatabaseState{saved.database_id, 3}));
+        }
+        EXPECT_EQ(SQLiteDatabase{backup}.database_state(), saved);
+        fs::rename(directory, root / "previous");
+        SQLiteDatabase replacement(directory);
+        EXPECT_NE(replacement.database_state().database_id, saved.database_id);
+        EXPECT_EQ(replacement.last_ingestion_id(), 0);
+    }
+
+
+    TEST_F(SQLiteTest, W43_G_InvalidInstanceIdentifiersAreRejectedWithoutRepair)
+    {
+        unsigned index{};
+        for (const auto* value : {"zeroblob(16)", "zeroblob(15)", "zeroblob(17)",
+                                  "X'00000000000040000000000000000000'", "X'00000000000010008000000000000000'"}) {
+            const auto folder = root / std::to_string(++index);
+            const auto file = folder / "logweaver.db";
+            SQLiteDatabase{folder};
+            {
+                Sql sql(file);
+                EXPECT_THROW(sql.exec("UPDATE database_state SET database_id=zeroblob(15)"), std::runtime_error);
+                sql.exec((std::string("PRAGMA ignore_check_constraints=ON; UPDATE database_state SET database_id=")
+                          + value).c_str());
+            }
+            const auto bytes = file_contents(file);
+            EXPECT_THROW((SQLiteDatabase{folder}), DatabaseError);
+            EXPECT_EQ(file_contents(file), bytes);
+        }
+    }
+
+
     TEST_F(SQLiteTest, EmptyDatabaseUsesWal)
     {
         SQLiteDatabase db(directory);
@@ -137,8 +191,12 @@ namespace logweaver::impl::daemon {
                   "checkpoints,database_state,events");
         EXPECT_EQ(db.last_ingestion_id(), 0);
         EXPECT_EQ(sql.integer("SELECT last_ingestion_id FROM database_state WHERE id=1"), 0);
-        EXPECT_EQ(sql.integer("PRAGMA user_version"), 4);
-        EXPECT_EQ(sql.scalar("SELECT name FROM pragma_index_info('events_ingestion_id')"), "ingestion_id");
+        EXPECT_EQ(sql.integer("PRAGMA user_version"), 5);
+        EXPECT_EQ(sql.integer("SELECT pk FROM pragma_table_xinfo('events') WHERE name='ingestion_id'"), 1);
+        EXPECT_EQ(sql.integer("SELECT wr FROM pragma_table_list WHERE name='events'"), 0);
+        EXPECT_EQ(sql.integer("SELECT count(*) FROM pragma_index_list('events')"), 3);
+        EXPECT_EQ(sql.integer("SELECT length(database_id) FROM database_state"), 16);
+        EXPECT_NE(db.database_state().database_id, Uuid{});
         EXPECT_FALSE(db.event_crc(id, 1));
         EXPECT_EQ(db.maximum_counter(id), 0u);
     }
@@ -195,7 +253,7 @@ namespace logweaver::impl::daemon {
         EXPECT_EQ(sql.scalar("SELECT group_concat(counter) FROM (SELECT counter FROM events "
                              "WHERE ingestion_id>1 AND ingestion_id<=4 ORDER BY ingestion_id)"), "6,7,3");
         const auto plan = sql.plan("SELECT message FROM events WHERE ingestion_id>?1 AND ingestion_id<=?2");
-        EXPECT_NE(plan.find("events_ingestion_id"), plan.npos) << plan;
+        EXPECT_TRUE(plan.find("INTEGER PRIMARY KEY") != plan.npos || plan.find("events_cover") != plan.npos) << plan;
     }
 
 
@@ -224,7 +282,7 @@ namespace logweaver::impl::daemon {
                   "91,93,94,1,3");
         for (const auto* query : {forward, backward}) {
             const auto plan = sql.plan(query);
-            EXPECT_NE(plan.find("events_ingestion_id"), plan.npos) << plan;
+            EXPECT_TRUE(plan.find("INTEGER PRIMARY KEY") != plan.npos || plan.find("events_cover") != plan.npos) << plan;
             EXPECT_EQ(plan.find("TEMP B-TREE"), plan.npos) << plan;
         }
     }
@@ -249,7 +307,7 @@ namespace logweaver::impl::daemon {
         EXPECT_EQ(sql.scalar(interval, {upper, db.last_ingestion_id(), 3}), "10");
         for (const auto* query : {history, interval}) {
             const auto plan = sql.plan(query);
-            EXPECT_NE(plan.find("events_ingestion_id"), plan.npos) << plan;
+            EXPECT_TRUE(plan.find("INTEGER PRIMARY KEY") != plan.npos || plan.find("events_cover") != plan.npos) << plan;
             EXPECT_EQ(plan.find("TEMP B-TREE"), plan.npos) << plan;
         }
     }
@@ -387,7 +445,7 @@ namespace logweaver::impl::daemon {
 
     TEST_F(SQLiteTest, UnsupportedAndIncompatibleFilesRemainByteIdentical)
     {
-        for (const int version : {0, 1, 2, 3, 4, 99}) {
+        for (const int version : {0, 1, 2, 3, 4, 5, 99}) {
             SCOPED_TRACE(version);
             const auto folder = root / std::to_string(version);
             const auto file = folder / "logweaver.db";
@@ -406,7 +464,7 @@ namespace logweaver::impl::daemon {
     }
 
 
-    TEST_F(SQLiteTest, CurrentSchemaRejectsUnnumberedDuplicateOrInvalidRows)
+    TEST_F(SQLiteTest, CurrentSchemaRejectsDuplicateOrInvalidKeys)
     {
         SQLiteDatabase db(directory);
         db.store(id, 0, snapshot({{}, {}}));
@@ -417,9 +475,9 @@ namespace logweaver::impl::daemon {
         EXPECT_THROW(sql.exec("UPDATE events SET severity=-1"), std::runtime_error);
         EXPECT_THROW(sql.exec(R"(
             INSERT INTO events(storage_id,counter,record_crc,ring,received_ns,time_base,monotonic_ns,
-                utc_ns,hostname,process,pid,tid,severity,tag,message,format,blob)
+                utc_ns,hostname,process,pid,tid,severity,tag,message,format,blob,ingestion_id)
             SELECT storage_id,3,record_crc,ring,received_ns,time_base,monotonic_ns,
-                utc_ns,hostname,process,pid,tid,severity,tag,message,format,blob FROM events WHERE counter=1
+                utc_ns,hostname,process,pid,tid,severity,tag,message,format,blob,-1 FROM events WHERE counter=1
         )"), std::runtime_error);
         EXPECT_EQ(db.last_ingestion_id(), 2);
         EXPECT_EQ(sql.counters(), "1,2");
@@ -437,14 +495,16 @@ namespace logweaver::impl::daemon {
         for (const bool explicit_binary : {false, true}) {
             SCOPED_TRACE(explicit_binary);
             if (explicit_binary) {
-                sql.exec("DROP INDEX events_ingestion_id; DROP INDEX events_utc_ns;"
-                         "CREATE UNIQUE INDEX events_ingestion_id ON events(ingestion_id COLLATE binary DESC);"
+                sql.exec("DROP INDEX events_identity; DROP INDEX events_cover; DROP INDEX events_utc_ns;"
+                         "CREATE UNIQUE INDEX events_identity ON events(storage_id COLLATE binary DESC,counter);"
+                         "CREATE INDEX events_cover ON events(ingestion_id DESC,utc_ns COLLATE BINARY,severity DESC);"
                          "CREATE INDEX events_utc_ns ON events ( utc_ns /* event */ COLLATE BINARY DESC )");
             }
             EXPECT_EQ(SQLiteDatabase{directory}.last_ingestion_id(), 5);
-            for (const auto* name : {"events_ingestion_id", "events_utc_ns"}) {
+            for (const auto* name : {"events_cover", "events_identity", "events_utc_ns"}) {
                 const auto info = std::string("SELECT count(*) FROM pragma_index_xinfo('") + name + "') WHERE ";
-                EXPECT_EQ(sql.integer((info + "[key]=1").c_str()), 1);
+                const int width = name == "events_cover"sv ? 3 : name == "events_identity"sv ? 2 : 1;
+                EXPECT_EQ(sql.integer((info + "[key]=1").c_str()), width);
                 EXPECT_GT(sql.integer((info + "[key]=0").c_str()), 0);
             }
 
@@ -460,9 +520,9 @@ namespace logweaver::impl::daemon {
                 EXPECT_EQ(plan.find("TEMP B-TREE"), plan.npos) << plan;
             };
             check_range("forward", "SELECT counter FROM events WHERE ingestion_id>1 AND ingestion_id<=4 "
-                                   "ORDER BY ingestion_id ASC LIMIT 2", "events_ingestion_id", "2,3");
+                                   "ORDER BY ingestion_id ASC LIMIT 2", "INTEGER PRIMARY KEY", "2,3");
             check_range("backward", "SELECT counter FROM events WHERE ingestion_id>1 AND ingestion_id<=4 "
-                                    "ORDER BY ingestion_id DESC LIMIT 2", "events_ingestion_id", "4,3");
+                                    "ORDER BY ingestion_id DESC LIMIT 2", "INTEGER PRIMARY KEY", "4,3");
             check_range("utc", "SELECT counter FROM events WHERE utc_ns>=20 AND utc_ns<50 ORDER BY utc_ns",
                         "events_utc_ns", "5,2,3");
             check_range("utc_reverse", "SELECT counter FROM events WHERE utc_ns>=20 AND utc_ns<50 "
@@ -474,9 +534,10 @@ namespace logweaver::impl::daemon {
     TEST_F(SQLiteTest, IncompatibleIndexKeysLeaveExistingDatabaseIntact)
     {
         unsigned number{};
-        for (const auto* column : {"ingestion_id", "utc_ns"}) {
-            const std::string key(column);
-            const auto index = "events_" + key;
+        for (const auto* column : {"identity", "cover", "utc_ns"}) {
+            const auto index = std::string("events_") + column;
+            const std::string key = column == "identity"sv ? "storage_id,counter" :
+                                    column == "cover"sv ? "ingestion_id,utc_ns,severity" : "utc_ns";
             for (const auto& replacement : {key + " COLLATE NOCASE", key + " COLLATE RTRIM", key + "+0",
                                             key + ", counter", key + ", (counter+1)", key + ", tag COLLATE NOCASE"}) {
                 SCOPED_TRACE(replacement);
@@ -486,7 +547,7 @@ namespace logweaver::impl::daemon {
                     SQLiteDatabase db(folder);
                     db.store(id, 0, snapshot({{.time_base = 42, .message = "original"}}));
                     Sql sql(file);
-                    const auto create = key == "ingestion_id" ? "CREATE UNIQUE INDEX " : "CREATE INDEX ";
+                    const auto create = column == "identity"sv ? "CREATE UNIQUE INDEX " : "CREATE INDEX ";
                     sql.exec(("DROP INDEX " + index + "; " + create + index + " ON events(" + replacement + ")").c_str());
                 }
                 const auto original = file_contents(file);
@@ -502,18 +563,22 @@ namespace logweaver::impl::daemon {
     {
         unsigned index{};
         for (const auto* change : {
-                "PRAGMA user_version=99", "PRAGMA user_version=0", "DROP INDEX events_ingestion_id",
+                "PRAGMA user_version=99", "PRAGMA user_version=0", "DROP INDEX events_cover",
                 "DROP INDEX events_utc_ns",
                 "DROP INDEX events_utc_ns; CREATE UNIQUE INDEX events_utc_ns ON events(utc_ns)",
                 "DROP INDEX events_utc_ns; CREATE INDEX events_utc_ns ON events(counter)",
                 "DROP INDEX events_utc_ns; CREATE INDEX events_utc_ns ON events(utc_ns) WHERE utc_ns>0",
                 "PRAGMA user_version=1", "PRAGMA user_version=3", "ALTER TABLE events DROP COLUMN process",
                 "ALTER TABLE events DROP COLUMN utc_offset_minutes",
-                "DROP INDEX events_ingestion_id; CREATE INDEX events_ingestion_id ON events(received_ns)",
-                "DROP INDEX events_ingestion_id; CREATE INDEX events_ingestion_id ON events(ingestion_id)",
-                "DROP INDEX events_ingestion_id; CREATE UNIQUE INDEX events_ingestion_id ON events(counter)",
-                "DROP INDEX events_ingestion_id; CREATE UNIQUE INDEX events_ingestion_id ON events(ingestion_id) "
-                "WHERE ingestion_id>0",
+                "PRAGMA user_version=4", "DROP INDEX events_identity",
+                "DROP INDEX events_identity; CREATE INDEX events_identity ON events(storage_id,counter)",
+                "DROP INDEX events_identity; CREATE UNIQUE INDEX events_identity ON events(counter,storage_id)",
+                "DROP INDEX events_identity; CREATE UNIQUE INDEX events_identity ON events(storage_id,counter) WHERE counter>0",
+                "DROP INDEX events_cover; CREATE INDEX events_cover ON events(utc_ns,ingestion_id,severity)",
+                "DROP INDEX events_cover; CREATE INDEX events_cover ON events(ingestion_id,utc_ns)",
+                "DROP INDEX events_cover; CREATE UNIQUE INDEX events_cover ON events(ingestion_id,utc_ns,severity)",
+                "DROP INDEX events_cover; CREATE INDEX events_cover ON events(ingestion_id,utc_ns,severity) WHERE severity>0",
+                "DROP INDEX events_cover; CREATE INDEX events_cover ON events(ingestion_id,utc_ns COLLATE NOCASE,severity)",
                 "PRAGMA ignore_check_constraints=ON; UPDATE events SET ingestion_id=0",
                 "DROP TABLE database_state", "DELETE FROM database_state",
                 "UPDATE database_state SET last_ingestion_id=0"}) {
@@ -536,26 +601,27 @@ namespace logweaver::impl::daemon {
         Sql sql(path);
         const auto ddl = sql.scalar("SELECT sql FROM sqlite_schema WHERE name='events'");
         const auto start = ddl.find("ingestion_id");
-        const auto end = ddl.find("PRIMARY KEY");
+        const auto end = ddl.find(')', ddl.find(')', start) + 1);
         ASSERT_LT(start, end);
         ASSERT_NE(end, ddl.npos);
         struct Variant { const char* column; bool compatible; };
         const Variant variants[]{
-            {"ingestion_id integer not null check(ingestion_id/**/>=1)", true},
-            {"ingestion_id INTEGER NOT NULL CHECK(ingestion_id>=0)", false},
-            {"ingestion_id INTEGER NOT NULL", false},
-            {"ingestion_id INTEGER CHECK(ingestion_id>=1)", false},
-            {"ingestion_id INTEGER NOT NULL DEFAULT 1 CHECK(ingestion_id>=1)", false},
-            {"ingestion_id TEXT NOT NULL CHECK(ingestion_id>=1)", false}
+            {"ingestion_id integer primary key not null check(ingestion_id/**/>=1)", true},
+            {"ingestion_id INTEGER PRIMARY KEY NOT NULL CHECK(ingestion_id>=0)", false},
+            {"ingestion_id INTEGER PRIMARY KEY NOT NULL", false},
+            {"ingestion_id INTEGER PRIMARY KEY CHECK(ingestion_id>=1)", false},
+            {"ingestion_id INTEGER PRIMARY KEY NOT NULL DEFAULT 1 CHECK(ingestion_id>=1)", false},
+            {"ingestion_id INT PRIMARY KEY NOT NULL CHECK(ingestion_id>=1)", false}
         };
         for (const auto& variant : variants) {
             SCOPED_TRACE(variant.column);
             auto definition = ddl;
-            definition.replace(start, end - start, std::string(variant.column) + ", ");
+            definition.replace(start, end - start, variant.column);
             sql.exec("DROP TABLE events");
             sql.exec(definition.c_str());
             sql.exec("CREATE INDEX events_utc_ns ON events(utc_ns);"
-                     "CREATE UNIQUE INDEX events_ingestion_id ON events(ingestion_id)");
+                     "CREATE UNIQUE INDEX events_identity ON events(storage_id,counter);"
+                     "CREATE INDEX events_cover ON events(ingestion_id,utc_ns,severity)");
             if (variant.compatible) {
                 EXPECT_TRUE(ddl::same_definition(definition, ddl + ";"));
                 EXPECT_NO_THROW((SQLiteDatabase{directory}));
@@ -579,13 +645,14 @@ namespace logweaver::impl::daemon {
         sql.exec("DROP TABLE events");
         sql.exec(ddl.c_str());
         sql.exec("CREATE INDEX events_utc_ns ON events(utc_ns);"
-                 "CREATE UNIQUE INDEX events_ingestion_id ON events(ingestion_id)");
-        EXPECT_EQ(sql.integer("PRAGMA user_version"), 4);
+                 "CREATE UNIQUE INDEX events_identity ON events(storage_id,counter);"
+                     "CREATE INDEX events_cover ON events(ingestion_id,utc_ns,severity)");
+        EXPECT_EQ(sql.integer("PRAGMA user_version"), 5);
         EXPECT_THROW((SQLiteDatabase{directory}), DatabaseError);
     }
 
 
-    TEST_F(SQLiteTest, VersionFourReopensWhileWriterHasUncommittedChanges)
+    TEST_F(SQLiteTest, VersionFiveReopensWhileWriterHasUncommittedChanges)
     {
         Checkpoint saved;
         {
@@ -604,7 +671,7 @@ namespace logweaver::impl::daemon {
         EXPECT_EQ(writer.scalar("SELECT group_concat(message) FROM (SELECT message FROM events ORDER BY counter)"),
                   "one,two");
         EXPECT_EQ(writer.integer("SELECT count(*) FROM events WHERE ingestion_id=counter"), 2);
-        EXPECT_EQ(writer.integer("PRAGMA user_version"), 4);
+        EXPECT_EQ(writer.integer("PRAGMA user_version"), 5);
     }
 
 
@@ -614,14 +681,15 @@ namespace logweaver::impl::daemon {
         Sql sql(path);
         for (const auto* definition : {
                 "CREATE TABLE database_state(id INTEGER PRIMARY KEY CHECK(id=1),"
-                "last_ingestion_id INTEGER NOT NULL CHECK(last_ingestion_id>=0))STRICT",
+                "last_ingestion_id INTEGER NOT NULL CHECK(last_ingestion_id>=0),database_id BLOB NOT NULL CHECK(length(database_id)=16))STRICT",
                 R"(create table database_state (
                     id integer Primary/**/Key check(id /* singleton */ =1), -- state
-                    last_ingestion_id integer not null CHECK(last_ingestion_id >= /* floor */ 0)
+                    last_ingestion_id integer not null CHECK(last_ingestion_id >= /* floor */ 0),
+                    database_id BLOB NOT NULL CHECK(length(database_id)=16)
                 ) strict)"}) {
             sql.exec("DROP TABLE database_state");
             sql.exec(definition);
-            sql.exec("INSERT INTO database_state VALUES(1,25)");
+            sql.exec("INSERT INTO database_state VALUES(1,25,X'123456789ABC4DEF8123456789ABCDEF')");
             EXPECT_EQ(SQLiteDatabase{directory}.last_ingestion_id(), 25);
         }
     }
@@ -641,9 +709,9 @@ namespace logweaver::impl::daemon {
                 "id INTEGER PRIMARY KEY CHECK(id=1), last_ingestion_id INTEGER NOT NULL /* CHECK(last_ingestion_id>=0) */"}) {
             SCOPED_TRACE(columns);
             sql.exec(("DROP TABLE database_state; CREATE TABLE database_state(" +
-                      std::string(columns) + ") STRICT").c_str());
+                      std::string(columns) + ",database_id BLOB NOT NULL CHECK(length(database_id)=16)) STRICT").c_str());
             sql.exec(std::string_view(columns).find("id=2") != std::string_view::npos
-                     ? "INSERT INTO database_state VALUES(2,0)" : "INSERT INTO database_state VALUES(1,0)");
+                     ? "INSERT INTO database_state VALUES(2,0,X'123456789ABC4DEF8123456789ABCDEF')" : "INSERT INTO database_state VALUES(1,0,X'123456789ABC4DEF8123456789ABCDEF')");
             EXPECT_THROW((SQLiteDatabase{directory}), DatabaseError);
         }
     }
@@ -696,14 +764,14 @@ namespace logweaver::impl::daemon {
             CREATE TEMP TABLE saved AS SELECT * FROM database_state;
             DROP TABLE database_state;
             CREATE TABLE database_state(id INTEGER PRIMARY KEY CHECK(id=1),
-                last_ingestion_id INTEGER NOT NULL CHECK(last_ingestion_id>=0)) STRICT;
+                last_ingestion_id INTEGER NOT NULL CHECK(last_ingestion_id>=0),database_id BLOB NOT NULL CHECK(length(database_id)=16)) STRICT;
             INSERT INTO database_state SELECT * FROM saved;
             COMMIT;
         )");
         const auto revision = sql.integer("PRAGMA data_version");
         SQLiteDatabase db(directory);
         EXPECT_EQ(sql.integer("PRAGMA data_version"), revision);
-        EXPECT_EQ(sql.integer("PRAGMA user_version"), 4);
+        EXPECT_EQ(sql.integer("PRAGMA user_version"), 5);
         EXPECT_EQ(sql.scalar(contents), before);
         EXPECT_EQ(sql.integer("SELECT ingestion_id FROM events WHERE counter=9"), 1);
         EXPECT_EQ(db.checkpoint(id, 4), saved);
@@ -721,7 +789,7 @@ namespace logweaver::impl::daemon {
         const auto table = sql.scalar("SELECT sql FROM sqlite_schema WHERE name='database_state'");
         EXPECT_TRUE(ddl::same_definition(table,
             "create table database_state(id INTEGER primary key check(id=1),"
-            "last_ingestion_id INTEGER not null check(last_ingestion_id>=0)) strict"));
+            "last_ingestion_id INTEGER not null check(last_ingestion_id>=0),database_id BLOB NOT NULL CHECK(length(database_id)=16)) strict"));
         EXPECT_TRUE(ddl::same_definition("SELECT 'it''s -- /*data*/'", "select/**/'it''s -- /*data*/'"));
         EXPECT_FALSE(ddl::same_definition("SELECT 'A--b'", "SELECT 'a--b'"));
         EXPECT_FALSE(ddl::same_definition("PRIMARYKEY", "PRIMARY/**/KEY"));
@@ -763,7 +831,7 @@ namespace logweaver::impl::daemon {
         sql.exec("CREATE TRIGGER example BEFORE INSERT ON events BEGIN SELECT 1; END");
         const auto trigger = sql.scalar("SELECT sql FROM sqlite_schema WHERE name='example'");
         constexpr auto state_ddl = "CREATE TABLE database_state(id INTEGER PRIMARY KEY CHECK(id=1),"
-                                   "last_ingestion_id INTEGER NOT NULL CHECK(last_ingestion_id>=0)) STRICT;";
+                                   "last_ingestion_id INTEGER NOT NULL CHECK(last_ingestion_id>=0),database_id BLOB NOT NULL CHECK(length(database_id)=16)) STRICT;";
         constexpr auto guard_ddl = "CREATE TRIGGER example BEFORE INSERT ON events BEGIN SELECT 1; END;";
         EXPECT_TRUE(ddl::same_definition(table, state_ddl));
         EXPECT_TRUE(ddl::same_definition(trigger, guard_ddl));
@@ -1307,8 +1375,8 @@ namespace logweaver::impl::daemon {
         Sql sql(path);
         const auto select = sql.plan(retention::select_keys);
         const auto remove = sql.plan(retention::delete_event);
-        EXPECT_NE(select.find("SEARCH events USING COVERING INDEX events_utc_ns"), select.npos) << select;
-        EXPECT_NE(remove.find("SEARCH events USING PRIMARY KEY"), remove.npos) << remove;
+        EXPECT_NE(select.find("COVERING INDEX events_utc_ns"), select.npos) << select;
+        EXPECT_NE(remove.find("INTEGER PRIMARY KEY"), remove.npos) << remove;
         EXPECT_EQ(select.find("SCAN"), select.npos) << select;
         EXPECT_EQ(select.find("TEMP B-TREE"), select.npos) << select;
         EXPECT_EQ(remove.find("SCAN"), remove.npos) << remove;

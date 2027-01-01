@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
-#include "../clockmetadata.hpp"
+#include "../databasestate.hpp"
 #include "../ringbuffer/ringsnapshot.hpp"
 
 #include <cstdint>
@@ -99,7 +99,8 @@ namespace logweaver::impl::daemon {
         virtual ~Database() = default;
 
         // Database-wide insertion watermark, independent of surviving rows.
-        [[nodiscard]] virtual ingestion_id_t last_ingestion_id() = 0;
+        [[nodiscard]] virtual DatabaseState database_state() = 0;
+        [[nodiscard]] ingestion_id_t last_ingestion_id() { return database_state().last_ingestion_id; }
 
         // Return the last committed counter and original CRC, or {}.
         [[nodiscard]]

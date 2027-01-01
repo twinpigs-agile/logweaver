@@ -1,4 +1,5 @@
 /prepare_texts.sh text eol=lf
 /scripts/prepare_*.sh text eol=lf
+/scripts/benchmark_sqlite.sh text eol=lf
 /LICENSE-APACHE text eol=lf
 /LICENSE-GPL text eol=lf

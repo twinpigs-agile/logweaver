@@ -6,7 +6,8 @@
 - [OpenSpec capabilities](../openspec/specs/) describe current behavioral requirements.
 - [Shared local storage](../src/storage/README.md) covers configuration, deployment and recovery.
 
-- [Source UTC offsets](source-offsets.md) describes schedule ownership, failure behavior and v8/v4 storage.
+- [Source UTC offsets](source-offsets.md) describes schedule ownership, failure behavior and v8/v5 storage.
+- [SQLite v5 performance and verification](sqlite-performance.md) compares layouts, index costs and database identity.
 
 ## WeaveQL
 

@@ -31,6 +31,10 @@ research notes and carry no decision status.
 | 0018 | 2027-01-01 | [Backend-native case-insensitive text comparison](0018-backend-native-case-insensitive-text-comparison.md) | Accepted |
 | 0019 | 2027-01-01 | [Preservation of original event UTC offsets](0019-preservation-of-original-event-utc-offsets.md) | Accepted |
 | 0020 | 2027-01-01 | [Identifier-only query results and on-demand event retrieval](0020-identifier-only-query-results-and-on-demand-event-retrieval.md) | Accepted |
+| 0021 | 2027-01-01 | [SQLite event layout and query indexes](0021-sqlite-event-layout.md) | Accepted |
+| 0022 | 2027-01-01 | [Persistent database identity and query continuation](0022-persistent-database-identity.md) | Accepted |
+
+[ADR 0021](0021-sqlite-event-layout.md) replaces the separate ingestion index of ADR 0007 and the SQLite version of ADR 0019. [ADR 0022](0022-persistent-database-identity.md) extends the origins and cache identity of ADRs 0013 and 0020.
 
 [ADR 0020](0020-identifier-only-query-results-and-on-demand-event-retrieval.md) replaces the outer event projection of ADR 0011 and the event delivery and accounting rules of ADR 0013.
 

@@ -292,7 +292,7 @@ while the daemon commits new events. SQLite manages the companion
 
 ### Pre-release format compatibility
 
-Development builds support **local storage v8 and SQLite schema 4** only.
+Development builds support **local storage v8 and SQLite schema 5** only.
 [ADR 0010](docs/adr/0010-pre-release-persistent-format-compatibility-policy.md)
 requires explicit versioning. Backward compatibility and migrations become
 requirements with the first stable public release.
@@ -311,18 +311,29 @@ still applies to v8. An unsupported or inconsistent database returns a
 database error, including a nonempty unversioned database.
 
 The daemon initializes an empty database (user_version 0, no schema objects)
-directly with the event and checkpoint tables, both event indexes, a zero
-`last_ingestion_id` watermark and `PRAGMA user_version=4` in one transaction.
+directly with the event and checkpoint tables, three event indexes, a new
+database UUID, a zero `last_ingestion_id` watermark and `PRAGMA user_version=5`
+in one transaction. See the [SQLite measurements](docs/sqlite-performance.md).
 
-Reopening version 4 validates the committed schema in a read transaction
+Reopening version 5 validates the committed schema in a read transaction
 without trial writes. SQLite [metadata](https://www.sqlite.org/pragma.html#pragma_table_xinfo)
 and [stored definitions](https://www.sqlite.org/schematab.html) establish
-the required columns, keys, indexes and constraints. The non-unique
-`events_utc_ns` and unique `events_ingestion_id` indexes each need one
-ordinary BINARY key on their respective column. Both index directions work.
-SQLite may append auxiliary primary key columns. All tables are STRICT.
-Events and checkpoints use WITHOUT ROWID. The singleton `database_state`
-has an integer primary key constrained to 1 and a nonnegative watermark.
+the required columns, keys, indexes and constraints. All tables are STRICT.
+Checkpoints retain WITHOUT ROWID. Events use an explicitly assigned
+`ingestion_id INTEGER PRIMARY KEY`. Require these non-partial indexes
+with ordinary BINARY keys in the listed order, ignoring direction and
+auxiliary rowids.
+
+- Unique `events_identity(storage_id, counter)` for source identity
+- `events_utc_ns(utc_ns)` for expiration and time intervals
+- `events_cover(ingestion_id, utc_ns, severity)` for ordered ID selection
+
+The singleton `database_state` has an integer primary key constrained to 1,
+a nonnegative watermark and a 16-byte platform UUID. Read both values
+together with `database_state()`. A new file receives a new UUID even at
+the same path. A physical copy or restore retains it. See
+[database identity](docs/adr/0022-persistent-database-identity.md) for
+reconnection and fork limitations.
 Missing or inconsistent state and unsupported layouts cause a database
 error. The daemon never reconstructs a lost watermark from surviving events.
 
@@ -336,7 +347,7 @@ alternate quoting and rewritten expressions can fail validation.
 
 The daemon inserts each validated snapshot directly into `events` and
 updates its ring's checkpoint in the same transaction. A failed transaction
-leaves both unchanged. On retry, a primary key conflict on
+leaves both unchanged. On retry, a unique key conflict on
 `(storage_id, counter)` triggers a comparison of the original record CRC.
 A match is a silent, idempotent retry. If the incoming CRC differs,
 the daemon keeps the existing event and its original ring, discards the
@@ -387,7 +398,7 @@ still work, but needing another number rolls back the entire transaction.
 Retry can reuse uncommitted numbers. UTC retention leaves gaps and preserves
 the watermark even if all rows expire.
 
-The unique `events_ingestion_id` index supports strict page boundaries.
+The integer primary key supports strict page boundaries.
 Bind the last returned number (initially 0), a captured upper watermark
 and the page size. A page can end inside a single transaction.
 
@@ -415,7 +426,7 @@ For example, with `retention_days = 7` on June 10, events from June 3
 Cleanup uses `utc_ns`, so a late arrival can expire on the same pass.
 
 After a successful collection pass, the daemon uses the `utc_ns` index
-to select up to 5,000 of the oldest eligible event keys into a reusable
+to select up to 5,000 of the oldest eligible ingestion IDs into a reusable
 buffer. It closes the query and deletes each event by primary key within
 the same transaction. An empty batch takes no writer lock.
 

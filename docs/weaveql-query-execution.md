@@ -64,19 +64,29 @@ logical event model.
 
 `QueryRequest` is a variant. Page sizes are positive 64-bit unsigned counts.
 IDs refer to one continuous database history. Save the analyzed selection
-and its coordinates together. The executor checks numeric consistency but
-does not identify a replacement database or detect a changed predicate.
+and its coordinates together. The executor checks numeric consistency
+and database identity. The caller remains responsible for preserving the predicate.
+
+`database_state()` on a reader or daemon returns the UUID and current
+watermark in one snapshot. A reader validates and caches only the UUID
+on open. The initial request reads both fields together and captures
+`QueryOrigin::database_id`. Reuse the origin unchanged for retry, history,
+navigation and increments. A foreign origin fails before event selection.
+Close connections before replacing files. A copy or backup retains identity.
+On reconnect follow [ADR 0022](adr/0022-persistent-database-identity.md).
+Bare event IDs and attachment requests belong to their connection. Their
+caller must keep them associated with the correct database.
 
 | Request | Interpretation |
 | --- | --- |
-| `InitialRequest{page_size, direction, utc_offset_minutes, parameters}` | Default to UTC. Read H from `database_state.last_ingestion_id` and sample T once. Start at the selected end of history through H. Default order is ascending. |
+| `InitialRequest{page_size, direction, utc_offset_minutes, parameters}` | Default to UTC. Read the UUID and H from `database_state` and sample T once. Start at the selected end of history through H. Default order is ascending. |
 | `HistoryRequest{origin, page_size, position, direction}` | Keep H, T and O. An optional position P in [0,H] excludes the anchor. Ascending returns IDs greater than P, descending returns IDs less than P, both bounded above by H. |
 | `IncrementRequest{origin, page_size, acknowledged}` | Start L at H or use the last accepted upper bound. Capture U in this call. Deliver (L,U] in ascending order. |
 | `Continuation{origin, page_size, remaining, page}` | Use a returned value directly. A historical page retains H, P and direction. An incremental page retains L, U and optional exclusive position C, with H ≤ L ≤ C ≤ U. Without C start after L. |
 
-`QueryOrigin{clock, history, parameters}` retains the immutable bound values and holds T in `clock.now`, the signed offset O in
+`QueryOrigin{clock, history, database_id, parameters}` retains the immutable bound values and holds T in `clock.now`, the signed offset O in
 `clock.utc_offset_minutes` and H in `history`. Even an empty initial selection
-establishes all three. The caller chooses −1439 through +1439 minutes at
+establishes all three and the database UUID. The caller chooses −1439 through +1439 minutes at
 the start of a logical query. Pass the origin unchanged
 to retain [calendar semantics](weaveql-temporal-semantics.md) on every page
 and increment. A temporal generation failure carries its specific reason in
@@ -164,8 +174,8 @@ The indexed [range SELECT](../src/query/sqlitelayout.hpp) uses BLOB
 `length` and guarded one-based `substr`. It clips the length to the configured
 cap, SQLite's integer byte count and available suffix. Large offsets are
 bounded for binding and validated against the total before returning.
-The application copies only the selected portion. The events table uses
-`WITHOUT ROWID`, which precludes SQLite's incremental BLOB handle. SQLite
+The application copies only the selected portion. The v5 rowid layout permits incremental BLOB handles, but this API
+continues to use bounded SQL slices. SQLite
 can process a full BLOB internally, especially for content predicates or
 repeated slices. No constant-memory or proportional-I/O guarantee follows.
 
@@ -188,6 +198,7 @@ all rows accumulated by that call.
 | `invalid_request`, `invalid_continuation`, `invalid_limits`, `invalid_range` | Check sizes, coordinates and ID. |
 | `request_limit` | Reduce the requested ID list. |
 | `not_found` | Handle an expired attachment source. |
+| `database_mismatch` | Discard the foreign coordinates and invalidate the associated cache. Start a fresh query. |
 | `unavailable`, `incompatible_schema`, `contention` | Check the file and version or retry transient contention later. |
 | `generation`, `preparation`, `binding`, `evaluation` | Inspect the failing stage and diagnostic. |
 | `representation`, `resource`, `transaction` | Discard the attempt and retain the last accepted position. |

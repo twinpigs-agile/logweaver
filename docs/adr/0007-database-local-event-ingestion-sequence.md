@@ -2,6 +2,7 @@
 
 - **Date** 2026-12-31
 - **Status** Accepted
+- **Superseded by** [ADR 0021](0021-sqlite-event-layout.md) in part, for the separate ingestion index only.
 - **Supersedes** [ADR 0006](0006-database-local-ingestion-batch-identifiers.md)
 - **Superseded by** [ADR 0010](0010-pre-release-persistent-format-compatibility-policy.md) in part, for automatic migration only.
 

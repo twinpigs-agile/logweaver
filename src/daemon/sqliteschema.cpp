@@ -3,6 +3,9 @@
 #include "sqlitestatement.hpp"
 #include "sqlitedefinition.hpp"
 
+#include "../platform/clock.hpp"
+
+#include <initializer_list>
 #include <span>
 
 
@@ -37,13 +40,13 @@ namespace logweaver::impl::daemon::sqlite {
             format TEXT NOT NULL,
             blob BLOB NOT NULL,
             utc_offset_minutes INTEGER CHECK (utc_offset_minutes BETWEEN -1439 AND 1439),
-            ingestion_id INTEGER NOT NULL CHECK (ingestion_id >= 1),
-            PRIMARY KEY (storage_id, counter)
-        ) STRICT, WITHOUT ROWID)";
+            ingestion_id INTEGER PRIMARY KEY NOT NULL CHECK (ingestion_id >= 1)
+        ) STRICT)";
 
         constexpr auto create_state = R"(CREATE TABLE database_state (
             id INTEGER PRIMARY KEY CHECK (id = 1),
-            last_ingestion_id INTEGER NOT NULL CHECK (last_ingestion_id >= 0)
+            last_ingestion_id INTEGER NOT NULL CHECK (last_ingestion_id >= 0),
+            database_id BLOB NOT NULL CHECK (length(database_id) = 16)
         ) STRICT)";
 
         sqlite3_int64 scalar(sqlite3* db, const char* sql)
@@ -67,7 +70,8 @@ namespace logweaver::impl::daemon::sqlite {
         };
         // The INTEGER PRIMARY KEY aliases rowid. SQLite reports pk=1 but
         // notnull=0 for this declaration without an explicit NOT NULL.
-        constexpr Column state[] = {{"id", "INTEGER", 1, false}, {"last_ingestion_id", "INTEGER"}};
+        constexpr Column state[] = {{"id", "INTEGER", 1, false}, {"last_ingestion_id", "INTEGER"},
+                                    {"database_id", "BLOB"}};
 
         enum class Layout { without_rowid, rowid };
 
@@ -84,7 +88,7 @@ namespace logweaver::impl::daemon::sqlite {
             query.number(2, layout == Layout::without_rowid);
             for (const auto& column : columns) {
                 if (!query.next() || query.string(0) != column.name || query.string(1) != column.type ||
-                    query.integer(2) != column.key_position || query.integer(3) != column.not_null || query.integer(4) ||
+                    query.integer(2) != column.key_position || query.integer(3) != int(column.not_null) || query.integer(4) ||
                     !query.is_null(5))
                     throw DatabaseError("Unsupported SQLite column " + std::string(name) + "." + std::string(column.name));
             }
@@ -92,20 +96,24 @@ namespace logweaver::impl::daemon::sqlite {
                 throw DatabaseError("Unexpected SQLite columns in " + std::string(name));
         }
 
-        void validate_index(sqlite3* db, std::string_view index, std::string_view column, bool unique = false)
+        void validate_index(sqlite3* db, std::string_view index,
+                            std::initializer_list<std::string_view> columns, bool unique = false)
         {
             const auto statement = prepare(db, R"(
                 SELECT c.cid, c.name, c.coll = 'BINARY' COLLATE NOCASE
                 FROM pragma_index_list('events') i JOIN pragma_index_xinfo(i.name) c
-                WHERE i.name=?1 AND i.[unique]=?2 AND NOT i.partial AND c.[key]
+                WHERE i.name=?1 AND i.[unique]=?2 AND NOT i.partial AND c.[key] ORDER BY c.seqno
             )");
             Execution query(statement);
             query.text(1, index);
             query.number(2, unique);
-            // Ignore WITHOUT ROWID auxiliary columns, but count every key,
-            // including expressions (negative cid) and incompatible collations.
-            if (!query.next() || query.integer(0) < 0 || query.string(1) != column ||
-                !query.integer(2) || query.next())
+            // Ignore auxiliary rowids and direction, but require every ordinary
+            // key in order with the effective BINARY collation.
+            for (const auto column : columns) {
+                if (!query.next() || query.integer(0) < 0 || query.string(1) != column || !query.integer(2))
+                    throw DatabaseError("Missing or invalid SQLite index " + std::string(index));
+            }
+            if (query.next())
                 throw DatabaseError("Missing or invalid SQLite index " + std::string(index));
         }
 
@@ -121,27 +129,29 @@ namespace logweaver::impl::daemon::sqlite {
                 throw DatabaseError("Missing or invalid SQLite definition for " + std::string(name));
         }
 
-        void validate_ingestion_schema(sqlite3* db)
+        Uuid validate_ingestion_schema(sqlite3* db)
         {
             validate_table(db, "checkpoints", checkpoints);
             validate_definition(db, "events", create_events);
-            validate_index(db, "events_utc_ns", "utc_ns");
-            validate_index(db, "events_ingestion_id", "ingestion_id", true);
+            validate_index(db, "events_identity", {"storage_id", "counter"}, true);
+            validate_index(db, "events_utc_ns", {"utc_ns"});
+            validate_index(db, "events_cover", {"ingestion_id", "utc_ns", "severity"});
             validate_table(db, "database_state", state, Layout::rowid);
             validate_definition(db, "database_state", create_state);
-            if (!scalar(db, R"(
-                SELECT (SELECT count(*) FROM database_state)=1 AND EXISTS(
-                    SELECT 1 FROM database_state WHERE id=1 AND last_ingestion_id>=0
-                      AND NOT EXISTS(SELECT 1 FROM events WHERE ingestion_id>last_ingestion_id)
-                      AND NOT EXISTS(SELECT 1 FROM events WHERE ingestion_id<1)
-                )
-            )"))
-                throw DatabaseError("Missing or inconsistent SQLite ingestion watermark");
+            // Capture the immutable identity in the same read that checks
+            // the singleton and the range of surviving event identifiers.
+            const auto validated = prepare(db, R"(
+                SELECT database_id, last_ingestion_id FROM database_state
+                WHERE id=1 AND (SELECT count(*) FROM database_state)=1
+                  AND NOT EXISTS(SELECT 1 FROM events WHERE ingestion_id>last_ingestion_id)
+                  AND NOT EXISTS(SELECT 1 FROM events WHERE ingestion_id<1)
+            )");
+            return read_state(validated).database_id;
         }
 
     } // namespace
 
-    bool check_schema(sqlite3* db, bool create)
+    bool check_schema(sqlite3* db, bool create, Uuid* database_id)
     {
         // Recheck under writer ownership if the first read found an empty file.
         Transaction transaction(db, create ? "BEGIN IMMEDIATE" : "BEGIN");
@@ -154,15 +164,27 @@ namespace logweaver::impl::daemon::sqlite {
             execute(db, create_checkpoints);
             execute(db, create_events);
             execute(db, "CREATE INDEX events_utc_ns ON events(utc_ns)");
-            execute(db, "CREATE UNIQUE INDEX events_ingestion_id ON events(ingestion_id)");
+            execute(db, "CREATE UNIQUE INDEX events_identity ON events(storage_id, counter)");
+            execute(db, "CREATE INDEX events_cover ON events(ingestion_id, utc_ns, severity)");
             execute(db, create_state);
-            execute(db, "INSERT INTO database_state(id,last_ingestion_id) VALUES(1,0)");
-            execute(db, "PRAGMA user_version=4");
-        } else if (version != 4) {
+            const auto insert = prepare(db, "INSERT INTO database_state(id,last_ingestion_id,database_id) VALUES(1,0,?)");
+            Execution row(insert);
+            Uuid id;
+            try {
+                id = platform::new_uuid();
+            } catch (const std::runtime_error& error) {
+                throw DatabaseError(error.what());
+            }
+            row.uuid(id);
+            row.run();
+            execute(db, "PRAGMA user_version=5");
+        } else if (version != 5) {
             throw DatabaseError("Unsupported SQLite schema version " + std::to_string(version));
         }
-        validate_ingestion_schema(db);
+        const auto id = validate_ingestion_schema(db);
         transaction.commit();
+        if (database_id)
+            *database_id = id;
         return true;
     }
 

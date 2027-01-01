@@ -166,7 +166,8 @@ namespace logweaver::impl::query {
                 RecordProperty(label + "_sql", query.sql);
                 if (simple) {
                     EXPECT_NE(plan.find("SEARCH"), plan.npos) << plan;
-                    EXPECT_TRUE(plan.find("events_ingestion_id") != plan.npos ||
+                    EXPECT_TRUE(plan.find("INTEGER PRIMARY KEY") != plan.npos ||
+                                plan.find("events_cover") != plan.npos ||
                                 plan.find("events_utc_ns") != plan.npos) << plan;
                     EXPECT_EQ(query.sql.find("OFFSET"), query.sql.npos);
                 }

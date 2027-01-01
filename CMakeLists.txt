@@ -129,7 +129,7 @@ if(LOGWEAVER_BUILD_DAEMON OR LOGWEAVER_BUILD_SQLITE_QUERY)
             src/daemon/sqliteschema.cpp src/daemon/sqliteschema.hpp
             src/daemon/sqlitestatement.hpp src/daemon/sqlitedefinition.hpp)
     target_compile_features(logweaver_sqlite_schema PUBLIC cxx_std_20)
-    target_link_libraries(logweaver_sqlite_schema PUBLIC SQLite::SQLite3)
+    target_link_libraries(logweaver_sqlite_schema PUBLIC SQLite::SQLite3 PRIVATE logweaver_core)
 endif()
 if(LOGWEAVER_BUILD_SQLITE_QUERY)
     add_library(logweaver_query_sqlite STATIC src/query/sqlitefunctions.hpp src/query/sqlitefunctions.cpp

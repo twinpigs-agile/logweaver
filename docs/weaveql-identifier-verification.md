@@ -1,5 +1,7 @@
 # W4.2 identifier delivery verification
 
+Historical measurements of schema v4. See [W4.3](sqlite-performance.md) for the current layout and identity contract.
+
 ## Result and interface
 
 [ADR 0020](adr/0020-identifier-only-query-results-and-on-demand-event-retrieval.md) changes the physical result of
