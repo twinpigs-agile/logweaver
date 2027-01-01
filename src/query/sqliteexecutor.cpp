@@ -121,7 +121,7 @@ namespace logweaver::impl::query {
                     throw ExecutionError(Error::invalid_request, "Page size must be positive");
                 if constexpr (std::is_same_v<T, InitialRequest>) {
                     const auto h = watermark(db);
-                    return {{QueryContext{clock ? clock() : now()}, h}, r.page_size, r.page_size,
+                    return {{QueryContext{clock ? clock() : now(), r.utc_offset_minutes}, h}, r.page_size, r.page_size,
                             HistoricalPage{h, {}, r.direction}};
                 } else if constexpr (std::is_same_v<T, HistoryRequest>) {
                     return {r.origin, r.page_size, r.page_size,

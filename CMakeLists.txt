@@ -113,6 +113,7 @@ install(FILES cmake/logweaverConfig.cmake DESTINATION ${CMAKE_INSTALL_LIBDIR}/cm
 
 add_library(logweaver_query STATIC EXCLUDE_FROM_ALL
         src/query/ir.hpp src/query/types.hpp src/query/context.hpp
+        src/query/calendar.hpp src/query/calendar.cpp
         src/query/semantic.hpp src/query/semantic.cpp src/query/operations.cpp
         src/query/sql.hpp src/query/executor.hpp src/query/sqlitelayout.hpp src/query/sqlitegenerator.hpp src/query/sqlitegenerator.cpp)
 target_compile_features(logweaver_query PUBLIC cxx_std_20)

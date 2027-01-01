@@ -24,6 +24,10 @@ research notes and carry no decision status.
 | 0011 | 2026-12-31 | [WeaveQL SQL generation](0011-weaveql-sql-generation.md) | Accepted |
 | 0012 | 2026-12-31 | [Exact mixed numeric comparisons](0012-exact-mixed-numeric-comparisons.md) | Accepted |
 | 0013 | 2026-12-31 | [Pull-based WeaveQL execution](0013-pull-based-weaveql-execution.md) | Accepted |
+| 0014 | 2027-01-01 | [Calendar types and timezone-aware temporal comparisons](0014-calendar-types-and-timezone-aware-temporal-comparisons.md) | Accepted |
+| 0015 | 2027-01-01 | [Fixed UTC offsets for WeaveQL calendar operations](0015-fixed-utc-offsets-for-weaveql-calendar-operations.md) | Accepted |
+
+[ADR 0015](0015-fixed-utc-offsets-for-weaveql-calendar-operations.md) replaces the regional timezone model and boundary rules of [ADR 0014](0014-calendar-types-and-timezone-aware-temporal-comparisons.md). Its logical types, component comparisons and UTC arithmetic remain in force.
 
 [ADR 0013](0013-pull-based-weaveql-execution.md) replaces only physical attachment delivery in [ADR 0011](0011-weaveql-sql-generation.md).
 

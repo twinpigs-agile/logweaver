@@ -128,7 +128,7 @@ For example, after jumping from a failure to a different process, Back
 should put the original failure at its former on-screen position. The
 client keeps enough state to restore the view even after cache eviction.
 
-- The database history, primary query and execution timestamp used for `$NOW`.
+- The database history, primary query, original `$NOW` and fixed UTC offset in minutes.
 - The original historical ingestion watermark and relevant retrieval position.
 - The selected event's original identity and its offset within the viewport.
 - The relevant navigation filter state, including the condition used for the jump.
@@ -196,8 +196,8 @@ W2 compiles the first two steps and W3 executes them locally. Restoring a view r
    analysis separate from [mandatory time extraction](../openspec/specs/weaveql-analysis/spec.md).
 2. **Generate a directional search.** Combine the primary selection and
    the additional predicate to find a target strictly before or after the
-   current position. Preserve the historical watermark and shared `$NOW`
-   for the search and any subqueries. Fetch surrounding records with the
+   current position. Preserve the historical watermark, original `$NOW`
+   and fixed UTC offset for the search and any subqueries. Fetch surrounding records with the
    primary selection alone.
 3. **Resolve and restore positions.** Support seeking by time, identity
    and database position, and define behavior for missing targets and

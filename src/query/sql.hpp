@@ -34,7 +34,7 @@ namespace logweaver::impl::query {
 
     enum class GenerationErrorCode {
         invalid_delivery, unsupported_operation, unrepresentable_parameter, unrepresentable_limit,
-        backend_limit, inconsistent_input, unsupported_shape
+        backend_limit, inconsistent_input, unsupported_shape, invalid_offset, timestamp_out_of_range
     };
 
     struct GenerationError : std::runtime_error {

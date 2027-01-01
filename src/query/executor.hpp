@@ -61,6 +61,7 @@ namespace logweaver::impl::query {
     struct InitialRequest {
         std::uint64_t page_size;
         Direction direction{Direction::ascending};
+        int utc_offset_minutes{};
     };
 
     struct HistoryRequest {

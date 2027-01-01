@@ -1187,6 +1187,87 @@ namespace logweaver::impl::query {
             EXPECT_EQ(nested.find("hostname", last_end), nested.npos);
         }
 
+        TEST_F(WeaveQLSql, W32_G_ThreeValuedCalendarComparisons)
+        {
+            seed();
+            const Value d{Date{1970,1,1}}, tod{TimeOfDay{40}}, missing{nullptr};
+            const auto ts = time_at(40);
+            const auto left = op(tuple, ts, op(tuple, ts, Value{9'007'199'254'740'993LL}));
+            const auto right = [&](const Value& t, const Value& number) {
+                return op(tuple, d, op(tuple, t, number));
+            };
+            const Value rounded{0x1p53}, exact{9'007'199'254'740'993LL};
+            truth(op(equal, left, right(tod, exact)), true);
+            truth(op(equal, left, right(tod, rounded)), false);
+            truth(op(in, left, op(list, right(tod, exact))), true);
+            truth(op(in, left, op(list, right(tod, rounded))), false);
+            truth(op(in, left, op(list, right(missing, exact))), {});
+            truth(op(equal, left, right(missing, rounded)), false);
+            truth(op(in, time_at(41), op(list, tod, missing)), {});
+            truth(op(not_in, ts, op(list, d, missing)), false);
+            truth(op(not_in, time_at(-1), op(list, d, missing)), {});
+            truth(op(equal, op(extract_tod, op(first, op(list, missing, ts))), tod), {});
+            truth(op(equal, op(extract_date, op(last, op(list, ts, missing))), d), {});
+        }
+
+        TEST_F(WeaveQLSql, W33_I_CalendarPlans)
+        {
+            seed();
+            // UTC, 2026-11-30 22:00 through 2026-12-01 22:00 exclusive.
+            constexpr std::int64_t start = 1'796'076'000'000'000'000;
+            constexpr std::int64_t end = 1'796'162'400'000'000'000;
+            daemon::Sql(file).exec(R"(
+                UPDATE events SET utc_ns = CASE ingestion_id
+                    WHEN 1 THEN 1796075999999999999 WHEN 2 THEN 1796076000000000000
+                    WHEN 3 THEN 1796135400000000000 WHEN 4 THEN 1796162399999999999
+                    WHEN 5 THEN 1796162400000000000 ELSE 1796166000000000000 END;
+            )");
+            const Date day{2026,12,1};
+            const auto equals = op(equal, Field::time, Value{day});
+            const QueryContext clock{Timestamp{start}, 120};
+            const auto input = SemanticAnalyzer::analyze({.query = {equals}});
+            const auto q = generator.generate(input, clock, history());
+            EXPECT_EQ(q, generator.generate(input, clock, history()));
+            EXPECT_EQ(q.sql.find("lw_date"), q.sql.npos);
+            EXPECT_NE(q.sql.find("utc_ns >= ?"), q.sql.npos);
+            EXPECT_NE(q.sql.find("utc_ns < ?"), q.sql.npos);
+            EXPECT_EQ(std::count(q.parameters.begin(), q.parameters.end(), time_at(start)), 1);
+            EXPECT_EQ(std::count(q.parameters.begin(), q.parameters.end(), time_at(end)), 1);
+            inspect("day", q, {2,3,4}, false);
+            inspect("utc", generator.generate(input, QueryContext{Timestamp{}}, history()), {3,4,5,6,7,8}, false);
+            const auto generate = [&](Expression predicate) {
+                return generator.generate(SemanticAnalyzer::analyze({.query = {std::move(predicate)}}), clock, history());
+            };
+            const auto absolute = generate(ComparisonChain{{time_at(start), Field::time, time_at(end)},
+                                                            {less_equal, less}});
+            EXPECT_EQ(run(absolute), run(q));
+            const auto range = generate(ComparisonChain{{Value{day}, Field::time, Value{Date{2026,12,2}}},
+                                                         {less_equal, less}});
+            EXPECT_EQ(range.sql.find("lw_date"), range.sql.npos);
+            inspect("range", range, {2,3,4}, false);
+            const auto recurring = generate(op(logical_and, equals,
+                op(less, Field::time, Value{TimeOfDay::hms(0,30)})));
+            EXPECT_NE(recurring.sql.find("lw_tod("), recurring.sql.npos);
+            EXPECT_EQ(std::count(recurring.parameters.begin(), recurring.parameters.end(), Value{120}), 1);
+            EXPECT_EQ(std::count(recurring.parameters.begin(), recurring.parameters.end(),
+                                 Value{TimeOfDay::hms(0,30)}), 1);
+            inspect("recurring", recurring, {2}, false);
+            const auto local = generate(op(equal, Field::time, Value{LocalDateTime{day, {}}}));
+            EXPECT_NE(std::find(local.parameters.begin(), local.parameters.end(), time_at(start)), local.parameters.end());
+            EXPECT_EQ(local.sql.find("17960760"), local.sql.npos);
+            inspect("local", local, {2}, false);
+            const auto events = subquery({.order_by = {{Field::time}}, .limit = 2});
+            const auto stamp = field_of(op(first, events), Field::time);
+            const auto nested = generate(op(logical_and, op(equal, op(extract_date, Field::time),
+                op(extract_date, Variable{"NOW"})), op(equal, op(extract_tod, stamp), Value{TimeOfDay{}})));
+            inspect("nested", nested, {2,3,4}, false);
+            const auto prefix = nested.sql.substr(0, nested.sql.find("SELECT m.storage_id"));
+            EXPECT_NE(prefix.find("utc_ns"), prefix.npos);
+            EXPECT_EQ(prefix.find("message"), prefix.npos);
+            EXPECT_EQ(prefix.find("blob"), prefix.npos);
+            EXPECT_EQ(nested.sql.find("lw_date"), nested.sql.npos);
+        }
+
     } // namespace
 
 } // namespace logweaver::impl::query

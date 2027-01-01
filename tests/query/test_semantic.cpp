@@ -1,6 +1,7 @@
 // File: tests/query/test_semantic.cpp
 // SPDX-License-Identifier: GPL-3.0-only
 #include "../../src/query/semantic.hpp"
+#include "../../src/query/calendar.hpp"
 
 #include <gtest/gtest.h>
 
@@ -538,6 +539,95 @@ namespace logweaver::impl::query {
             *recursive = FieldAccess{recursive, Field::tag};
             reject({.query = {.predicate = *recursive}}, Error::invalid_node);
             *recursive = Value{};
+        }
+
+        TEST(WeaveQLSemantic, W32_A_LiteralsAndTypes)
+        {
+            for (const Date d : {Date{2026, 12, 1}, Date{2024, 2, 29}})
+                EXPECT_EQ(analyze_value(Value{d}).type, ResultType{date});
+            for (const Date d : {Date{2025, 2, 29}, Date{2026, 4, 31}, Date{2026, 13, 1},
+                                 Date{2026, 0, 1}, Date{2026, 1, 257}, Date{32768, 1, 1}})
+                reject({.query = {since(Value{d})}}, Error::invalid_date);
+            for (auto t : {TimeOfDay{0}, TimeOfDay::hms(14, 30), TimeOfDay{86'399'999'999'999}})
+                EXPECT_EQ(analyze_value(Value{t}).type, ResultType{time_of_day});
+            for (auto t : {TimeOfDay{-1}, TimeOfDay{86'400'000'000'000}, TimeOfDay::hms(24, 0),
+                           TimeOfDay::hms(12, 60), TimeOfDay::hms(23, 59, 60), TimeOfDay::hms(0, 0, 0, 1'000'000'000)})
+                reject({.query = {since(Value{t})}}, Error::invalid_time_of_day);
+            const LocalDateTime local{{2024, 2, 29}, TimeOfDay::hms(14, 30)};
+            EXPECT_EQ(analyze_value(Value{local}).type, ResultType{timestamp});
+            reject({.query = {since(Value{LocalDateTime{local.date, local.time, -1440}})}}, Error::invalid_offset);
+            const Value day{local.date}, tod{local.time};
+            const auto pairs = op(list, op(tuple, day, tod), op(tuple, Value{nullptr}, tod));
+            EXPECT_TRUE(analyze_value(op(equal, op(first, pairs), op(tuple, day, tod))).type.nullable);
+            reject_value(op(list, day, Value{Timestamp{0}}), Error::type_mismatch, list);
+            reject_value(op(list, op(tuple, tod), op(tuple, Value{Timestamp{0}})), Error::type_mismatch, list);
+            const auto events = subquery({});
+            const auto times = field_of(events, Field::time);
+            EXPECT_TRUE(analyze_value(op(extract_date, times)).source_id);
+            EXPECT_EQ(analyze_value(op(extract_tod, op(first, times))).type, (ResultType{time_of_day, true}));
+        }
+
+        TEST(WeaveQLSemantic, W32_F_CompatibilityAndScope)
+        {
+            const Value d{Date{2026, 12, 1}}, t{TimeOfDay{0}};
+            for (const auto& x : {d, t}) {
+                for (const auto& y : {Value{1}, Value{1.0}, Value{"date"}, Value{Severity::info}, Value{Duration{0}}})
+                    reject_value(op(equal, x, y), Error::type_mismatch, equal);
+                for (auto code : {add, subtract, multiply, divide})
+                    reject_value(op(code, x, x), Error::type_mismatch, code);
+                reject_value(op(add, x, Value{Duration{0}}), Error::type_mismatch, add);
+            }
+            reject_value(op(less, d, t), Error::type_mismatch, less);
+            reject_value(op(extract_date, t), Error::type_mismatch, extract_date);
+            for (auto term : {since(t), op(equal, Field::time, t), op(equal, Field::received_ns, d),
+                              op(equal, op(extract_tod, Field::time), t),
+                              op(equal, op(add, Field::time, Value{Duration{1}}), d),
+                              op(logical_or, since(d), since(t)),
+                              op(equal, Field::time, op(extract_date, op(first, field_of(subquery({}), Field::time))))})
+                reject({.query = {term}}, Error::missing_time_lower_bound);
+            const auto result = analyze_main(op(equal, d, op(extract_date, Field::time)));
+            EXPECT_TRUE(result.time_scope.lower.at(0).calendar);
+            EXPECT_TRUE(result.time_scope.upper.at(0).calendar);
+            EXPECT_FALSE(analyze_main(since(Value{LocalDateTime{{2026, 1, 1}, {0}}})).time_scope.lower.at(0).calendar);
+        }
+
+        TEST(WeaveQLSemantic, W33_B_OffsetLimitsAndPrecision)
+        {
+            const LocalDateTime local{{2026,12,1}, TimeOfDay::hms(14,30,0,123)};
+            constexpr auto base = 1'796'135'400'000'000'123LL;
+            constexpr auto minute = 60'000'000'000LL;
+            for (int minutes : {-1439, -330, -300, 0, 60, 120, 330, 345, 1439}) {
+                SCOPED_TRACE(minutes);
+                const calendar::Offset offset{minutes};
+                const auto instant = offset.resolve(local);
+                EXPECT_EQ(instant.ns, base - minutes * minute);
+                EXPECT_EQ(offset.local(instant).tod, local.time.ns);
+                EXPECT_EQ(offset.local(instant).day, calendar::number(local.date));
+                EXPECT_EQ(offset.resolve({local.date, local.time, 0}).ns, base);
+                EXPECT_EQ(offset.resolve({local.date, local.time, 120}).ns, base - 120 * minute);
+                EXPECT_EQ(offset.resolve({local.date, local.time, -300}).ns, base + 300 * minute);
+                EXPECT_EQ(analyze_value(Value{LocalDateTime{local.date, local.time, minutes}}).type, ResultType{timestamp});
+            }
+            for (int v : {std::numeric_limits<int>::min(), -1440, 1440, std::numeric_limits<int>::max()})
+                reject({.query = {since(Value{LocalDateTime{local.date, local.time, v}})}}, Error::invalid_offset);
+        }
+
+        TEST(WeaveQLSemantic, W33_D_CalendarDayLengths)
+        {
+            constexpr auto day = 86'400'000'000'000LL;
+            for (int minutes : {-1439, -300, 0, 60, 345, 1439}) {
+                const calendar::Offset offset{minutes};
+                const auto midnight = [&](Date d) {
+                    const auto boundary = offset.cut(calendar::number(d));
+                    EXPECT_EQ(boundary.kind, calendar::Cut::finite);
+                    return boundary.instant.ns;
+                };
+                EXPECT_EQ(midnight({2026,3,30}) - midnight({2026,3,29}), day);
+                EXPECT_EQ(midnight({2026,10,26}) - midnight({2026,10,25}), day);
+                EXPECT_EQ(midnight({2024,3,1}) - midnight({2024,2,28}), 2 * day);
+                EXPECT_EQ(midnight({2025,3,1}) - midnight({2025,2,28}), day);
+                EXPECT_EQ(midnight({2027,1,1}) - midnight({2026,12,31}), day);
+            }
         }
 
     } // namespace

@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <variant>
@@ -26,7 +27,7 @@ namespace logweaver::impl::query {
 
     using FieldRef = std::variant<Field, NamedField>;
 
-    enum class ScalarType { null, boolean, integer, real, text, uuid, binary, timestamp, duration, severity };
+    enum class ScalarType { null, boolean, integer, real, text, uuid, binary, timestamp, duration, severity, date, time_of_day };
 
     struct Timestamp {
         std::int64_t ns{};
@@ -36,6 +37,37 @@ namespace logweaver::impl::query {
     struct Duration {
         std::int64_t ns{};
         bool operator==(const Duration&) const = default;
+    };
+
+    struct Date {
+        int year;
+        unsigned month;
+        unsigned day;
+        bool operator==(const Date&) const = default;
+    };
+
+    struct TimeOfDay {
+        std::int64_t ns;
+        bool operator==(const TimeOfDay&) const = default;
+
+        static constexpr TimeOfDay hms(unsigned h, unsigned m, unsigned s = 0, unsigned fraction_ns = 0)
+        {
+            if (h >= 24 || m >= 60 || s >= 60 || fraction_ns >= 1'000'000'000)
+                return {-1}; // Rejected during literal validation.
+            return {((h * 60 + m) * 60 + s) * 1'000'000'000LL + fraction_ns};
+        }
+    };
+
+    constexpr bool valid_utc_offset(std::int64_t minutes)
+    {
+        return minutes >= -1439 && minutes <= 1439;
+    }
+
+    struct LocalDateTime {
+        Date date;
+        TimeOfDay time;
+        std::optional<int> offset_minutes{}; // Absent means the execution offset.
+        bool operator==(const LocalDateTime&) const = default;
     };
 
     struct ResultType;

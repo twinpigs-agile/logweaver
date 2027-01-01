@@ -13,7 +13,7 @@ namespace logweaver::impl::query {
         std::string result;
         if (const auto* scalar = std::get_if<ScalarType>(&type.shape)) {
             constexpr std::array names{"NULL", "boolean", "integer", "real", "text", "uuid", "binary",
-                                       "timestamp", "duration", "severity"};
+                                       "timestamp", "duration", "severity", "date", "time of day"};
             result = names.at(static_cast<std::size_t>(*scalar));
         } else if (const auto* sequence = std::get_if<SequenceType>(&type.shape)) {
             result = sequence->kind == SequenceType::Kind::list ? "list<" : "collection<";
@@ -68,13 +68,18 @@ namespace logweaver::impl::query {
         // Find a common shape without rewriting the operands. An empty list
         // starts with an unconstrained element (null, non-nullable). A literal
         // NULL makes the corresponding level nullable.
-        bool merge(ResultType& target, const ResultType& source)
+        bool merge(ResultType& target, const ResultType& source, bool comparing = false)
         {
             const bool nullable = target.nullable || source.nullable;
             if (is(target, null)) {
                 target = source;
             } else if (!is(source, null)) {
-                if (numeric(target) && numeric(source)) {
+                const auto calendar = [](const ResultType& t) { return is(t, date) || is(t, time_of_day); };
+                if (comparing && is(target, timestamp) && calendar(source)) {
+                    target.shape = source.shape;
+                } else if (comparing && calendar(target) && is(source, timestamp)) {
+                    // The existing target already identifies the component.
+                } else if (numeric(target) && numeric(source)) {
                     if (is(source, real))
                         target.shape = real;
                 } else if (auto* tuple = std::get_if<TupleType>(&target.shape)) {
@@ -82,7 +87,7 @@ namespace logweaver::impl::query {
                     if (!other || tuple->elements.size() != other->elements.size())
                         return false;
                     for (std::size_t i = 0; i < tuple->elements.size(); ++i)
-                        if (!merge(tuple->elements[i], other->elements[i]))
+                        if (!merge(tuple->elements[i], other->elements[i], comparing))
                             return false;
                 } else if (auto* record = std::get_if<RecordType>(&target.shape)) {
                     const auto* other = std::get_if<RecordType>(&source.shape);
@@ -114,9 +119,9 @@ namespace logweaver::impl::query {
             "AND", "OR", "NOT", "IS NULL", "IS NOT NULL", "IN", "NOT IN", "EXISTS",
             "list", "tuple", "contains", "starts_with", "ends_with", "like", "concat", "substring",
             "length", "lower", "upper", "trim", "abs", "round", "floor", "ceil", "sqrt", "power",
-            "COUNT", "SUM", "MIN", "MAX", "AVG", "FIRST", "LAST", "SINGLE"
+            "COUNT", "SUM", "MIN", "MAX", "AVG", "FIRST", "LAST", "SINGLE", "date", "tod"
         };
-        static_assert(op_names.size() == static_cast<std::size_t>(Opcode::single) + 1);
+        static_assert(op_names.size() == static_cast<std::size_t>(Opcode::extract_tod) + 1);
 
         [[noreturn]] void fail(Opcode op, std::string message, Error code = Error::type_mismatch)
         {
@@ -140,6 +145,7 @@ namespace logweaver::impl::query {
             case round:
                 least = 1;
                 break;
+            case extract_date: case extract_tod:
             case negate: case logical_not: case is_null: case is_not_null: case exists:
             case length: case lower: case upper: case trim: case abs: case floor: case ceil: case sqrt:
             case count: case sum: case min: case max: case avg: case first: case last: case single:
@@ -209,7 +215,7 @@ namespace logweaver::impl::query {
 
         ResultType comparison(Opcode op, const ResultType& left, const ResultType& right)
         {
-            const auto common = common_type(left, right);
+            const auto common = comparison_type(left, right);
             if (!common)
                 fail(op, "expected compatible operands, got " + type_name(left) + " and " + type_name(right));
             if (!comparable(*common))
@@ -258,6 +264,10 @@ namespace logweaver::impl::query {
                     fail(op, "incompatible types " + type_name(type) + " and " + type_name(next));
             };
             switch (op) {
+            case extract_date: case extract_tod:
+                if (!is(*args[0], timestamp))
+                    fail(op, "requires a timestamp, got " + type_name(*args[0]));
+                return {op == extract_date ? date : time_of_day, nullable};
             case list: {
                 ResultType element{null};
                 for (const auto* arg : args)
@@ -325,6 +335,14 @@ namespace logweaver::impl::query {
     std::optional<ResultType> common_type(ResultType left, const ResultType& right)
     {
         if (!merge(left, right))
+            return std::nullopt;
+        return left;
+    }
+
+
+    std::optional<ResultType> comparison_type(ResultType left, const ResultType& right)
+    {
+        if (!merge(left, right, true))
             return std::nullopt;
         return left;
     }

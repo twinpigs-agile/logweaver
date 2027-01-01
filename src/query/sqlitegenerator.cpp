@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "sqlitegenerator.hpp"
 #include "sqlitelayout.hpp"
+#include "calendar.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -100,48 +101,9 @@ namespace logweaver::impl::query {
 
         ResultType compatible(const ResultType& a, const ResultType& b)
         {
-            auto type = common_type(a, b);
+            auto type = comparison_type(a, b);
             require(type.has_value(), "Incompatible analyzed operands");
             return std::move(*type);
-        }
-
-        // Common types determine the layout. Keep each numeric leaf in its
-        // original storage class for comparison, membership and selection.
-        Parts project(const Parts& values, const ResultType& from, const ResultType& to)
-        {
-            Parts output;
-            std::size_t index{};
-            const auto append = [&](auto&& self, const ResultType& input, const ResultType& target) -> void {
-                require(index < values.size(), "Missing value component");
-                if (is(input, ScalarType::null)) {
-                    output.insert(output.end(), width(target), values[index++]);
-                } else if (const auto* t = std::get_if<TupleType>(&input.shape)) {
-                    const auto* tuple_type = std::get_if<TupleType>(&target.shape);
-                    require(tuple_type && tuple_type->elements.size() == t->elements.size(), "Invalid tuple shape");
-                    const auto& elements = tuple_type->elements;
-                    output.push_back(values[index++]);
-                    for (std::size_t i = 0; i < elements.size(); ++i)
-                        self(self, t->elements[i], elements[i]);
-                } else {
-                    const auto count = width(input);
-                    require(count <= values.size() - index, "Incomplete record");
-                    for (std::size_t i = 0; i < count; ++i)
-                        output.push_back(values[index++]);
-                }
-            };
-            append(append, from, to);
-            require(index == values.size(), "Unexpected value component");
-            return output;
-        }
-
-        std::string compare(Opcode op, const Parts& left, const ResultType& a,
-                            const Parts& right, const ResultType& b)
-        {
-            if (std::holds_alternative<ScalarType>(a.shape) && std::holds_alternative<ScalarType>(b.shape))
-                return "(" + scalar(left) + comparison(op) + scalar(right) + ")";
-            const auto type = compatible(a, b);
-            return "(" + tuple_sql(project(left, a, type)) + comparison(op) +
-                   tuple_sql(project(right, b, type)) + ")";
         }
 
         struct Row {
@@ -222,15 +184,22 @@ namespace logweaver::impl::query {
         class Compiler {
         public:
             Compiler(const AnalyzedProgram& program, const QueryContext& context)
-                : program_(program), now_(context.now) {}
+                : program_(program), now_(context.now), offset_(context.utc_offset_minutes) {}
 
             GeneratedQuery generate(const DeliveryContext&, const Expr* navigation);
 
         private:
             std::string alias() { return "q" + std::to_string(++next_); }
+            void resolve_literals(const Expr* navigation);
             std::string parameter(const Value&);
             std::string limit(std::uint64_t);
-            std::string scope(const std::string& event) const;
+            std::string component(const std::string&, bool date);
+            Parts project(const Parts&, const ResultType&, const ResultType&);
+            std::string compare(Opcode, const Parts&, const ResultType&, const Parts&, const ResultType&);
+            std::optional<std::int64_t> constant_day(const Expr&) const;
+            std::string threshold(std::int64_t, bool lower);
+            std::string date_edge(Opcode, const Expr&, const Expr&, const Row&);
+            std::string scope(const std::string& event);
             const Expr& binding(BindingRef) const;
             const Expr& resolve(const Expr&) const;
             std::string shared_scalar(const Expr&);
@@ -253,7 +222,16 @@ namespace logweaver::impl::query {
             Timestamp now_;
             std::string now_parameter_;
             std::string horizon_;
+            calendar::Offset offset_;
+            std::string offset_parameter_;
+            struct DayBoundary {
+                calendar::Cut::Kind kind;
+                std::string parameter;
+            };
+            std::map<std::int64_t, DayBoundary> cuts_;
+            std::map<const LocalDateTime*, Timestamp> instants_;
             Parts bounds_;
+            Parts date_bounds_;
             std::deque<Definition> definitions_; // Stable references as dependencies are added.
             std::size_t next_{};
             std::map<const Expr*, std::string> shared_;
@@ -262,13 +240,91 @@ namespace logweaver::impl::query {
         };
 
 
+        // Common types determine the layout. Keep each numeric leaf in its
+        // original storage class for comparison, membership and selection.
+        Parts Compiler::project(const Parts& values, const ResultType& from, const ResultType& to)
+        {
+            Parts output;
+            std::size_t index{};
+            const auto append = [&](auto&& self, const ResultType& input, const ResultType& target) -> void {
+                require(index < values.size(), "Missing value component");
+                if (is(input, ScalarType::null)) {
+                    output.insert(output.end(), width(target), values[index++]);
+                } else if (is(input, ScalarType::timestamp) &&
+                           (is(target, ScalarType::date) || is(target, ScalarType::time_of_day))) {
+                    output.push_back(component(values[index++], is(target, ScalarType::date)));
+                } else if (const auto* t = std::get_if<TupleType>(&input.shape)) {
+                    const auto* tuple_type = std::get_if<TupleType>(&target.shape);
+                    require(tuple_type && tuple_type->elements.size() == t->elements.size(), "Invalid tuple shape");
+                    const auto& elements = tuple_type->elements;
+                    output.push_back(values[index++]);
+                    for (std::size_t i = 0; i < elements.size(); ++i)
+                        self(self, t->elements[i], elements[i]);
+                } else {
+                    const auto count = width(input);
+                    require(count <= values.size() - index, "Incomplete record");
+                    for (std::size_t i = 0; i < count; ++i)
+                        output.push_back(values[index++]);
+                }
+            };
+            append(append, from, to);
+            require(index == values.size(), "Unexpected value component");
+            return output;
+        }
+
+        std::string Compiler::compare(Opcode op, const Parts& left, const ResultType& a,
+                            const Parts& right, const ResultType& b)
+        {
+            const auto type = compatible(a, b);
+            const auto lhs = project(left, a, type);
+            const auto rhs = project(right, b, type);
+            return "(" + tuple_sql(lhs) + comparison(op) + tuple_sql(rhs) + ")";
+        }
+
+        // Resolve literals even in expressions that SQL lowering can fold
+        // away, such as IS NOT NULL or the count of a literal list.
+        void Compiler::resolve_literals(const Expr* navigation)
+        {
+            std::set<const AnalyzedQuery*> seen;
+            const auto visit = [&](auto&& self, const Expr& e) -> void {
+                if (const auto* v = std::get_if<Value>(&e.node)) {
+                    if (const auto* local = std::get_if<LocalDateTime>(v))
+                        instants_.emplace(local, offset_.resolve(*local));
+                } else if (const auto* f = std::get_if<ResolvedField>(&e.node)) {
+                    if (f->source)
+                        self(self, *f->source);
+                } else if (const auto* op = std::get_if<AnalyzedOperation>(&e.node)) {
+                    for (const auto& arg : op->operands)
+                        self(self, arg);
+                } else if (const auto* chain = std::get_if<AnalyzedComparisonChain>(&e.node)) {
+                    for (const auto& arg : chain->operands)
+                        self(self, arg);
+                } else if (const auto* q = std::get_if<AnalyzedSubquery>(&e.node)) {
+                    if (*q && seen.insert(q->get()).second) {
+                        if ((*q)->predicate)
+                            self(self, *(*q)->predicate);
+                        for (const auto& order : (*q)->order_by)
+                            self(self, order.expression);
+                    }
+                }
+            };
+            for (const auto& binding : program_.bindings)
+                visit(visit, binding.expression);
+            visit(visit, *program_.query.predicate);
+            if (navigation)
+                visit(visit, *navigation);
+        }
+
         std::string Compiler::parameter(const Value& v)
         {
             if (const auto* real = std::get_if<double>(&v); real && !std::isfinite(*real))
                 throw GenerationError(Error::unrepresentable_parameter, "Expected a finite real parameter");
             if (output_.parameters.size() >= 32766)
                 throw GenerationError(Error::backend_limit, "Too many SQLite parameters");
-            output_.parameters.push_back(v);
+            if (const auto* wall = std::get_if<LocalDateTime>(&v))
+                output_.parameters.emplace_back(instants_.at(wall));
+            else
+                output_.parameters.push_back(v);
             return "?" + std::to_string(output_.parameters.size());
         }
 
@@ -279,11 +335,83 @@ namespace logweaver::impl::query {
             return " LIMIT " + parameter(static_cast<std::int64_t>(count));
         }
 
-        std::string Compiler::scope(const std::string& event) const
+        std::string Compiler::component(const std::string& sql, bool date)
+        {
+            if (offset_parameter_.empty())
+                offset_parameter_ = parameter(offset_.minutes());
+            return (date ? "lw_date(" : "lw_tod(") + sql + ", " + offset_parameter_ + ")";
+        }
+
+        std::optional<std::int64_t> Compiler::constant_day(const Expr& input) const
+        {
+            const auto& e = resolve(input);
+            if (const auto* op = std::get_if<AnalyzedOperation>(&e.node); op && op->opcode == extract_date)
+                return constant_day(op->operands.front());
+            if (std::holds_alternative<Builtin>(e.node))
+                return offset_.local(now_).day;
+            if (const auto* literal = std::get_if<Value>(&e.node)) {
+                if (const auto* d = std::get_if<Date>(literal))
+                    return calendar::number(*d);
+                if (const auto* t = std::get_if<Timestamp>(literal))
+                    return offset_.local(*t).day;
+                if (const auto* wall = std::get_if<LocalDateTime>(literal))
+                    return offset_.local(instants_.at(wall)).day;
+            }
+            return {};
+        }
+
+        // A threshold is used only with the non-null event time column.
+        std::string Compiler::threshold(std::int64_t day, bool lower)
+        {
+            auto [it, inserted] = cuts_.try_emplace(day);
+            if (inserted) {
+                const auto cut = offset_.cut(day);
+                it->second.kind = cut.kind;
+                if (cut.kind == calendar::Cut::finite)
+                    it->second.parameter = parameter(cut.instant);
+            }
+            const auto& boundary = it->second;
+            if (boundary.kind != calendar::Cut::finite)
+                return (boundary.kind == calendar::Cut::before) == lower ? "IS NOT NULL" : "IS NULL";
+            return (lower ? ">= " : "< ") + boundary.parameter;
+        }
+
+        std::string Compiler::date_edge(Opcode code, const Expr& left, const Expr& right, const Row& row)
+        {
+            const auto direct = [](const Expr& e) {
+                const auto* op = std::get_if<AnalyzedOperation>(&e.node);
+                const auto& base = op && op->opcode == extract_date ? op->operands.front() : e;
+                const auto* f = std::get_if<ResolvedField>(&base.node);
+                return f && !f->source && f->index == static_cast<std::size_t>(Field::time);
+            };
+            if (!is(left.type, ScalarType::date) && !is(right.type, ScalarType::date))
+                return {};
+            const bool reverse = !direct(left);
+            if (reverse && !direct(right))
+                return {};
+            const auto day = constant_day(reverse ? left : right);
+            if (!day)
+                return {};
+            const auto test = [&](bool lower, bool next) {
+                return row.event + ".utc_ns " + threshold(*day + next, lower);
+            };
+            if (code == equal || code == not_equal) {
+                const auto begin = test(true, false);
+                const auto end = test(false, true);
+                return (code == equal ? "(" : "(NOT (") + begin + " AND " + end + (code == equal ? ")" : "))");
+            }
+            const bool lower = (code == greater || code == greater_equal) != reverse;
+            const bool inclusive = code == greater_equal || code == less_equal;
+            return "(" + test(lower, lower != inclusive) + ")";
+        }
+
+        std::string Compiler::scope(const std::string& event)
         {
             std::string sql = event + ".ingestion_id <= " + horizon_;
             for (const auto& bound : bounds_)
                 sql += " AND " + event + ".utc_ns " + bound;
+            for (const auto& bound : date_bounds_)
+                sql += " AND " + component(event + ".utc_ns", true) + " " + bound;
             return sql;
         }
 
@@ -343,10 +471,24 @@ namespace logweaver::impl::query {
             if (!delivery.limit)
                 throw GenerationError(Error::invalid_delivery, "Page size must be positive");
 
+            resolve_literals(navigation);
             const auto collect = [&](const auto& bounds, const std::string& sign) {
                 for (const auto& bound : bounds) {
-                    require(bound.value && is(bound.value->type, ScalarType::timestamp), "Invalid time bound");
-                    bounds_.push_back(sign + (bound.inclusive ? "= " : " ") + shared_scalar(*bound.value));
+                    require(bound.value && (is(bound.value->type, ScalarType::timestamp) ||
+                            (bound.calendar && is(bound.value->type, ScalarType::date))), "Invalid time bound");
+                    const auto& expr = *bound.value;
+                    const auto op = sign + (bound.inclusive ? "= " : " ");
+                    if (!bound.calendar) {
+                        bounds_.push_back(op + shared_scalar(expr));
+                        continue;
+                    }
+                    if (const auto day = constant_day(expr)) {
+                        const bool lower = sign == ">";
+                        bounds_.push_back(threshold(*day + (lower != bound.inclusive), lower));
+                        continue;
+                    }
+                    const auto rhs = shared_scalar(expr);
+                    date_bounds_.push_back(op + (is(expr.type, ScalarType::date) ? rhs : component(rhs, true)));
                 }
             };
             collect(program_.time_scope.lower, ">");
@@ -669,9 +811,14 @@ namespace logweaver::impl::query {
             Parts comparisons, computed;
             Parts prior;
             const auto name = alias();
+            Parts edges;
+            for (std::size_t i = 0; i < chain.operators.size(); ++i)
+                edges.push_back(date_edge(chain.operators[i], chain.operands[i], chain.operands[i + 1], row));
             for (std::size_t i = 0; i < chain.operands.size(); ++i) {
                 const auto& operand = chain.operands[i];
-                auto current = value(operand, row);
+                const bool need_left = i && edges[i - 1].empty();
+                const bool need_right = i < edges.size() && edges[i].empty();
+                auto current = need_left || need_right ? value(operand, row) : Parts{};
                 // Only calculated interior operands need a local SQL name.
                 if (i && i < chain.operators.size() &&
                     (std::holds_alternative<AnalyzedOperation>(operand.node) ||
@@ -684,9 +831,11 @@ namespace logweaver::impl::query {
                         part = name + "." + column;
                     }
                 }
-                if (i)
+                if (need_left)
                     comparisons.push_back(compare(chain.operators[i - 1], prior, item_type(chain.operands[i - 1]),
                                                   current, item_type(operand)));
+                else if (i)
+                    comparisons.push_back(edges[i - 1]);
                 prior = std::move(current);
             }
             auto result = "(" + join(comparisons, " AND ") + ")";
@@ -746,6 +895,8 @@ namespace logweaver::impl::query {
             }
             if (code >= equal && code <= greater_equal) {
                 require(args.size() == 2, "Missing comparison operand");
+                if (auto edge = date_edge(code, a, args[1], row); !edge.empty())
+                    return {std::move(edge)};
                 const auto left = value(a, row);
                 return {compare(code, left, input, value(args[1], row), item_type(args[1]))};
             }
@@ -758,6 +909,7 @@ namespace logweaver::impl::query {
             const bool real = is(result, ScalarType::real);
             const auto call = [&](const std::string& name) { return name + "(" + join(parts) + ")"; };
             switch (code) {
+            case extract_date: case extract_tod: return {component(x, code == extract_date)};
             case logical_and: return {"(" + join(parts, " AND ") + ")"};
             case logical_or: return {"(" + join(parts, " OR ") + ")"};
             case logical_not: return {"(NOT " + x + ")"};

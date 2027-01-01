@@ -15,7 +15,8 @@ namespace logweaver::impl::query {
         unknown_field, unknown_constant, duplicate_binding, reserved_binding,
         undefined_variable, cyclic_binding, invalid_node, invalid_arity, type_mismatch,
         unrelated_collections, invalid_main_predicate, invalid_subquery_predicate,
-        invalid_ordering, invalid_aggregate, invalid_chain, mixed_directions, missing_time_lower_bound
+        invalid_ordering, invalid_aggregate, invalid_chain, mixed_directions, missing_time_lower_bound,
+        invalid_date, invalid_time_of_day, invalid_offset
     };
 
     struct SemanticError : std::runtime_error {
@@ -90,6 +91,7 @@ namespace logweaver::impl::query {
         // Aliases an operand in the immutable, independently owned predicate.
         std::shared_ptr<const AnalyzedExpression> value;
         bool inclusive;
+        bool calendar{};
     };
 
     struct TimeScope {
@@ -112,6 +114,7 @@ namespace logweaver::impl::query {
     [[nodiscard]] std::string type_name(const ResultType& type);
     // Use the same recursive compatibility rules during analysis and lowering.
     [[nodiscard]] std::optional<ResultType> common_type(ResultType left, const ResultType& right);
+    [[nodiscard]] std::optional<ResultType> comparison_type(ResultType left, const ResultType& right);
     [[nodiscard]] bool comparable(const ResultType& type);
 
     // The program and predicate share local binding and subquery identities.

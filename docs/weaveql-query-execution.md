@@ -60,13 +60,20 @@ does not identify a replacement database or detect a changed predicate.
 
 | Request | Interpretation |
 | --- | --- |
-| `InitialRequest{page_size, direction}` | Read H from `database_state.last_ingestion_id` and sample T once. Start at the selected end of history through H. Default order is ascending. |
-| `HistoryRequest{origin, page_size, position, direction}` | Keep H and T. An optional position P in [0,H] excludes the anchor. Ascending returns IDs greater than P, descending returns IDs less than P, both bounded above by H. |
+| `InitialRequest{page_size, direction, utc_offset_minutes}` | Default to UTC. Read H from `database_state.last_ingestion_id` and sample T once. Start at the selected end of history through H. Default order is ascending. |
+| `HistoryRequest{origin, page_size, position, direction}` | Keep H, T and O. An optional position P in [0,H] excludes the anchor. Ascending returns IDs greater than P, descending returns IDs less than P, both bounded above by H. |
 | `IncrementRequest{origin, page_size, acknowledged}` | Start L at H or use the last accepted upper bound. Capture U in this call. Deliver (L,U] in ascending order. |
 | `Continuation{origin, page_size, remaining, page}` | Use a returned value directly. A historical page retains H, P and direction. An incremental page retains L, U and optional exclusive position C, with H ≤ L ≤ C ≤ U. Without C start after L. |
 
-`QueryOrigin{clock, history}` holds T in `clock.now` and H in `history`.
-Even an empty initial selection establishes both. For a navigation search,
+`QueryOrigin{clock, history}` holds T in `clock.now`, the signed offset O in
+`clock.utc_offset_minutes` and H in `history`. Even an empty initial selection
+establishes all three. The caller chooses −1439 through +1439 minutes at
+the start of a logical query. Pass the origin unchanged
+to retain [calendar semantics](weaveql-temporal-semantics.md) on every page
+and increment. A temporal generation failure carries its specific reason in
+`ExecutionError::generation_code` and releases the read transaction.
+
+For a navigation search,
 pass the analyzed search with the same origin and a directional anchor.
 A page of one finds the nearest matching event. Use the original program
 for neighbors of that hit. Positions constrain only main candidates.

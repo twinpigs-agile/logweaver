@@ -10,7 +10,9 @@ namespace logweaver::impl::query {
     // One execution-wide sample. The program defines its own history scope.
     struct QueryContext {
         Timestamp now;
-        explicit constexpr QueryContext(Timestamp now) noexcept : now(now) {}
+        int utc_offset_minutes{};
+        explicit constexpr QueryContext(Timestamp now, int offset = 0) noexcept
+            : now(now), utc_offset_minutes(offset) {}
     };
 
 } // namespace logweaver::impl::query

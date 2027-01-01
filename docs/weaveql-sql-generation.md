@@ -42,8 +42,9 @@ The [SQLite generator](../src/query/sqlitegenerator.cpp) performs these steps.
 1. Validate signed delivery coordinates and page size. Allocate numbered
    parameters in deterministic traversal order.
 2. Read the bounds from W1's `TimeScope`. Reuse the same bound operands in
-   the intact main predicate. Emit direct comparisons against `utc_ns` at
-   every event source. Independent computed bounds and scalar bindings can
+   the intact main predicate. Expose exact UTC ranges at every event source
+   for constant dates. Use local date extraction for dynamic cuts.
+   Independent computed bounds and scalar bindings can
    use materialized one-row CTEs. Reuse one parameter for `$NOW`.
 3. Follow resolved slots and collection identities. Name nested selections
    once per source. Generate local predicates, sort keys, limits and scalar
@@ -57,6 +58,12 @@ scope. This keeps mixed chains intact while exposing indexed ranges directly.
 Equality contributes two inclusive bounds. Every bound applies simultaneously,
 with no endpoint arithmetic. A missing upper bound leaves the interval open.
 A NULL required endpoint or contradictory bounds select no events.
+
+For [calendar comparisons](weaveql-temporal-semantics.md), the generator
+validates the signed minute offset and resolves combined date-time literals before folding
+expressions. Constant date equality uses two midnight cuts 86,400 seconds apart,
+inclusive below and exclusive above. A recurring time of day remains a
+filter. The context supplies the same offset to all nested selections.
 
 ## Statement, values and ownership
 
@@ -72,6 +79,9 @@ unused literals receive no slot. Only compiler aliases and schema names appear a
 | NULL | SQL NULL |
 | Boolean, integer, [severity](adr/0009-ascending-severity-codes.md) | INTEGER with Boolean 0/1 and public severity 0 through 7 |
 | Timestamp, duration | INTEGER signed nanoseconds, with distinct C++ alternatives |
+| Date | INTEGER Gregorian days relative to 1970-01-01 |
+| TimeOfDay | INTEGER nanoseconds since local midnight |
+| LocalDateTime | Resolve before binding as a Timestamp |
 | Real | Finite double |
 | Text | UTF-8 TEXT with byte length, including embedded zeros |
 | Binary | BLOB with byte length, including zero-length BLOB |
@@ -138,7 +148,7 @@ the same page instead starts at 5. Omit P for the first page. For a backward
 page from 6, use `HistoricalPage{8, 6, Direction::descending}` and limit 2.
 The generated position becomes `m.ingestion_id < ?3` and ordering becomes
 `DESC`, returning 5 then 4. Resume from the last delivered ID. Keep H and
-the original execution time fixed. A watermark cannot prevent retention.
+the original execution time and offset fixed. A watermark cannot prevent retention.
 
 For an incremental request `IncrementalPage{3, 7, 5}` with limit 2, the
 same ascending SQL uses U = 7 in slot 1 and C = 5 in slot 3. It returns
@@ -311,9 +321,10 @@ properties even when SQLite inlines a CTE or prunes unused columns.
 
 Use the project's schema 3 SQLite configuration with STRICT tables
 (SQLite 3.37 or later), CTEs, row values and core text functions. No
-optional SQLite math extension is required. The deterministic helpers in
+optional SQLite math extension is required. The helpers in
 [sqlitefunctions.cpp](../src/query/sqlitefunctions.cpp) propagate NULL.
-They have no database access or external state. The integer guard accepts
+All helpers use `SQLITE_DETERMINISTIC`. Calendar helpers take the same
+bound integer offset in minutes for every row. The integer guard accepts
 only SQLite INTEGER and returns INTEGER. The real guard and math functions
 accept numeric arguments and return REAL. Length accepts TEXT and returns
 INTEGER. Substring takes TEXT, an INTEGER start and optional INTEGER length
@@ -321,13 +332,15 @@ and returns TEXT. LIKE takes two TEXT values and returns INTEGER 0 or 1.
 
 | Helpers | Reason and result |
 | --- | --- |
+| lw_date, lw_tod | Map a signed UTC nanosecond and a numeric offset to a day number or wall-clock nanoseconds. |
 | lw_integer, lw_real | Inspect an integer result once without lossy conversion, or keep a finite real. Invalid results give NULL. |
 | lw_floor, lw_ceil, lw_sqrt, lw_power | Supply portable real math on builds without optional functions. Invalid domains give NULL. |
 | lw_length, lw_substring, lw_like | Preserve text after embedded NUL and consistent UTF-8 positions and pattern semantics. Return integer, text and Boolean respectively. |
 
 Semantic errors stay in the W1 analyzer. `GenerationError` distinguishes
 invalid delivery, unsupported operation or shape, unrepresentable parameter
-or limit, backend limits and inconsistent analyzed input. Supply nonnegative
+or limit, backend limits, inconsistent analyzed input and temporal errors
+such as invalid offsets or unrepresentable timestamp literals. Supply nonnegative
 watermarks, P in [0,H], L ≤ C ≤ U and a positive main page size. Zero is
 a valid watermark. All SQL limits must fit INT64_MAX.
 

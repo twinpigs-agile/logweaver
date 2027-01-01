@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 
 
 namespace logweaver::impl::query {
@@ -58,6 +59,20 @@ namespace logweaver::impl::query {
                 throw SemanticError(main ? Error::invalid_main_predicate : Error::invalid_subquery_predicate,
                     std::string(main ? "Main query" : "Subquery") +
                     " requires a scalar boolean predicate, got " + type_name(expression.type));
+        }
+
+        void validate(Date d)
+        {
+            using namespace std::chrono;
+            if (d.year < int(year::min()) || d.year > int(year::max()) || d.month > 12 || d.day > 31 ||
+                !year_month_day{year{d.year}, month{d.month}, day{d.day}}.ok())
+                throw SemanticError(Error::invalid_date, "Invalid Gregorian date");
+        }
+
+        void validate(TimeOfDay time)
+        {
+            if (time.ns < 0 || time.ns >= 86'400'000'000'000LL)
+                throw SemanticError(Error::invalid_time_of_day, "Expected a time from midnight up to but excluding 24:00");
         }
 
         bool current_time(const AnalyzedExpression& expression)
@@ -161,12 +176,23 @@ namespace logweaver::impl::query {
     AnalyzedExpression SemanticAnalyzer::visit(const Value& value, Source)
     {
         using enum ScalarType;
-        constexpr std::array types{null, boolean, integer, real, text, uuid, binary, timestamp, duration, severity};
+        constexpr std::array types{null, boolean, integer, real, text, uuid, binary, timestamp, duration, severity,
+                                   date, time_of_day, timestamp};
         static_assert(types.size() == std::variant_size_v<Value>);
         if (value.valueless_by_exception())
             throw SemanticError(Error::invalid_node, "Invalid literal");
         if (const auto* level = std::get_if<Severity>(&value); level && !valid_severity(*level))
             throw SemanticError(Error::invalid_node, "Invalid severity literal");
+        if (const auto* d = std::get_if<Date>(&value))
+            validate(*d);
+        if (const auto* t = std::get_if<TimeOfDay>(&value))
+            validate(*t);
+        if (const auto* local = std::get_if<LocalDateTime>(&value)) {
+            validate(local->date);
+            validate(local->time);
+            if (local->offset_minutes && !valid_utc_offset(*local->offset_minutes))
+                throw SemanticError(Error::invalid_offset, "UTC offset must be less than 24 hours in magnitude");
+        }
         const auto type = types[value.index()];
         return {value, {type, type == null}};
     }
@@ -290,16 +316,22 @@ namespace logweaver::impl::query {
         using enum Opcode;
         TimeScope scope;
         const auto edge = [&](Opcode code, const AnalyzedExpression& left, const AnalyzedExpression& right) {
-            const bool time_first = current_time(left);
-            if (!time_first && !current_time(right))
+            const auto direct = [](const AnalyzedExpression& e) {
+                const auto* op = std::get_if<AnalyzedOperation>(&e.node);
+                return current_time(e) || (op && op->opcode == extract_date && current_time(op->operands.front()));
+            };
+            const bool time_first = direct(left);
+            if (!time_first && !direct(right))
                 return;
             const auto& value = time_first ? right : left;
             const auto* type = std::get_if<ScalarType>(&value.type.shape);
-            if (!type || *type != ScalarType::timestamp || depends_on_events(value))
+            if (!type || (*type != ScalarType::timestamp && *type != ScalarType::date) || depends_on_events(value))
                 return;
 
             // Share the original typed operand even when both adjacent edges use it.
-            const TimeBoundary bound{{predicate, &value}, code == equal || code == less_equal || code == greater_equal};
+            const bool calendar = *type == ScalarType::date || !current_time(time_first ? left : right);
+            const TimeBoundary bound{{predicate, &value}, code == equal || code == less_equal || code == greater_equal,
+                                     calendar};
             const bool ascending = code == less || code == less_equal;
             if (code == equal || time_first != ascending)
                 scope.lower.push_back(bound);

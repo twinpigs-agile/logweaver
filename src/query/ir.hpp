@@ -21,7 +21,7 @@ namespace logweaver::impl::query {
     using Binary = std::vector<std::byte>;
     // NULL is nullptr. Timestamps and durations use signed integer nanoseconds.
     using Value = std::variant<std::nullptr_t, bool, std::int64_t, double, std::string, Uuid, Binary,
-                               Timestamp, Duration, Severity>;
+                               Timestamp, Duration, Severity, Date, TimeOfDay, LocalDateTime>;
 
     enum class Opcode {
         add, subtract, multiply, divide, modulo, negate,
@@ -32,7 +32,7 @@ namespace logweaver::impl::query {
         contains, starts_with, ends_with, like, concat, substring, length, lower, upper, trim,
         abs, round, floor, ceil, sqrt, power,
         count, sum, min, max, avg,
-        first, last, single
+        first, last, single, extract_date, extract_tod
     };
 
     struct Variable {

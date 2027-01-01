@@ -1,6 +1,7 @@
 // File: src/query/sqlitefunctions.cpp
 // SPDX-License-Identifier: GPL-3.0-only
 #include "sqlitefunctions.hpp"
+#include "calendar.hpp"
 
 #include <sqlite3.h>
 
@@ -80,7 +81,19 @@ namespace logweaver::impl::query {
                 function(ctx, argc, args);
             } catch (const std::bad_alloc&) {
                 sqlite3_result_error_nomem(ctx);
+            } catch (const std::exception& ex) {
+                sqlite3_result_error(ctx, ex.what(), -1);
+            } catch (...) {
+                sqlite3_result_error(ctx, "SQLite function failed", -1);
             }
+        }
+
+        template<bool date>
+        void component(sqlite3_context* ctx, int, sqlite3_value** args)
+        {
+            const calendar::Offset offset{sqlite3_value_int64(args[1])};
+            const auto value = offset.local(Timestamp{sqlite3_value_int64(args[0])});
+            sqlite3_result_int64(ctx, date ? value.day : value.tod);
         }
 
         void exact_integer(sqlite3_context* ctx, int, sqlite3_value** args)
@@ -167,7 +180,8 @@ namespace logweaver::impl::query {
             {"lw_sqrt", 1, invoke<root>}, {"lw_power", 2, invoke<power>},
             {"lw_floor", 1, invoke<floor_value>}, {"lw_ceil", 1, invoke<ceil_value>},
             {"lw_length", 1, invoke<length>}, {"lw_substring", 2, invoke<substring>},
-            {"lw_substring", 3, invoke<substring>}, {"lw_like", 2, invoke<like>}
+            {"lw_substring", 3, invoke<substring>}, {"lw_like", 2, invoke<like>},
+            {"lw_date", 2, invoke<component<true>>}, {"lw_tod", 2, invoke<component<false>>}
         };
         for (const auto& f : functions) {
             const int rc = sqlite3_create_function_v2(db, f.name, f.arity, SQLITE_UTF8 | SQLITE_DETERMINISTIC,
@@ -199,7 +213,12 @@ namespace logweaver::impl::query {
                     bytes[i + 8] = static_cast<unsigned char>(v.low >> (56 - 8 * i));
                 }
                 return sqlite3_bind_blob(statement, position, bytes.data(), 16, SQLITE_TRANSIENT);
-            } else if constexpr (std::is_same_v<T, Timestamp> || std::is_same_v<T, Duration>)
+            } else if constexpr (std::is_same_v<T, Date>)
+                return sqlite3_bind_int64(statement, position, calendar::number(v));
+            else if constexpr (std::is_same_v<T, LocalDateTime>)
+                return SQLITE_MISMATCH; // Resolved to Timestamp before binding.
+            else if constexpr (std::is_same_v<T, Timestamp> || std::is_same_v<T, Duration> ||
+                               std::is_same_v<T, TimeOfDay>)
                 return sqlite3_bind_int64(statement, position, v.ns);
             else
                 return sqlite3_bind_int64(statement, position, static_cast<sqlite3_int64>(v));

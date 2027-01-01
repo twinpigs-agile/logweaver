@@ -470,6 +470,11 @@ illustrates future syntax. The analyzer keeps the time expression symbolic.
 Nested selections inherit that scope and can filter, sort and limit events
 locally. Aggregates take explicit sequences. See the [event model](docs/adr/0008-event-oriented-weaveql-query-model.md).
 
+[Calendar comparisons](docs/weaveql-temporal-semantics.md) use the caller's
+fixed UTC offset in signed minutes (−1439 to +1439, default zero). A date
+can bound the history. A recurring time of day needs a separate lower bound.
+Durations always measure elapsed time. No timezone database is required.
+
 The [SQL generator](docs/weaveql-sql-generation.md) compiles an analyzed
 program and caller-supplied coordinates into a parameterized SQLite SELECT.
 It supports historical pages, incremental intervals and navigation filters.

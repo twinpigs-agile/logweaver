@@ -38,6 +38,20 @@ These ordinary comparisons establish the time scope shared by every nested
 selection. A nested predicate can narrow its own results. A historical page
 must use the original value of `$NOW` even if the user returns an hour later.
 
+### Choose one offset when starting a query
+
+Under [ADR 0015](adr/0015-fixed-utc-offsets-for-weaveql-calendar-operations.md), the future viewer may
+read the user's current UTC offset once or let the user specify a fixed
+offset. Pass the resulting signed minutes to the executor and show the
+choice alongside the query. Omission means UTC. For example, +60 shows
+11:00 UTC as noon in both January and July, even where historical civil
+time differed. See [calendar semantics](weaveql-temporal-semantics.md).
+
+Keep that number with the original clock sample when saving the selection.
+A change to the machine clock or location leaves the query unchanged.
+Choosing a new offset starts a new logical query. This is viewer guidance.
+The C++ executor already accepts the number and performs no host lookup.
+
 ### Three coordinates
 
 | Coordinate | Meaning | Viewer use |
@@ -75,7 +89,7 @@ per-viewer query session or a transaction spanning user interactions.
 The initial response returns H and enough information to continue. Each
 historical request carries the original query, H, a relevant position P,
 direction, page size and the execution context, including the original
-`$NOW`. Main and nested selections see only history through H. A forward
+`$NOW` and fixed offset. Main and nested selections see only history through H. A forward
 page resumes strictly above the relevant edge of the last page. A backward
 page resumes strictly below its opposite edge. The bound H applies in both
 directions, including while the user receives new events independently.
@@ -110,8 +124,8 @@ interval with no matches can advance L again.
 
 An event that occurred yesterday and arrived today is a new candidate.
 The time predicate still applies. The viewer decides how to label or display
-late arrivals. The original NOW remains fixed across all intervals and
-retries. A fresh query samples a new time. Detection of database replacement
+late arrivals. The original NOW and offset remain fixed across all intervals
+and retries. A fresh query samples a new time. Detection of database replacement
 and transport encoding remain open.
 
 ## Search without losing context

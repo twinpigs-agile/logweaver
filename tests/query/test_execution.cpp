@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <fstream>
 #include <limits>
 #include <string_view>
@@ -849,6 +850,404 @@ namespace logweaver::impl::query {
             EXPECT_TRUE(pull(db, program(op(logical_not, filter)), start.next.value()).events.empty());
             EXPECT_EQ(ids(pull(db, program(op(is_null, filter)), start.next.value())), Ids{2});
             EXPECT_EQ(samples, 1);
+        }
+
+        constexpr auto day_ns = 24 * hour;
+        constexpr auto minute_ns = hour / 60;
+        constexpr auto minimum_ns = std::numeric_limits<std::int64_t>::min();
+
+        // All expected instants in the fixtures are specified directly in UTC.
+        std::int64_t utc(int y, unsigned m, unsigned d, int h = 0, int minute = 0)
+        {
+            using namespace std::chrono;
+            return sys_days{year{y}/month{m}/day{d}}.time_since_epoch().count() * day_ns +
+                   h * hour + minute * minute_ns;
+        }
+
+        AnalyzedProgram bounded(Expression predicate)
+        {
+            return SemanticAnalyzer::analyze({.query = {
+                op(logical_and, op(greater_equal, Field::time, Value{Timestamp{minimum_ns}}), std::move(predicate))}});
+        }
+
+        class CalendarExecution : public WeaveQLExecution {
+        protected:
+            Ids select(Expression predicate, int minutes = 0)
+            {
+                auto db = reader();
+                return ids(pull(db, bounded(std::move(predicate)), InitialRequest{100, Direction::ascending, minutes}));
+            }
+        };
+
+        TEST_F(CalendarExecution, W33_C_ReusedLocalProgram)
+        {
+            const auto midnight = utc(2026, 7, 1);
+            for (auto h : {9, 10, 12, 16})
+                append(h, midnight + h * hour + 7);
+            auto db = reader();
+            const Date d{2026, 7, 1};
+            const auto noon = TimeOfDay::hms(12, 0, 0, 7);
+            const auto query = [&](std::optional<int> offset) {
+                return SemanticAnalyzer::analyze({.query = {
+                    op(equal, Field::time, Value{LocalDateTime{d, noon, offset}})}});
+            };
+            const auto local = query({});
+            EXPECT_EQ(ids(pull(db, local, InitialRequest{4})), Ids{12});
+            const auto positive = query(180);
+            const auto negative = query(-240);
+            for (int offset : {0, 120, -240}) {
+                const InitialRequest start{4, Direction::ascending, offset};
+                EXPECT_EQ(ids(pull(db, local, start)), Ids{offset == 0 ? 12 : offset == 120 ? 10 : 16});
+                EXPECT_EQ(ids(pull(db, positive, start)), Ids{9});
+                EXPECT_EQ(ids(pull(db, negative, start)), Ids{16});
+            }
+        }
+
+        TEST_F(CalendarExecution, W32_C_DateOrderingAndChains)
+        {
+            const auto start = utc(2024, 2, 29);
+            append(1, start - 1);
+            append(2, start);
+            append(3, start + 13 * hour);
+            append(4, start + day_ns - 1);
+            append(5, start + day_ns);
+            const Value d{Date{2024, 2, 29}}, next{Date{2024, 3, 1}};
+            const auto test = [&](Opcode code, Opcode reversed, const Ids& expected) {
+                EXPECT_EQ(select(op(code, Field::time, d)), expected);
+                EXPECT_EQ(select(op(reversed, d, Field::time)), expected);
+            };
+            test(equal, equal, {2,3,4});
+            test(not_equal, not_equal, {1,5});
+            test(less, greater, {1});
+            test(less_equal, greater_equal, {1,2,3,4});
+            test(greater, less, {5});
+            test(greater_equal, less_equal, {2,3,4,5});
+            const Ids leap{2,3,4};
+            EXPECT_EQ(select(ComparisonChain{{d, Field::time, next}, {less_equal, less}}), leap);
+            EXPECT_EQ(select(ComparisonChain{{d, Field::time, d}, {less_equal, less_equal}}), leap);
+            EXPECT_EQ(select(op(equal, op(extract_date, Field::time), d)), leap);
+            time = {start + 14 * hour};
+            EXPECT_EQ(select(ComparisonChain{{d, Field::time, Variable{"NOW"}}, {less_equal, less}}), (Ids{2,3}));
+            auto db = reader();
+            const auto input = SemanticAnalyzer::analyze({.bindings = {{"day", d}, {"alias", Variable{"day"}}},
+                .query = {op(equal, Field::time, Variable{"alias"})}});
+            EXPECT_EQ(ids(pull(db, input, InitialRequest{10})), leap);
+            append(6, -1);
+            append(7, 0);
+            EXPECT_EQ(select(op(equal, Field::time, Value{Date{1969, 12, 31}})), Ids{6});
+            EXPECT_EQ(select(op(equal, Field::time, Value{Date{1970, 1, 1}})), Ids{7});
+        }
+
+        TEST_F(CalendarExecution, W32_D_RecurringWallTime)
+        {
+            std::int64_t id{};
+            for (auto ns : std::array<std::int64_t, 11>{-1, 0, 30 * minute_ns - 1, 30 * minute_ns, 9 * hour,
+                     14 * hour + 30 * minute_ns, 14 * hour + 30 * minute_ns + 1, 18 * hour, 23 * hour,
+                     day_ns, day_ns + 14 * hour + 30 * minute_ns})
+                append(++id, ns);
+            const auto tod = [](unsigned h, unsigned m = 0) -> Value { return TimeOfDay::hms(h, m); };
+            EXPECT_EQ(select(op(equal, Field::time, tod(14, 30))), (Ids{6,11}));
+            EXPECT_EQ(select(op(equal, tod(0), Field::time)), (Ids{2,10}));
+            EXPECT_EQ(select(op(equal, op(extract_tod, Field::time), Value{TimeOfDay{day_ns - 1}})), Ids{1});
+            EXPECT_EQ(select(ComparisonChain{{tod(0), Field::time, tod(0, 30)}, {less_equal, less}}), (Ids{2,3,10}));
+            const Ids working{5,6,7,11};
+            EXPECT_EQ(select(ComparisonChain{{tod(9), Field::time, tod(18)}, {less_equal, less}}), working);
+            EXPECT_EQ(select(ComparisonChain{{tod(18), Field::time, tod(9)}, {greater, greater_equal}}), working);
+            EXPECT_EQ(select(op(logical_or, op(greater_equal, Field::time, tod(23)), op(less, Field::time, tod(6)))),
+                      (Ids{1,2,3,4,9,10}));
+            EXPECT_EQ(select(op(less, op(extract_tod, Field::time), op(extract_tod, Variable{"NOW"}))),
+                      (Ids{2,3,4,5,10}));
+        }
+
+        TEST_F(CalendarExecution, W33_A_DefaultAndExplicitUTC)
+        {
+            append(1, -1);
+            append(2, 0);
+            append(3, day_ns);
+            auto db = reader();
+            const auto input = SemanticAnalyzer::analyze({.query = {op(equal, Field::time, Value{Date{1970,1,1}})}});
+            const auto implicit = pull(db, input, InitialRequest{5});
+            const auto zero = pull(db, input, InitialRequest{5, Direction::ascending, 0});
+            EXPECT_EQ(ids(implicit), Ids{2});
+            EXPECT_EQ(implicit.events, zero.events);
+            EXPECT_EQ(implicit.start.origin.clock.utc_offset_minutes, 0);
+            EXPECT_EQ(zero.start.origin.clock.utc_offset_minutes, 0);
+        }
+
+        TEST_F(CalendarExecution, W33_B_FractionalHourOffsets)
+        {
+            const auto base = utc(2026,12,1);
+            append(1, base - 345 * minute_ns);
+            append(2, base - 330 * minute_ns);
+            append(3, base + 300 * minute_ns);
+            append(4, base + 1439 * minute_ns);
+            append(5, base - 1439 * minute_ns);
+            std::int64_t id{};
+            for (int offset : {345, 330, -300, -1439, 1439}) {
+                const Ids expected{++id};
+                EXPECT_EQ(select(op(equal, Field::time, Value{TimeOfDay{}}), offset), expected);
+                EXPECT_EQ(select(op(equal, Field::time, Value{LocalDateTime{{2026,12,1}, {}}}), offset), expected);
+            }
+        }
+
+        TEST_F(CalendarExecution, W33_C_ExplicitOffsetAndProjection)
+        {
+            const Date day{2026,12,1};
+            const auto t = TimeOfDay::hms(14,30,0,123);
+            append(1, utc(2026,12,1,12,30) + 123);
+            append(2, utc(2026,12,1,13,30) + 123);
+            append(3, utc(2026,12,1,14,30) + 123);
+            const Value absolute{LocalDateTime{day,t,120}};
+            EXPECT_EQ(select(op(equal, Field::time, Value{LocalDateTime{day,t}}), 60), Ids{2});
+            EXPECT_EQ(select(op(equal, Field::time, Value{LocalDateTime{day,t,0}}), 60), Ids{3});
+            EXPECT_EQ(select(op(equal, Field::time, absolute), 60), Ids{1});
+            EXPECT_EQ(select(op(logical_and, op(equal, Field::time, absolute),
+                op(equal, op(extract_tod, absolute), Value{TimeOfDay::hms(13,30,0,123)})), 60), Ids{1});
+            const Value next{LocalDateTime{{2026,12,2}, {}, 120}};
+            EXPECT_EQ(select(op(equal, Field::time, op(extract_date, next)), 60), (Ids{1,2,3}));
+        }
+
+        TEST_F(CalendarExecution, W33_D_CrossDateBoundaries)
+        {
+            const auto start = utc(2026,12,31,19);
+            append(1, start - 1);
+            append(2, start);
+            append(3, start + day_ns - 1);
+            append(4, start + day_ns);
+            const Value d{Date{2027,1,1}};
+            EXPECT_EQ(select(op(equal, d, Field::time), 300), (Ids{2,3}));
+            EXPECT_EQ(select(op(equal, d, Field::time), -300), (Ids{3,4}));
+            EXPECT_EQ(select(op(greater, d, Field::time), 300), Ids{1});
+            EXPECT_EQ(select(op(greater, Field::time, d), 300), Ids{4});
+            EXPECT_EQ(select(op(less_equal, Field::time, d), 300), (Ids{1,2,3}));
+            const auto input = SemanticAnalyzer::analyze({.query = {op(logical_and, op(equal, Field::time, d),
+                op(equal, op(count, subquery({})), Value{2}))}});
+            auto db = reader();
+            EXPECT_EQ(ids(pull(db, input, InitialRequest{10, Direction::ascending, 300})), (Ids{2,3}));
+        }
+
+        TEST_F(CalendarExecution, W33_E_RecurringLocalIntervals)
+        {
+            for (int i = 0; i < 2; ++i) {
+                const auto start = utc(2026,2,28,18,15) + i * day_ns;
+                append(4*i + 1, start - 1);
+                append(4*i + 2, start);
+                append(4*i + 3, start + 30 * minute_ns - 1);
+                append(4*i + 4, start + 30 * minute_ns);
+            }
+            const Value from{TimeOfDay{}}, until{TimeOfDay::hms(0,30)};
+            const Ids expected{2,3,6,7};
+            EXPECT_EQ(select(ComparisonChain{{from, Field::time, until}, {less_equal, less}}, 345), expected);
+            EXPECT_EQ(select(ComparisonChain{{until, Field::time, from}, {greater, greater_equal}}, 345), expected);
+            EXPECT_EQ(select(op(logical_or, op(greater_equal, Field::time, Value{TimeOfDay::hms(23,0)}),
+                                op(less, Field::time, until)), 345), (Ids{1,2,3,5,6,7}));
+        }
+
+        TEST_F(CalendarExecution, W33_F_OneOffsetThroughoutHistory)
+        {
+            std::int64_t id{};
+            for (const unsigned month : {1u,3u,6u,7u,10u,12u}) {
+                const unsigned day = month == 3 ? 29 : month == 10 ? 25 : 1;
+                const auto start = utc(2026,month,day,0,30);
+                append(++id, start);
+                append(++id, start + hour);
+                append(++id, utc(2026,month,day,11));
+                time = {start + day_ns};
+                EXPECT_EQ(select(op(equal, Field::time, op(subtract, Variable{"NOW"}, Value{Duration{day_ns}})),
+                                 60), Ids{id - 2});
+                const Value literal{LocalDateTime{{2026,month,day}, TimeOfDay::hms(2,30)}};
+                EXPECT_EQ(select(op(equal, Field::time, literal), 60), Ids{id - 1});
+            }
+            EXPECT_EQ(select(op(equal, Field::time, Value{TimeOfDay::hms(12,0)}), 60), (Ids{3,6,9,12,15,18}));
+            EXPECT_EQ(select(op(equal, Field::time, Value{TimeOfDay::hms(2,30)}), 60), (Ids{2,5,8,11,14,17}));
+            EXPECT_EQ(select(op(equal, Field::time, Value{TimeOfDay::hms(2,30)}), 120), (Ids{1,4,7,10,13,16}));
+        }
+
+        TEST_F(CalendarExecution, W33_G_ExtremeProjections)
+        {
+            append(1, minimum_ns);
+            append(2, minimum_ns + 1);
+            append(3, -1);
+            append(4, high - 1);
+            append(5, high);
+            const auto endpoint = [&](int offset, Date day, std::int64_t tod, std::int64_t id, int step) {
+                EXPECT_EQ(select(op(equal, Field::time, Value{day}), offset), id == 1 ? (Ids{1,2}) : (Ids{4,5}));
+                for (auto delta : {0, step}) {
+                    const Value wall{LocalDateTime{day, TimeOfDay{tod + delta}}};
+                    EXPECT_EQ(select(op(equal, Field::time, wall), offset), Ids{id + delta});
+                    EXPECT_EQ(select(op(equal, op(extract_tod, Field::time), Value{TimeOfDay{tod + delta}}),
+                                     offset), Ids{id + delta});
+                    EXPECT_EQ(select(op(equal, op(extract_date, wall), Value{day}), offset), (Ids{1,2,3,4,5}));
+                }
+            };
+            endpoint(-1439, {1677,9,20}, 823145224192LL, 1, 1);
+            endpoint(1439, {1677,9,22}, 703145224192LL, 1, 1);
+            endpoint(-1439, {2262,4,10}, 85696854775807LL, 5, -1);
+            endpoint(1439, {2262,4,12}, 85576854775807LL, 5, -1);
+            const Value before{Date{1600,1,1}}, after{Date{2400,1,1}};
+            EXPECT_TRUE(select(op(equal, Field::time, before), -1439).empty());
+            EXPECT_TRUE(select(op(greater_equal, Field::time, after), 1439).empty());
+            EXPECT_EQ(select(ComparisonChain{{before, Field::time, after}, {less, less}}, 1439), (Ids{1,2,3,4,5}));
+            EXPECT_EQ(select(op(equal, Field::time, Value{TimeOfDay{day_ns - minute_ns - 1}}), -1), Ids{3});
+        }
+
+        TEST_F(CalendarExecution, W32_F_SignedLimits)
+        {
+            append(1, minimum_ns);
+            append(2, -1);
+            append(3, 0);
+            append(4, high);
+            const LocalDateTime lo{{1677, 9, 21}, TimeOfDay::hms(0, 12, 43, 145224192)};
+            const LocalDateTime hi{{2262, 4, 11}, TimeOfDay::hms(23, 47, 16, 854775807)};
+            for (const auto& v : {lo, hi}) {
+                const Ids expected{v == lo ? 1 : 4};
+                EXPECT_EQ(select(op(equal, Field::time, Value{v})), expected);
+                EXPECT_EQ(select(op(equal, Field::time, Value{v.date})), expected);
+                EXPECT_EQ(select(op(equal, Field::time, Value{v.time})), expected);
+            }
+            EXPECT_EQ(select(op(equal, Field::time, Value{Date{2262,4,12}}), 330), Ids{4});
+            EXPECT_EQ(select(op(equal, Field::time, Value{TimeOfDay::hms(5,17,16,854775807)}), 330), Ids{4});
+            EXPECT_EQ(select(op(equal, Field::time, Value{Date{1677,9,20}}), -300), Ids{1});
+            EXPECT_TRUE(select(op(less, Field::time, Value{lo.date})).empty());
+            EXPECT_TRUE(select(op(greater, Field::time, Value{hi.date})).empty());
+            const Value ns{Duration{1}};
+            EXPECT_EQ(select(op(is_null, op(add, Field::time, ns))), Ids{4});
+            EXPECT_EQ(select(op(is_null, op(subtract, Field::time, ns))), Ids{1});
+            EXPECT_EQ(select(op(equal, op(add, ns, Field::time), Value{Timestamp{0}})), Ids{2});
+            time = {604'800'000'000'000LL};
+            const auto week = op(multiply, Value{Duration{day_ns}}, Value{7});
+            EXPECT_EQ(select(op(equal, op(subtract, Variable{"NOW"}, Field::time), week), 120), Ids{3});
+        }
+
+        TEST_F(CalendarExecution, W32_G_AlignedCollections)
+        {
+            append(1, -1);
+            append(2, 0);
+            append(3, hour);
+            append(4, day_ns);
+            const Value d{Date{1970,1,1}}, midnight{TimeOfDay{}};
+            for (const auto& v : {d, midnight}) {
+                const auto expected = select(op(equal, Field::time, v));
+                EXPECT_EQ(select(op(in, Field::time, op(list, v))), expected);
+                EXPECT_EQ(select(op(in, v, op(list, Field::time))), expected);
+                EXPECT_EQ(select(op(not_in, Field::time, op(list, v))), select(op(not_equal, Field::time, v)));
+            }
+            const auto events = subquery({.order_by = {{Field::time}}});
+            const auto stamps = field_of(events, Field::time);
+            const auto dates = op(extract_date, stamps);
+            const auto times = op(extract_tod, stamps);
+            const auto pair = op(tuple, dates, times);
+            const auto match = [&](const Value& a, const Value& b) {
+                return select(op(in, op(tuple, a, b), pair));
+            };
+            const Ids all_ids{1,2,3,4};
+            EXPECT_EQ(match(d, Value{TimeOfDay{hour}}), all_ids);
+            EXPECT_TRUE(match(Value{Date{1970,1,2}}, Value{TimeOfDay{hour}}).empty());
+            EXPECT_EQ(select(op(equal, Field::time, op(min, dates))), Ids{1});
+            EXPECT_EQ(select(op(equal, Field::time, op(max, dates))), Ids{4});
+            EXPECT_EQ(select(op(equal, Field::time, op(min, times))), (Ids{2,4}));
+            EXPECT_EQ(select(op(equal, Field::time, op(max, times))), Ids{1});
+            const auto endpoint = [&](Opcode which, const Expression& q) {
+                return op(extract_date, field_of(op(which, q), Field::time));
+            };
+            EXPECT_EQ(select(op(equal, Field::time, endpoint(first, events))), Ids{1});
+            EXPECT_EQ(select(op(equal, Field::time, endpoint(last, events))), Ids{4});
+            EXPECT_EQ(select(op(is_null, endpoint(single, events))), all_ids);
+            const auto one = subquery({.predicate = op(equal, Field::counter, Value{2})});
+            EXPECT_EQ(select(op(equal, Field::time, endpoint(single, one))), (Ids{2,3}));
+
+            const auto narrow = subquery({.predicate = op(equal, Field::time, midnight)});
+            const auto input = SemanticAnalyzer::analyze({
+                .bindings = {{"dates", dates}, {"copy", Variable{"dates"}}},
+                .query = {op(logical_and, op(equal, Field::time, d),
+                    op(equal, op(count, Variable{"dates"}), Value{2}),
+                    op(equal, op(max, Variable{"copy"}), d),
+                    op(equal, op(count, narrow), Value{1}))}});
+            auto db = reader();
+            EXPECT_EQ(ids(pull(db, input, InitialRequest{5})), (Ids{2,3}));
+        }
+
+        TEST_F(CalendarExecution, W33_H_ClockAndOffsetContinuations)
+        {
+            const auto base = utc(2026, 7, 1, 22, 15);
+            time = {base + hour};
+            const auto search = SemanticAnalyzer::analyze_search(
+                {.query = {op(logical_and, op(equal, Field::time, Value{Date{2026,7,2}}),
+                             op(less, Field::time, Variable{"NOW"}))}},
+                op(less, Field::time, Value{TimeOfDay::hms(0,30)}));
+            const auto& input = search.program();
+            append(1, base);
+            append(2, base + 30 * minute_ns);
+            append(3, base + 1);
+            append(4, base + hour);
+            auto db = reader({1});
+            const auto head = pull(db, input, InitialRequest{2, Direction::ascending, 120});
+            const auto origin = head.start.origin;
+            EXPECT_EQ(ids(head), Ids{1});
+            EXPECT_EQ(head.status, more_in_page);
+            time = {base + day_ns};
+            const auto check = [&](const QueryChunk& part, std::int64_t id) {
+                EXPECT_EQ(ids(part), Ids{id});
+                EXPECT_EQ(part.start.origin.clock.utc_offset_minutes, 120);
+                EXPECT_EQ(part.start.origin.clock.now, Timestamp{base + hour});
+            };
+            auto chunk = pull(db, input, head.next.value());
+            check(chunk, 2);
+            EXPECT_EQ(chunk.status, more_pages);
+            check(pull(db, input, chunk.next.value()), 3);
+            check(pull(db, input, head.next.value()), 2);
+            check(pull(db, search, HistoryRequest{origin, 1, 1}), 3);
+            check(pull(db, search, HistoryRequest{origin, 1, 3, desc}), 1);
+            append(5, base);
+            append(6, base + 1);
+            chunk = pull(db, input, IncrementRequest{origin, 2, 4});
+            check(chunk, 5);
+            append(7, base);
+            const auto rest = pull(db, input, chunk.next.value());
+            check(rest, 6);
+            EXPECT_EQ(rest.completed_through(), 6);
+            check(pull(db, input, IncrementRequest{origin, 2, 6}), 7);
+            EXPECT_EQ(samples, 1);
+            const auto independent = pull(db, input, InitialRequest{10, Direction::ascending, -300});
+            EXPECT_TRUE(independent.events.empty());
+            EXPECT_EQ(independent.start.origin.clock.utc_offset_minutes, -300);
+            EXPECT_EQ(independent.start.origin.clock.now, time);
+            check(pull(db, input, chunk.next.value()), 6);
+            EXPECT_EQ(db.read_attachment({2, 1, 1}).data, Binary{std::byte{1}});
+            write("DELETE FROM events WHERE ingestion_id=2");
+            check(pull(db, input, head.next.value()), 3);
+            expect_error(Error::not_found, [&] { (void)db.read_attachment({2, 0, 1}); });
+            idle(db);
+        }
+
+        TEST_F(CalendarExecution, W33_G_DiagnosticsAndRecovery)
+        {
+            using Code = GenerationErrorCode;
+            append(1, 0);
+            auto db = reader();
+            const auto reject = [&](Code expected, LocalDateTime literal, int minutes = 60) {
+                const auto input = SemanticAnalyzer::analyze({.query = {op(equal, Field::time, Value{literal})}});
+                try {
+                    (void)db.execute(input, InitialRequest{1, Direction::ascending, minutes});
+                    FAIL() << "Expected a temporal diagnostic";
+                } catch (const ExecutionError& e) {
+                    EXPECT_EQ(e.code, Error::generation);
+                    EXPECT_EQ(e.generation_code, expected) << e.what();
+                }
+                idle(db);
+                EXPECT_EQ(ids(pull(db, all, InitialRequest{1})), Ids{1});
+            };
+            const auto t = TimeOfDay::hms(2,30);
+            for (int offset : {-1440, 1440, std::numeric_limits<int>::min(), std::numeric_limits<int>::max()})
+                reject(Code::invalid_offset, {{2026,1,1}, t, 0}, offset);
+            const auto folded = program(op(is_not_null, Value{LocalDateTime{{2400,1,1}, t}}));
+            expect_error(Error::generation, [&] {
+                (void)db.execute(folded, InitialRequest{1, Direction::ascending, 120});
+            });
+            idle(db);
+            reject(Code::timestamp_out_of_range, {{32767,12,31}, t});
+            reject(Code::timestamp_out_of_range, {{1677,9,21}, TimeOfDay::hms(0,12,43,145224191), 0});
+            reject(Code::timestamp_out_of_range, {{2262,4,11}, TimeOfDay::hms(23,47,16,854775808)}, 0);
         }
 
     } // namespace
