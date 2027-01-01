@@ -49,7 +49,8 @@ struct QueryRequest {
     retryHistory @6 :Coordinates; retryIncrement @7 :Coordinates;
   }
 }
-struct QueryBlock { start @0 :Start; ids @1 :List(Int64); }
+struct EventIndexEntry { ingestionId @0 :Int64; utcNs @1 :Int64; }
+struct QueryBlock { start @0 :Start; entries @1 :List(EventIndexEntry); }
 enum Status { exhausted @0; morePages @1; }
 interface QueryReceiver {
   push @0 (block :QueryBlock) -> stream;
@@ -74,7 +75,8 @@ interface DatabaseObserver { changed @0 (state :DatabaseState) -> (); }
 interface Subscription { unsubscribe @0 () -> (); }
 # Holds the server delivery reservation for the result lifetime.
 interface Delivery {}
-interface LogReader $Cxx.allowCancellation {
+# A new interface ID rejects pre-index peers before any query can run.
+interface LogReader @0xdcfd1a4b310d5454 $Cxx.allowCancellation {
   query @0 (request :QueryRequest, receiver :QueryReceiver) -> (result :Outcome);
   getEvents @1 (ids :List(Int64)) -> (result :EventsResult, delivery :Delivery);
   readAttachment @2 (request :Range) -> (result :AttachmentResult, delivery :Delivery);

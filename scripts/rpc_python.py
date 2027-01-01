@@ -13,7 +13,7 @@ import capnp
 async def exercise(schema, port):
     class Receiver(schema.QueryReceiver.Server):
         def __init__(self, fail):
-            self.calls, self.ids = [], []
+            self.calls, self.entries = [], []
             self.entered = asyncio.Event()
             self.resume = asyncio.Event()
             self.fail = fail
@@ -25,14 +25,14 @@ async def exercise(schema, port):
                 await self.resume.wait()
                 if self.fail:
                     raise ValueError("rejected")
-            self.ids.extend(block.ids)
+            self.entries.extend((e.ingestionId, e.utcNs) for e in block.entries)
 
         async def drain(self, **kwargs):
             self.calls.append("drain")
 
         async def finish(self, block, status, **kwargs):
             self.calls.append("finish")
-            self.ids.extend(block.ids)
+            self.entries.extend((e.ingestionId, e.utcNs) for e in block.entries)
 
     class Observer(schema.DatabaseObserver.Server):
         async def changed(self, state, **kwargs):
@@ -46,7 +46,7 @@ async def exercise(schema, port):
     assert schema.Value.new_message(integer=-(2**63)).integer == -(2**63)
     assert schema.Uuid.new_message(high=2**64-1).high == 2**64-1
     assert schema.Value.new_message().which() == "null"
-    program = {"program": "time >= @1970-01-01T00:00Z"}
+    program = {"program": "time >= @1677-09-21T00:12:43.145224192Z"}
     assert (await reader.validate(request=program)).result.which() == "ok"
     initial = asyncio.get_running_loop().create_future()
     sub = (await reader.observe(observer=Observer())).subscription
@@ -81,7 +81,18 @@ async def exercise(schema, port):
             print("rejected", str(exc)[:120])
         else:
             assert case == "delay" and result.result.which() == "ok"
-            assert sink.ids == [1, 2] + list(range(4, 34))
+            ids = [i for i, _ in sink.entries]
+            assert ids == [1, 2] + list(range(4, 34))
+            times = {1: -(2**63), 2: 0, 5: -1, 6: 2**63 - 1}
+            assert sink.entries == [(i, times.get(i, i + 1)) for i in ids]
+            # ID 4 is the fixture's oversized single event.
+            for group in (ids[:2], ids[2:3], ids[3:]):
+                reply = await reader.getEvents(ids=group)
+                assert reply.result.which() == "events"
+                assert [(s.event.ingestionId, s.event.time) for s in reply.result.events] == [
+                    (i, times.get(i, i + 1)) for i in group]
+                del reply
+            print("signed UTC index and event bodies matched", flush=True)
             assert sink.calls == ["push"] * 8 + ["drain", "push", "push", "finish"]
         print(case, "after release", sink.calls, flush=True)
         await reader.getState()

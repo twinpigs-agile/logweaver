@@ -66,7 +66,10 @@ namespace logweaver::impl::query {
 
         Ids ids(const QueryChunk& chunk)
         {
-            return chunk.ingestion_ids;
+            Ids result;
+            for (auto entry : chunk.entries)
+                result.push_back(entry.ingestion_id);
+            return result;
         }
 
         class WeaveQLExecution : public ::testing::Test {
@@ -118,17 +121,52 @@ namespace logweaver::impl::query {
                 idle(db);
                 EXPECT_EQ(result.status == exhausted, !result.next);
                 if (result.next)
-                    EXPECT_FALSE(result.ingestion_ids.empty());
-                if (result.ingestion_ids.empty()) {
+                    EXPECT_FALSE(result.entries.empty());
+                if (result.entries.empty()) {
                     EXPECT_FALSE(result.first_id());
                     EXPECT_FALSE(result.last_id());
                 } else {
-                    EXPECT_EQ(result.first_id(), result.ingestion_ids.front());
-                    EXPECT_EQ(result.last_id(), result.ingestion_ids.back());
+                    EXPECT_EQ(result.first_id(), result.entries.front().ingestion_id);
+                    EXPECT_EQ(result.last_id(), result.entries.back().ingestion_id);
                 }
                 return result;
             }
         };
+
+        TEST_F(WeaveQLExecution, OriginalTimeNeverPositionsAPage)
+        {
+            using Entries = std::vector<EventIndexEntry>;
+            const Entries rows{{101, {1100}}, {102, {1300}}, {103, {1500}}, {104, {1200}}, {105, {1600}}};
+            for (auto entry : rows)
+                append(entry.ingestion_id, entry.time.ns);
+            auto db = reader();
+            const auto first = pull(db, all, InitialRequest{3});
+            ASSERT_EQ(first.entries, Entries(rows.begin(), rows.begin() + 3));
+            ASSERT_EQ(first.status, more_pages);
+            ASSERT_TRUE(first.next);
+            EXPECT_EQ(std::get<HistoricalPage>(first.next->page).position, 103);
+            const auto second = pull(db, all, *first.next);
+            EXPECT_EQ(second.entries, Entries(rows.begin() + 3, rows.end()));
+            EXPECT_EQ(second.last_id(), 105);
+            EXPECT_EQ(second.status, exhausted);
+            const auto reverse = pull(db, all, InitialRequest{5, desc});
+            EXPECT_EQ(reverse.entries, Entries(rows.rbegin(), rows.rend()));
+            append(106, 0);
+            append(107, high);
+            append(108, 0);
+            const auto late = pull(db, all, IncrementRequest{first.start.origin, 3, 105});
+            EXPECT_EQ(late.entries, (Entries{{106, {0}}, {107, {high}}, {108, {0}}}));
+            EXPECT_EQ(late.completed_through(), 108);
+            for (auto* page : {&first, &second, &reverse, &late}) {
+                const auto payload = db.get_events(ids(*page));
+                ASSERT_EQ(page->entries.size(), payload.results.size());
+                for (size_t i = 0; i < page->entries.size(); ++i) {
+                    const auto& event = payload.results[i].event;
+                    ASSERT_TRUE(event);
+                    EXPECT_EQ(page->entries[i], (EventIndexEntry{event->ingestion_id, event->time}));
+                }
+            }
+        }
 
         TEST_F(WeaveQLExecution, W43_E_OriginsCannotCrossDatabaseInstances)
         {
@@ -222,6 +260,16 @@ namespace logweaver::impl::query {
             EXPECT_NE(plan.find("SEARCH"), plan.npos) << plan;
             EXPECT_NE(plan.find("COVERING INDEX events_cover"), plan.npos) << plan;
             EXPECT_EQ(plan.find("TEMP B-TREE"), plan.npos) << plan;
+            for (auto direction : {"ASC", "DESC"}) {
+                const auto suffix = std::string(" FROM events AS m WHERE m.ingestion_id>? AND m.ingestion_id<=? "
+                                                "AND m.utc_ns>=? AND m.severity>=? ORDER BY m.ingestion_id ") +
+                                    direction + " LIMIT ?";
+                const auto before = sql.plan(("SELECT m.ingestion_id" + suffix).c_str());
+                const auto after = sql.plan(("SELECT m.ingestion_id, m.utc_ns" + suffix).c_str());
+                EXPECT_EQ(after, before);
+                EXPECT_NE(after.find("COVERING INDEX events_cover"), after.npos) << after;
+                EXPECT_EQ(after.find("TEMP B-TREE"), after.npos);
+            }
             const auto lookup = sql.plan("SELECT record_crc FROM events WHERE storage_id=? AND counter=?");
             EXPECT_NE(lookup.find("events_identity"), lookup.npos) << lookup;
         }
@@ -263,7 +311,7 @@ namespace logweaver::impl::query {
             const auto hit = pull(db,search,HistoryRequest{origin,1,1});
             ASSERT_EQ(ids(hit),Ids{4});
             EXPECT_EQ(hit.start.origin.parameters,origin.parameters);
-            const auto batch = db.get_events(hit.ingestion_ids);
+            const auto batch = db.get_events(ids(hit));
             ASSERT_TRUE(batch.results.at(0).event);
             EXPECT_EQ(batch.results[0].event->message,"msg");
             EXPECT_EQ(batch.results[0].event->utc_offset_minutes,600);
@@ -380,7 +428,7 @@ namespace logweaver::impl::query {
             auto db = reader();
             const auto selected = pull(db,all,InitialRequest{3});
             write("DELETE FROM events WHERE ingestion_id=20");
-            const auto batch = db.get_events(selected.ingestion_ids);
+            const auto batch = db.get_events(ids(selected));
             ASSERT_EQ(batch.results.size(),3u);
             EXPECT_EQ(batch.results[0].event->counter,10);
             EXPECT_FALSE(batch.results[1].event);
@@ -419,7 +467,7 @@ namespace logweaver::impl::query {
         {
             auto db = reader();
             const auto empty = pull(db, all, InitialRequest{4});
-            EXPECT_TRUE(empty.ingestion_ids.empty());
+            EXPECT_TRUE(empty.entries.empty());
             EXPECT_EQ(empty.start.origin.history, 0);
             EXPECT_EQ(empty.start.origin.clock.now, time);
             append(5, 40, 7);
@@ -429,7 +477,7 @@ namespace logweaver::impl::query {
                 auto chunk = pull(other, program(op(equal, Field::blob,
                     Value{Binary{std::byte{0}, std::byte{1}, std::byte{255}}})), InitialRequest{4});
                 EXPECT_EQ(ids(chunk), Ids{5});
-                auto data = other.get_events(chunk.ingestion_ids);
+                auto data = other.get_events(ids(chunk));
                 append(9);
                 EXPECT_EQ(ids(pull(other, all, InitialRequest{4})), (Ids{5,9}));
                 return data;
@@ -450,17 +498,17 @@ namespace logweaver::impl::query {
             auto exact = reader({2, 2 * bytes});
             auto chunk = pull(exact, all, InitialRequest{1'000'000});
             EXPECT_EQ(ids(chunk), (Ids{1,2}));
-            EXPECT_EQ(exact.get_events(chunk.ingestion_ids).bytes, 2 * bytes);
+            EXPECT_EQ(exact.get_events(ids(chunk)).bytes, 2 * bytes);
             EXPECT_EQ(chunk.next->remaining, 999998u);
             auto small = reader({10, 2 * bytes - 1});
-            expect_error(Error::request_limit, [&] { (void)small.get_events(chunk.ingestion_ids); });
+            expect_error(Error::request_limit, [&] { (void)small.get_events(ids(chunk)); });
             write("UPDATE events SET message=printf('%.*c',8192,'x') WHERE ingestion_id IN (3,4);"
                   "UPDATE events SET blob=zeroblob(4194304) WHERE ingestion_id=5");
             auto limited = reader({5, 3 * bytes});
             chunk = pull(limited, all, InitialRequest{huge});
             EXPECT_EQ(ids(chunk), (Ids{1,2,3,4,5}));
             EXPECT_EQ(ids(pull(limited,all,chunk.next.value())),Ids{6});
-            expect_error(Error::request_limit, [&] { (void)limited.get_events(chunk.ingestion_ids); });
+            expect_error(Error::request_limit, [&] { (void)limited.get_events(ids(chunk)); });
             for (const auto id : {3,4}) {
                 const auto one = limited.get_events(Ids{id});
                 EXPECT_EQ(one.results.at(0).event->message, std::string(8192, 'x'));
@@ -519,9 +567,9 @@ namespace logweaver::impl::query {
             EXPECT_EQ(ids(pull(db, all, backward.next.value())), Ids{8});
             write("DELETE FROM events WHERE ingestion_id IN (3,7)");
             EXPECT_EQ(ids(pull(db, all, first.next.value())), Ids{8});
-            EXPECT_TRUE(pull(db, bounded, first.next.value()).ingestion_ids.empty());
+            EXPECT_TRUE(pull(db, bounded, first.next.value()).entries.empty());
             const auto empty = pull(db, all, HistoryRequest{origin, 3, 8});
-            EXPECT_TRUE(empty.ingestion_ids.empty());
+            EXPECT_TRUE(empty.entries.empty());
             EXPECT_EQ(ids(pull(db, all, HistoryRequest{empty.start.origin, 1, 8, desc})), Ids{1});
         }
 
@@ -556,9 +604,9 @@ namespace logweaver::impl::query {
             EXPECT_EQ(ids(chunk), Ids{5});
             EXPECT_EQ(chunk.completed_through(), 5);
             EXPECT_EQ(ids(pull(db, query, IncrementRequest{origin, 2, 5})), Ids{6});
-            EXPECT_TRUE(pull(db, all, HistoryRequest{origin, 10}).ingestion_ids.empty());
+            EXPECT_TRUE(pull(db, all, HistoryRequest{origin, 10}).entries.empty());
             const auto none = pull(db, program(Value{false}), IncrementRequest{origin, 2, 1});
-            EXPECT_TRUE(none.ingestion_ids.empty());
+            EXPECT_TRUE(none.entries.empty());
             EXPECT_EQ(none.completed_through(), 6);
         }
 
@@ -641,7 +689,7 @@ namespace logweaver::impl::query {
             EXPECT_EQ(ids(pull(db, errors, HistoryRequest{origin, 1, 9, desc})), Ids{3});
             EXPECT_EQ(ids(pull(db, named, HistoryRequest{origin, 1, 3})), Ids{9});
             EXPECT_EQ(ids(pull(db, named.program(), HistoryRequest{origin, 2, 3})), (Ids{6,9}));
-            EXPECT_TRUE(pull(db, errors, HistoryRequest{origin, 1, 9}).ingestion_ids.empty());
+            EXPECT_TRUE(pull(db, errors, HistoryRequest{origin, 1, 9}).entries.empty());
         }
 
         TEST_F(WeaveQLExecution, G_IndividualEventsAndIndex)
@@ -652,13 +700,13 @@ namespace logweaver::impl::query {
             auto db = reader({1});
             const auto page = pull(db, all, InitialRequest{2});
             QueryExecutor& executor = db;
-            const auto one = executor.get_events(page.ingestion_ids);
+            const auto one = executor.get_events(ids(page));
             EXPECT_EQ(one.results.front().event->ingestion_id, 1);
             const auto last = executor.get_events(Ids{7});
             EXPECT_EQ(last.results.front().event->attachment, (AttachmentInfo{"raw", 4194304}));
             idle(db);
             const auto next = pull(db, all, page.next.value());
-            const auto data = executor.get_events(next.ingestion_ids);
+            const auto data = executor.get_events(ids(next));
             EXPECT_EQ(*data.results.at(0).event, *last.results.at(0).event);
             write("DELETE FROM events WHERE ingestion_id=1");
             for (const auto id : {1,2})
@@ -797,7 +845,7 @@ namespace logweaver::impl::query {
             const auto held = pull(db, all, InitialRequest{2});
             EXPECT_EQ(ids(held), Ids{1});
             EXPECT_EQ(held.start.origin.history, 1);
-            EXPECT_TRUE(pull(db, all, held.start).ingestion_ids.empty());
+            EXPECT_TRUE(pull(db, all, held.start).entries.empty());
             EXPECT_EQ(ids(held), Ids{1});
         }
 
@@ -884,11 +932,11 @@ namespace logweaver::impl::query {
             EXPECT_EQ(std::get<IncrementalPage>(part.next->page).continuation, 9);
             write("DELETE FROM events WHERE ingestion_id=11");
             const auto end = pull(db, matches, part.next.value());
-            EXPECT_TRUE(end.ingestion_ids.empty());
+            EXPECT_TRUE(end.entries.empty());
             EXPECT_EQ(end.completed_through(), 11);
             append(12, 1);
             EXPECT_EQ(ids(pull(db, matches, HistoryRequest{original.start.origin, 3})), Ids{1});
-            EXPECT_TRUE(pull(db, matches, IncrementRequest{original.start.origin, 3, 11}).ingestion_ids.empty());
+            EXPECT_TRUE(pull(db, matches, IncrementRequest{original.start.origin, 3, 11}).entries.empty());
         }
 
         TEST_F(WeaveQLExecution, E_OpenUpperBoundDoesNotMoveLowerBound)
@@ -965,7 +1013,7 @@ namespace logweaver::impl::query {
             };
             const auto ordinary = pull(db, all, InitialRequest{10});
             EXPECT_EQ(ids(ordinary), (Ids{1,2,3,4,5}));
-            EXPECT_EQ(db.get_events(ordinary.ingestion_ids).results.front().event->attachment.size, 4194304u);
+            EXPECT_EQ(db.get_events(ids(ordinary)).results.front().event->attachment.size, 4194304u);
             for (auto end : {first, last}) {
                 const auto projected = run(op(end, field_of(events, Field::pid)));
                 EXPECT_EQ(projected, Ids{end == first ? 1 : 5});
@@ -1062,7 +1110,7 @@ namespace logweaver::impl::query {
                 const auto chunk = pull(db, input, InitialRequest{10});
                 EXPECT_EQ(ids(chunk), (Ids{1,2,3,4,5}));
                 const std::array sizes{0u, 3u, 65536u, 1048576u, 4194304u};
-                const auto data = db.get_events(chunk.ingestion_ids);
+                const auto data = db.get_events(ids(chunk));
                 for (std::size_t i = 0; i < sizes.size(); ++i)
                     EXPECT_EQ(data.results.at(i).event->attachment.size, sizes[i]);
                 EXPECT_EQ(data.bytes, 5 * (sizeof(RetrievedEvent) + 16));
@@ -1098,7 +1146,7 @@ namespace logweaver::impl::query {
             const auto input = program(op(equal, field_of(begin, Field::message), Value{text}));
             const auto part = pull(db, input, InitialRequest{10});
             EXPECT_EQ(ids(part), Ids{1});
-            const auto data = db.get_events(part.ingestion_ids);
+            const auto data = db.get_events(ids(part));
             EXPECT_GT(data.bytes, 1024u);
             EXPECT_EQ(data.results.at(0).event->message, text);
             EXPECT_EQ(data.results.at(0).event->tag, std::string(131072, 't'));
@@ -1135,8 +1183,8 @@ namespace logweaver::impl::query {
             EXPECT_EQ(ids(part), Ids{4});
             EXPECT_EQ(part.completed_through(), 4);
             write("DELETE FROM events WHERE ingestion_id=1");
-            EXPECT_TRUE(pull(db, input, start.next.value()).ingestion_ids.empty());
-            EXPECT_TRUE(pull(db, program(op(logical_not, filter)), start.next.value()).ingestion_ids.empty());
+            EXPECT_TRUE(pull(db, input, start.next.value()).entries.empty());
+            EXPECT_TRUE(pull(db, program(op(logical_not, filter)), start.next.value()).entries.empty());
             EXPECT_EQ(ids(pull(db, program(op(is_null, filter)), start.next.value())), Ids{2});
             EXPECT_EQ(samples, 1);
         }
@@ -1258,7 +1306,7 @@ namespace logweaver::impl::query {
             const auto implicit = pull(db, input, InitialRequest{5});
             const auto zero = pull(db, input, InitialRequest{5, Direction::ascending, 0});
             EXPECT_EQ(ids(implicit), Ids{2});
-            EXPECT_EQ(implicit.ingestion_ids, zero.ingestion_ids);
+            EXPECT_EQ(implicit.entries, zero.entries);
             EXPECT_EQ(implicit.start.origin.clock.utc_offset_minutes, 0);
             EXPECT_EQ(zero.start.origin.clock.utc_offset_minutes, 0);
         }
@@ -1498,7 +1546,7 @@ namespace logweaver::impl::query {
             check(pull(db, input, IncrementRequest{origin, 2, 6}), 7);
             EXPECT_EQ(samples, 1);
             const auto independent = pull(db, input, InitialRequest{10, Direction::ascending, -300});
-            EXPECT_TRUE(independent.ingestion_ids.empty());
+            EXPECT_TRUE(independent.entries.empty());
             EXPECT_EQ(independent.start.origin.clock.utc_offset_minutes, -300);
             EXPECT_EQ(independent.start.origin.clock.now, time);
             check(pull(db, input, chunk.next.value()), 6);
@@ -1562,7 +1610,7 @@ namespace logweaver::impl::query {
             auto chunk = pull(db, plan, InitialRequest{2, Direction::ascending, 60, values});
             EXPECT_EQ(ids(chunk), Ids{1});
             data[1].expression = Value{"host' OR 1=1 --"};
-            EXPECT_TRUE(pull(db, plan, InitialRequest{2, Direction::ascending, 60, bind_parameters(plan,data)}).ingestion_ids.empty());
+            EXPECT_TRUE(pull(db, plan, InitialRequest{2, Direction::ascending, 60, bind_parameters(plan,data)}).entries.empty());
             EXPECT_EQ(ids(pull(db, plan, chunk.next.value())), Ids{2});
             EXPECT_EQ(chunk.next->origin.parameters, values);
             expect_error(Error::generation, [&] { (void)db.execute(plan, InitialRequest{2}); });
@@ -1722,7 +1770,7 @@ namespace logweaver::impl::query {
             const auto head = pull(db, plan, InitialRequest{2,Direction::ascending,60,bind_parameters(plan,inputs)});
             const auto origin = head.start.origin;
             ASSERT_EQ(ids(head), Ids{1});
-            const auto first_data = db.get_events(head.ingestion_ids);
+            const auto first_data = db.get_events(ids(head));
             EXPECT_GT(first_data.bytes, 512u);
             EXPECT_EQ(first_data.results[0].event->utc_offset_minutes, 120);
             EXPECT_EQ(first_data.results[0].event->attachment.size, 3u);
@@ -1753,7 +1801,7 @@ namespace logweaver::impl::query {
             EXPECT_EQ(tail.start.origin.clock.now, Timestamp{base+hour});
             EXPECT_EQ(tail.start.origin.parameters, origin.parameters);
             EXPECT_EQ(ids(pull(db, search, IncrementRequest{origin,2,6})), Ids{7});
-            EXPECT_TRUE(pull(db, search, IncrementRequest{origin,2,7}).ingestion_ids.empty());
+            EXPECT_TRUE(pull(db, search, IncrementRequest{origin,2,7}).entries.empty());
             EXPECT_EQ(samples, 1);
         }
 
@@ -1839,7 +1887,7 @@ namespace logweaver::impl::query {
                     const auto plan = SemanticAnalyzer::analyze({.query = {op(logical_and,
                         op(greater_equal, Field::time, op(subtract, Variable{"NOW"}, Value{Duration{hour}})),
                         op(greater_equal, Field::severity, Value{Severity::error}))}});
-                    EXPECT_EQ(pull(db,plan,InitialRequest{20}).ingestion_ids, result.ingestion_ids);
+                    EXPECT_EQ(pull(db,plan,InitialRequest{20}).entries, result.entries);
                 }
                 ++number;
             }

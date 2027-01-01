@@ -19,6 +19,14 @@ namespace logweaver::impl::rpc
 {
     using Clock = std::chrono::steady_clock;
     using Ids = std::vector<int64_t>;
+    Ids identifiers(std::span<const q::EventIndexEntry> entries)
+    {
+        Ids ids;
+        ids.reserve(entries.size());
+        for (auto entry : entries)
+            ids.push_back(entry.ingestion_id);
+        return ids;
+    }
     using Reader = wire::LogReader::Client;
     using Wait = kj::WaitScope;
     constexpr auto all = "time >= @1970-01-01T00:00Z";
@@ -55,7 +63,7 @@ namespace logweaver::impl::rpc
     };
     struct Page {
         Origin origin;
-        Ids ids;
+        std::vector<q::EventIndexEntry> entries;
         unsigned calls{}, pushes{}, finished{}, delay{}, fail{}, largest{};
         Gate gate;
         bool holdAccepted{};
@@ -78,10 +86,10 @@ namespace logweaver::impl::rpc
             auto append = [this, b, final, n] {
                 KJ_REQUIRE(page.fail != n, "receiver failed");
                 auto start = Clock::now();
-                auto ids = b.getIds();
-                page.largest = std::max(page.largest, ids.size());
-                for (auto id : ids)
-                    page.ids.push_back(id);
+                auto entries = b.getEntries();
+                page.largest = std::max(page.largest, entries.size());
+                for (auto entry : entries)
+                    page.entries.push_back({entry.getIngestionId(), {entry.getUtcNs()}});
                 page.copy += elapsed(start);
                 if (final)
                     ++page.finished;
@@ -275,12 +283,12 @@ namespace logweaver::impl::rpc
             success(call.send().wait(w));
             auto local = native.execute(plan, q::InitialRequest{n});
             KJ_REQUIRE(p.origin.history == initial && p.origin.minutes == 60 && p.finished == 1 && p.largest <= 3);
-            KJ_REQUIRE(p.ids == local.ingestion_ids && p.pushes == (p.ids.size() - 1) / 3);
+            KJ_REQUIRE(p.entries == local.entries && p.pushes == (p.entries.size() - 1) / 3);
             KJ_REQUIRE((p.status == wire::Status::EXHAUSTED) == (n >= 39));
         }
         Page empty;
         success(request(db, empty, 3, "time >= @2100-01-01T00:00Z").send().wait(w));
-        KJ_REQUIRE(empty.ids.empty() && empty.finished == 1 && empty.pushes == 0);
+        KJ_REQUIRE(empty.entries.empty() && empty.finished == 1 && empty.pushes == 0);
         Page bad;
         auto invalid = request(db, bad, 0).send().wait(w);
         KJ_REQUIRE(invalid.getResult().getError().getCategory() == Kind::COORDINATES && bad.calls == 0);
@@ -291,7 +299,7 @@ namespace logweaver::impl::rpc
         par.initType().setScalar(wire::Scalar::INTEGER);
         par.initValue().setInteger(23);
         success(typed.send().wait(w));
-        KJ_REQUIRE(bound.ids == Ids({1, 2}));
+        KJ_REQUIRE(identifiers(bound.entries) == Ids({1, 2}));
         Page missing;
         auto noValue = request(db, missing, 1, "time >= @1970-01-01T00:00Z AND pid=$id");
         auto decl = noValue.getRequest().getInput().initParameters(1)[0];
@@ -309,7 +317,7 @@ namespace logweaver::impl::rpc
         bound.origin.write(tc);
         tc.initPosition().setId(2);
         success(againTyped.send().wait(w));
-        KJ_REQUIRE(boundNext.origin == bound.origin && boundNext.ids == Ids({4, 5}));
+        KJ_REQUIRE(boundNext.origin == bound.origin && identifiers(boundNext.entries) == Ids({4, 5}));
         Page baseline;
         success(request(db, baseline, 1).send().wait(w));
         auto origin = baseline.origin;
@@ -323,7 +331,7 @@ namespace logweaver::impl::rpc
             origin.write(c);
             c.initPosition().setId(6);
             success(call.send().wait(w));
-            KJ_REQUIRE(p.origin == origin && p.ids == Ids({down ? 5 : 7}));
+            KJ_REQUIRE(p.origin == origin && identifiers(p.entries) == Ids({down ? 5 : 7}));
         }
         for (auto stage : {1, 2, 3}) {
             Page p;
@@ -332,7 +340,7 @@ namespace logweaver::impl::rpc
             p.gate.wait(w);
             Page other;
             success(request(db, other, 7).send().wait(w));
-            KJ_REQUIRE(other.ids.size() == 7);
+            KJ_REQUIRE(other.entries.size() == 7);
             verifyEvents(db, w, native, {2, 3, 1, 2, 90});
             KJ_REQUIRE(range(db, 1, 5, 20).wait(w).getResult().getChunk().getBytes().size() == 20);
             auto v = db.validateRequest();
@@ -340,17 +348,17 @@ namespace logweaver::impl::rpc
             success(v.send().wait(w));
             KJ_REQUIRE(state(db, w) == initial);
             KJ_REQUIRE(!pending.poll(w) && p.calls == unsigned(stage) && !p.finished &&
-                       p.ids.size() == size_t(stage - 1) * 3);
+                       p.entries.size() == size_t(stage - 1) * 3);
             p.gate.open();
             success(pending.wait(w));
-            KJ_REQUIRE(p.ids == Ids({1, 2, 4, 5, 6, 7, 8, 9, 10}) && p.finished == 1);
+            KJ_REQUIRE(identifiers(p.entries) == Ids({1, 2, 4, 5, 6, 7, 8, 9, 10}) && p.finished == 1);
         }
         Page overflow;
         auto failed =
             request(db, overflow, 40, "time >= @1970-01-01T00:00Z AND SUM([counter, 9223372036854775795]) > 0")
                 .send()
                 .wait(w);
-        KJ_REQUIRE(failed.getResult().isError() && !overflow.finished && !overflow.ids.empty());
+        KJ_REQUIRE(failed.getResult().isError() && !overflow.finished && !overflow.entries.empty());
         Page fail;
         fail.fail = 2;
         bool rejected = false;
@@ -359,7 +367,7 @@ namespace logweaver::impl::rpc
         } catch (const kj::Exception&) {
             rejected = true;
         }
-        KJ_REQUIRE(rejected && !fail.finished && fail.ids.size() == 3);
+        KJ_REQUIRE(rejected && !fail.finished && fail.entries.size() == 3);
         verifyEvents(db, w, native, {});
         verifyEvents(db, w, native, {4});
         verifyEvents(db, w, native, Ids(1000, 1));
@@ -382,7 +390,7 @@ namespace logweaver::impl::rpc
         origin.write(z);
         z.setAcknowledged(40);
         success(inc.send().wait(w));
-        KJ_REQUIRE(zero.ids.empty() && zero.origin.upper == 40);
+        KJ_REQUIRE(zero.entries.empty() && zero.origin.upper == 40);
 
         daemon::Sql writer(file);
         Notifications slow, fast;
@@ -392,8 +400,10 @@ namespace logweaver::impl::rpc
         auto b = observe(db, fast, w);
         fast.ready.promise.wait(w);
         fast.ready = kj::newPromiseAndFulfiller<void>();
-        for (int i = 41; i <= 45; i++)
+        for (int i = 41; i <= 45; i++) {
             insert(writer, i);
+            KJ_REQUIRE(state(db, w).last_ingestion_id == i);
+        }
         while (fast.values.back() != 45) {
             fast.ready.promise.wait(w);
             fast.ready = kj::newPromiseAndFulfiller<void>();
@@ -409,8 +419,9 @@ namespace logweaver::impl::rpc
         origin.write(dc);
         dc.setAcknowledged(40);
         success(delta.send().wait(w));
-        KJ_REQUIRE(part.ids == Ids({41, 42}) && part.origin.upper == 45 && part.status == wire::Status::MORE_PAGES);
+        KJ_REQUIRE(identifiers(part.entries) == Ids({41, 42}) && part.origin.upper == 45 && part.status == wire::Status::MORE_PAGES);
         insert(writer, 46);
+        KJ_REQUIRE(state(db, w).last_ingestion_id == 46);
         Page tail;
         auto retry = request(db, tail, 3);
         auto rc = retry.getRequest().initRetryIncrement();
@@ -419,14 +430,14 @@ namespace logweaver::impl::rpc
         rc.setRemaining(3);
         rc.initPosition().setId(42);
         success(retry.send().wait(w));
-        KJ_REQUIRE(tail.ids == Ids({43, 44, 45}) && tail.origin == part.origin);
+        KJ_REQUIRE(identifiers(tail.entries) == Ids({43, 44, 45}) && tail.origin == part.origin);
         Page filtered;
         auto filter = request(db, filtered, 5, "time >= @1970-01-01T00:00Z AND severity = @fatal");
         auto fc = filter.getRequest().initIncrement();
         origin.write(fc);
         fc.setAcknowledged(45);
         success(filter.send().wait(w));
-        KJ_REQUIRE(filtered.ids.empty() && filtered.origin.upper == 46 &&
+        KJ_REQUIRE(filtered.entries.empty() && filtered.origin.upper == 46 &&
                    filtered.status == wire::Status::EXHAUSTED);
         fast.ready.promise.wait(w);
         KJ_REQUIRE(slow.values.size() == 2);
@@ -440,7 +451,7 @@ namespace logweaver::impl::rpc
         origin.write(hc);
         hc.initPosition().setId(2);
         success(h.send().wait(w));
-        KJ_REQUIRE(history.ids.front() == 4 && history.ids.back() == 40);
+        KJ_REQUIRE(history.entries.front().ingestion_id == 4 && history.entries.back().ingestion_id == 40);
         auto sub = observe(db, disconnected, w);
         disconnected.ready.promise.wait(w);
 
@@ -463,7 +474,7 @@ namespace logweaver::impl::rpc
         canceled.gate.open();
         Page again;
         success(request(db, again, 1).send().wait(w));
-        KJ_REQUIRE(again.ids == Ids({1}) && !canceled.finished);
+        KJ_REQUIRE(identifiers(again.entries) == Ids({1}) && !canceled.finished);
         return origin;
     }
     // Measure only our own fixture socket. Standalone schema sizes exclude RPC overhead.
@@ -495,20 +506,20 @@ namespace logweaver::impl::rpc
                  Page& canceled, kj::AsyncIoStream& stream, Reader& peer, bool remoteFirst)
     {
         q::ChunkLimits limits;
-        limits.max_identifiers = 8192;
+        limits.max_entries = 8192;
         q::SQLiteQueryExecutor native(file, limits);
         auto t = Clock::now();
         for (int i = 0; i < 40; ++i)
             (void)state(db, w);
         double round = elapsed(t) / 40;
         auto plan = q::analyze_text(all);
-        Ids local;
+        std::vector<q::EventIndexEntry> local;
         q::QueryRequest next = q::InitialRequest{uint64_t(rows)};
         auto compare = [&] {
             auto start = Clock::now();
             for (;;) {
                 auto c = native.execute(plan, next);
-                local.insert(local.end(), c.ingestion_ids.begin(), c.ingestion_ids.end());
+                local.insert(local.end(), c.entries.begin(), c.entries.end());
                 if (!c.next)
                     break;
                 next = *c.next;
@@ -529,9 +540,9 @@ namespace logweaver::impl::rpc
                       << after.received - before.received << std::endl;
         if (remoteFirst)
             nativeUs = compare();
-        KJ_REQUIRE(p.ids == local && p.ids.size() == unsigned(rows) && p.largest <= block);
+        KJ_REQUIRE(p.entries == local && p.entries.size() == unsigned(rows) && p.largest <= block);
         std::cout << "select " << rows << " " << block << " " << connect << " " << round << " " << nativeUs << " "
-                  << p.first << " " << total << " " << p.copy << " " << p.calls << " " << p.ids.capacity() * 8
+                  << p.first << " " << total << " " << p.copy << " " << p.calls << " " << p.entries.capacity() * sizeof(q::EventIndexEntry)
                   << std::endl;
         auto codec = [](auto& message, auto root, bool report = true) {
             using T = typename decltype(root)::Builds;
@@ -556,10 +567,12 @@ namespace logweaver::impl::rpc
         capnp::MallocMessageBuilder msg;
         auto b = msg.initRoot<wire::QueryBlock>();
         t = Clock::now();
-        auto data = b.initIds(block);
-        for (unsigned i = 0; i < block; ++i)
-            data.set(i, i + 1);
-        std::cout << "ids " << block << " " << elapsed(t);
+        auto data = b.initEntries(block);
+        for (unsigned i = 0; i < block; ++i) {
+            data[i].setIngestionId(i + 1);
+            data[i].setUtcNs(i + 2);
+        }
+        std::cout << "entries " << block << " " << elapsed(t);
         codec(msg, b, false);
         codec(msg, b);
         std::cout << std::endl;
@@ -609,7 +622,7 @@ namespace logweaver::impl::rpc
         success(a.wait(w));
         success(bPeer.wait(w));
         std::cout << "multi " << rows << " " << block << " " << elapsed(t) << std::endl;
-        KJ_REQUIRE(left.ids == local && right.ids == local);
+        KJ_REQUIRE(left.entries == local && right.entries == local);
         Page view;
         view.holdAccepted = true;
         view.start = Clock::now();
@@ -622,22 +635,23 @@ namespace logweaver::impl::rpc
                            })
                            .eagerlyEvaluate(nullptr);
         view.gate.wait(w);
-        KJ_REQUIRE(view.ids.size() >= 200);
-        auto visible = events(db, Ids(view.ids.begin(), view.ids.begin() + 100));
+        KJ_REQUIRE(view.entries.size() >= 200);
+        auto visible = events(db, identifiers(std::span(view.entries).first(100)));
         std::vector<q::RetrievedEvent> retained;
         auto keep = [&](auto response) {
             auto slots = response.getResult().getEvents();
             KJ_REQUIRE(slots.size() == 100);
             for (auto slot : slots) {
                 auto event = decode(slot.getEvent());
-                KJ_REQUIRE(event.ingestion_id == view.ids[retained.size()]);
+                const auto entry = view.entries[retained.size()];
+                KJ_REQUIRE(event.ingestion_id == entry.ingestion_id && event.time == entry.time);
                 retained.push_back(std::move(event));
             }
         };
         keep(visible.wait(w));
         auto first = elapsed(view.start);
         auto secondStart = Clock::now();
-        auto second = events(db, Ids(view.ids.begin() + 100, view.ids.begin() + 200));
+        auto second = events(db, identifiers(std::span(view.entries).subspan(100, 100)));
         view.gate.open();
         keep(second.wait(w));
         auto additional = elapsed(secondStart);
@@ -645,7 +659,7 @@ namespace logweaver::impl::rpc
         running.wait(w);
         std::cout << "viewer " << rows << " " << block << " " << view.first << " " << view.accepted << " " << first
                   << " " << additional << " " << completion << std::endl;
-        KJ_REQUIRE(view.ids == local && retained.size() == 200);
+        KJ_REQUIRE(view.entries == local && retained.size() == 200);
         Page held;
         held.holdAccepted = true;
         auto live = request(db, held, rows).send();
@@ -656,7 +670,7 @@ namespace logweaver::impl::rpc
             canceled.gate.wait(w);
             auto delay = Clock::now();
             (void)state(db, w);
-            auto visible = events(db, Ids(held.ids.begin(), held.ids.begin() + 100)).wait(w);
+            auto visible = events(db, identifiers(std::span(held.entries).first(100))).wait(w);
             KJ_REQUIRE(visible.getResult().isEvents());
             std::cout << "slow " << rows << " " << block << " " << elapsed(delay) << std::endl;
             t = Clock::now();
@@ -727,7 +741,7 @@ try {
             auto result = call.send().wait(w);
             if (i == 1) {
                 success(kj::mv(result));
-                KJ_REQUIRE(p.ids == Ids({4, 5}) && p.origin == saved);
+                KJ_REQUIRE(identifiers(p.entries) == Ids({4, 5}) && p.origin == saved);
                 auto sub = observe(db, disconnected, w);
                 disconnected.ready.promise.wait(w);
                 dropped.delay = 1;

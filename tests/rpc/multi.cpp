@@ -1,10 +1,6 @@
 // File: tests/rpc/multi.cpp
 // SPDX-License-Identifier: GPL-3.0-only
-#include "../../src/rpc/service.hpp"
-#include "../../src/rpc/viewer.hpp"
-#include "../../src/daemon/sqlitedatabase.hpp"
-#include "../../src/platform/clock.hpp"
-#include "../daemon/sql.hpp"
+#include "support.hpp"
 #include "../ringbuffer/storage_fixture.hpp"
 #include <gtest/gtest.h>
 #include <kj/debug.h>
@@ -17,65 +13,6 @@ namespace logweaver::impl::rpc
 {
     namespace
     {
-        namespace fs = std::filesystem;
-        using Mode = Tab::Mode;
-        using Ids = std::vector<int64_t>;
-        const Input all{"time >= @1970-01-01T00:00Z"};
-        struct Files {
-            fs::path dir = fs::temp_directory_path() / ("lw-sessions-" + std::to_string(platform::new_uuid().low));
-            fs::path file = dir / "logweaver.db";
-            Files() { KJ_REQUIRE(fs::create_directory(dir)); }
-            ~Files() { fs::remove_all(dir); }
-            DatabaseState seed(int count)
-            {
-                daemon::SQLiteDatabase writer(dir);
-                daemon::Sql sql(file);
-                auto n = std::to_string(count);
-                sql.exec(("BEGIN; WITH RECURSIVE a(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM a WHERE i<" + n +
-                          ") "
-                          "INSERT INTO events SELECT "
-                          "zeroblob(16),i,i,1,0,0,0,i,'host','app',1,2,4,'','msg','raw',x'000102',NULL,i FROM a;"
-                          "UPDATE database_state SET last_ingestion_id=" +
-                          n + "; COMMIT;")
-                             .c_str());
-                return writer.database_state();
-            }
-        };
-        template <class F> void until(kj::AsyncIoContext& io, F done)
-        {
-            auto end = std::chrono::steady_clock::now() + std::chrono::seconds(12);
-            while (!done()) {
-                KJ_REQUIRE(std::chrono::steady_clock::now() < end, "Condition timed out");
-                io.provider->getTimer().afterDelay(kj::MILLISECONDS).wait(io.waitScope);
-            }
-        }
-        bool ok(const Result& r)
-        {
-            return std::holds_alternative<std::monostate>(r);
-        }
-        bool limited(const Result& r)
-        {
-            auto f = std::get_if<Failure>(&r);
-            return f && f->kind == Kind::LIMIT;
-        }
-        Limits small()
-        {
-            Limits l;
-            l.block = 3;
-            l.native.max_identifiers = 5;
-            l.pushes = 2;
-            return l;
-        }
-        void idle(Server& server)
-        {
-            EXPECT_EQ(server.metrics.active, 0u);
-            EXPECT_EQ(server.metrics.connections, 0u);
-            EXPECT_EQ(server.metrics.usage.observers.load(), 0u);
-            EXPECT_EQ(server.metrics.usage.bytes.load(), 0u);
-            EXPECT_EQ(server.pool.queued.load(), 0u);
-            EXPECT_EQ(server.pool.executing.load(), 0u);
-        }
-
         TEST(Sessions, InterruptResumeAndReplace)
         {
             Files db, other;
@@ -98,17 +35,17 @@ namespace logweaver::impl::rpc
             sibling.reconnect(initial);
             auto queue = std::make_shared<Handoff>();
             tab.start(a, Mode::initial, queue);
-            until(io, [&] { return tab.ids().size() == 3; });
-            EXPECT_EQ(tab.ids(), Ids({1, 2, 3}));
+            until(io, [&] { return tab.entries().size() == 3; });
+            EXPECT_EQ(identifiers(tab.entries()), Ids({1, 2, 3}));
             EXPECT_EQ(tab.committed(), 0u);
             auto origin = *tab.origin();
             EXPECT_EQ(origin.clock.utc_offset_minutes, -60);
-            auto ev = tab.visible(a, 0, 3);
+            auto ev = tab.visible(a, Range::history, 0, 3);
             auto bytes = b.attachment({1, 0, 3});
             sibling.start(a, Mode::initial);
             EXPECT_TRUE(ok(sibling.wait(w)));
-            EXPECT_EQ(sibling.ids(), Ids({100, 99, 98, 97, 96, 95}));
-            EXPECT_EQ(std::get<q::EventBatch>(ev.wait(w)).results.size(), 3u);
+            EXPECT_EQ(identifiers(sibling.entries()), Ids({100, 99, 98, 97, 96, 95}));
+            EXPECT_EQ(std::get<q::EventBatch>(ev.wait(w).result).results.size(), 3u);
             EXPECT_EQ(std::get<q::AttachmentChunk>(bytes.wait(w)).data.size(), 3u);
             ASSERT_TRUE(tab.cached(initial.database_id, 2));
             a.close();
@@ -126,51 +63,61 @@ namespace logweaver::impl::rpc
             for (int i = 101; i <= 116; ++i)
                 insert(i);
             EXPECT_TRUE(tab.reconnect(a.connect(port)));
-            EXPECT_FALSE(tab.cached(initial.database_id, 2));
-            tab.start(a, Mode::retry);
+            EXPECT_TRUE(tab.cached(initial.database_id, 2));
+            tab.start(a, Mode::retry_history);
             ASSERT_TRUE(ok(tab.wait(w)));
             Ids expected(12);
             std::iota(expected.begin(), expected.end(), 1);
-            EXPECT_EQ(tab.ids(), expected);
+            EXPECT_EQ(identifiers(tab.entries()), expected);
+            for (auto entry : tab.entries())
+                EXPECT_EQ(entry.time.ns, entry.ingestion_id);
             EXPECT_EQ(tab.committed(), 12u);
             EXPECT_EQ(tab.origin()->history, 100);
             EXPECT_EQ(tab.origin()->clock.now.ns, origin.clock.now.ns);
             sql.exec("DELETE FROM events WHERE ingestion_id=13");
             tab.start(a, Mode::history);
             ASSERT_TRUE(ok(tab.wait(w)));
-            EXPECT_EQ(tab.ids()[12], 14);
+            EXPECT_EQ(tab.entries()[12].ingestion_id, 14);
             tab.start(a, Mode::increment, queue);
-            until(io, [&] { return tab.ids().size() == 27; });
+            until(io, [&] { return tab.entries(Range::arrivals).size() == 3; });
             EXPECT_EQ(tab.acknowledged(), 100);
             EXPECT_EQ(tab.committed(), 24u);
             a.close();
             tab.cancel();
             insert(117);
             EXPECT_TRUE(tab.reconnect(a.connect(port)));
-            tab.start(a, Mode::retry);
-            ASSERT_TRUE(ok(tab.wait(w)));
+            tab.start(a, Mode::retry_increment);
+            ASSERT_TRUE(ok(tab.wait(w, Range::arrivals)));
             EXPECT_EQ(tab.acknowledged(), 100);
             tab.start(a, Mode::increment);
-            ASSERT_TRUE(ok(tab.wait(w)));
+            ASSERT_TRUE(ok(tab.wait(w, Range::arrivals)));
             EXPECT_EQ(tab.acknowledged(), 116);
             Ids tail(16);
             std::iota(tail.begin(), tail.end(), 101);
-            EXPECT_EQ(Ids(tab.ids().begin() + 24, tab.ids().end()), tail);
+            EXPECT_EQ(identifiers(tab.entries(Range::arrivals)), tail);
+            for (auto entry : tab.entries(Range::arrivals))
+                EXPECT_EQ(entry.time.ns, 1);
             tab.start(a, Mode::increment, queue);
-            until(io, [&] { return tab.ids().back() == 117; });
+            until(io, [&] { return tab.entries(Range::arrivals).back().ingestion_id == 117; });
             tab.cancel();
             EXPECT_EQ(tab.acknowledged(), 116);
-            EXPECT_EQ(tab.ids().back(), 116);
-            tab.start(a, Mode::retry);
+            EXPECT_EQ(tab.entries(Range::arrivals).back().ingestion_id, 116);
+            tab.start(a, Mode::retry_increment);
+            ASSERT_TRUE(ok(tab.wait(w, Range::arrivals)));
+            EXPECT_EQ(tab.acknowledged(), 117);
+            tab.start(a, Mode::history);
             ASSERT_TRUE(ok(tab.wait(w)));
+            EXPECT_EQ(tab.entries()[24].ingestion_id, 26);
+            EXPECT_EQ(tab.committed(), 36u);
+            EXPECT_EQ(tab.committed(Range::arrivals), 17u);
             EXPECT_EQ(tab.acknowledged(), 117);
             tab.replace(all);
             tab.start(a, Mode::initial, queue);
-            until(io, [&] { return tab.ids().size() == 3; });
+            until(io, [&] { return tab.entries().size() == 3; });
             tab.replace(all);
             tab.start(a, Mode::initial);
             ASSERT_TRUE(ok(tab.wait(w)));
-            EXPECT_EQ(tab.ids(), expected);
+            EXPECT_EQ(identifiers(tab.entries()), expected);
             a.close();
             b.close();
             server.shutdown();
@@ -181,11 +128,11 @@ namespace logweaver::impl::rpc
             auto rewound = a.connect(restored.start());
             EXPECT_EQ(rewound, initial);
             EXPECT_FALSE(tab.reconnect(rewound));
-            EXPECT_TRUE(tab.ids().empty());
+            EXPECT_TRUE(tab.entries().empty());
             EXPECT_FALSE(tab.reconnect(a.connect(otherServer.start())));
             EXPECT_FALSE(tab.origin().has_value());
             tab.start(a, Mode::initial, queue);
-            until(io, [&] { return !tab.ids().empty(); });
+            until(io, [&] { return !tab.entries().empty(); });
             tab.close();
             EXPECT_TRUE(ok(a.validate(all).wait(w)));
         }
@@ -221,10 +168,10 @@ namespace logweaver::impl::rpc
             first.reconnect(initial);
             second.reconnect(initial);
             first.start(a, Mode::initial, std::make_shared<Handoff>());
-            until(io, [&] { return s.metrics.drains > 0 && first.ids().size() == 3; });
+            until(io, [&] { return s.metrics.drains > 0 && first.entries().size() == 3; });
             EXPECT_TRUE(limited(a.query(all, q::InitialRequest{1}, hold).wait(w)));
             second.start(b, Mode::initial, std::make_shared<Handoff>());
-            until(io, [&] { return second.ids().size() == 1; });
+            until(io, [&] { return second.entries().size() == 1; });
             EXPECT_TRUE(limited(c.query(all, q::InitialRequest{1}, hold).wait(w)));
             auto bytes = s.metrics.usage.bytes.load();
             for (int i = 0; i < 30; ++i)
@@ -457,7 +404,8 @@ namespace logweaver::impl::rpc
             EXPECT_LE(s.metrics.usage.peak.load(), l.total_bytes);
             // A second server limits all connections together.
             l.total_bytes = 24 * mib;
-            Server global(io, db.file, pub, l);
+            Publisher globalState(pub.snapshot());
+            Server global(io, db.file, globalState, l);
             auto gport = global.start();
             auto secondAddr = io.provider->getNetwork().parseAddress("127.0.0.1", gport).wait(w);
             auto secondSocket = secondAddr->connect().wait(w);
@@ -519,7 +467,7 @@ namespace logweaver::impl::rpc
                 auto l = small();
                 l.total_queries = 2;
                 l.block = 64;
-                l.native.max_identifiers = 128;
+                l.native.max_entries = 128;
                 Server server(io, files.file, pub, l);
                 auto port = server.start();
                 Session a(io), b(io), c(io);
@@ -543,7 +491,7 @@ namespace logweaver::impl::rpc
                             return kj::READY_NOW;
                         });
                         until(io, [&] {
-                            return !first.ids().empty() && !second.ids().empty() && delayed.size() == 1 &&
+                            return !first.entries().empty() && !second.entries().empty() && delayed.size() == 1 &&
                                    server.metrics.drains >= 2;
                         });
                         EXPECT_TRUE(limited(c.query(all, q::InitialRequest{1}, [](Block) -> kj::Promise<void> {
@@ -653,8 +601,8 @@ namespace logweaver::impl::rpc
                 if (mode == 3) {
                     EXPECT_EQ(delayed, Ids{3000});
                     until(io, [&] { return server.metrics.usage.bytes.load() == held + 4096; });
-                    EXPECT_EQ(first.ids().size(), 64u);
-                    EXPECT_EQ(second.ids().size(), 64u);
+                    EXPECT_EQ(first.entries().size(), 64u);
+                    EXPECT_EQ(second.entries().size(), 64u);
                     gate.fulfiller->fulfill();
                     until(io, [&] { return delayed.size() == 2; });
                     EXPECT_EQ(delayed.back(), last.last_ingestion_id);

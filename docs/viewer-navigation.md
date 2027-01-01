@@ -76,13 +76,16 @@ jumps through sparse matches remain an open execution problem.
 | --- | --- |
 | Database ingestion order | [ADR 0007](adr/0007-database-local-event-ingestion-sequence.md) gives each arrival a deterministic `ingestion_id` within one database history. Use it for retrieval and continuation. |
 | Original event time | WeaveQL `time` maps to `utc_ns`. Use it to locate an incident by occurrence time, even when delivery was delayed. |
-| Presentation order | The viewer chooses how to place and identify late arrivals while keeping the inspected event visually stable. |
+| Presentation order | The future table orders all available entries by `(utc_ns, ingestion_id)` under [ADR 0027](adr/0027-event-index-timestamps.md). |
 
 A proposed **horizontal time control** would let a reader move to a time
 of interest and then use vertical scrolling to inspect nearby matching
 events. A late arrival can have a recent ingestion position and an old
-timestamp. A jump by time therefore needs an event lookup. The time scale,
-handling of ties and placement of late arrivals remain open.
+timestamp. The index supplies original time without a body lookup.
+How to search chronologically across partial results and how to scale
+the time control remain open. At the next update any page may insert
+events anywhere. Assume no lateness cutoff. Preserve the inspected
+event and its viewport offset where practical.
 
 ## Find an event without losing its neighbors
 
@@ -130,39 +133,127 @@ client keeps enough state to restore the view even after cache eviction.
 
 - The [database UUID](adr/0022-persistent-database-identity.md), continuous history, primary query, original `$NOW`, bound inputs and fixed UTC offset in minutes.
 - The original historical ingestion watermark and relevant retrieval position.
-- The selected event's original identity and its offset within the viewport.
+- The selected event's identity and the [viewport anchor](#restoring-the-viewport), which may be different events.
 - The relevant navigation filter state, including the condition used for the jump.
 
 Users can name bookmarks and persist them across viewer restarts. A
 bookmark identifies a position in context. [Retention](../openspec/specs/event-retention/spec.md)
-may remove an event even below a saved watermark. How to handle a missing
-target, a changed database history or a subsequently edited filter remains
-open. A different event must never silently assume the saved identity.
+may remove an event even below a saved watermark. How to reopen a bookmark with a missing target, changed
+history or edited filter remains open. A different event must never silently assume the saved identity.
+
+## Materialized ranges
+
+[ADR 0026](adr/0026-viewer-selections-and-cache.md) keeps historical and
+incremental positions independent. The table can expose committed counts
+and accepted provisional suffixes for both. The historical gap is a
+boundary with unknown cardinality. Never count or estimate its matches
+by subtracting IDs.
+
+| Retrieval | Headless traversal in increasing ingestion order |
+| --- | --- |
+| History ascending with more pages | Known history, unresolved gap, known arrivals |
+| History descending from H | Older history still available at the left edge, reversed historical array, known arrivals |
+| History exhausted | Historical range followed directly by arrivals |
+
+A descending request starts at the newer historical edge. Even a sparse
+first page is adjacent to arrivals in selection order. Earlier pages
+extend the older edge. A row offset in the historical array can change.
+Binary search by ingestion ID locates an entry within a retrieval
+range. Its position there is independent of its future
+[chronological presentation](viewer-design.md#chronological-presentation).
+Closing an ascending retrieval gap requires no array merge.
 
 ## Sliding cache and live arrivals
 
-Within a materialized ID array, map a relative displacement directly to
-an array position. Crossing the known region requires more identifier
+Within a materialized retrieval array, map a relative displacement directly to
+an array position. Crossing the known region requires more index
 pages. Never add a displacement to an ingestion ID. Navigation filters
-return IDs in the original context. Resolve visible hits and neighboring
+return ID and UTC pairs in the original context. Resolve visible hits and neighboring
 positions with independent get_events calls. Ignore stale viewport replies
 after a move. A missing position can be pruned while preserving the anchor
 by identity. See [index ownership and invalidation](viewer-design.md#ownership-from-delivery-to-display).
 
-Keep a bounded window of viewer-owned records around the visible region.
-Limit both record count and memory use because two equally long pages
-can have very different payload sizes. Fetch earlier and later records
-asynchronously and release records outside the useful window.
+Pass the same event cache to tabs sharing a verified database history.
+For each move, capture the ordered IDs. The newest request is authoritative.
+Check the returned viewport's `current()` immediately before using it.
+A later index block leaves this request valid. A late response to a
+previous move must not redraw the table or evict the current results.
+An inspection window can keep its own event alive after eviction.
 
-Preserve the visible anchor by event identity and viewport offset. If the
-reader is inspecting the third visible row, prepending an older page and
-evicting records at the far end should leave that event on the third row.
-A local array index alone cannot preserve this position.
+## Restoring the viewport
 
-**Follow Tail** is optional. While active, keep the end of the displayed
-sequence in view as new events arrive. Navigating into history suspends
-automatic movement. The viewer can indicate that new events are available
-without moving the reader. Provide a direct **Jump to latest** action.
+Apply these rules to the future graphical table whenever an update can
+change the order of visible events.
+
+1. **Capture the reference.** Use the selected event if any part of its
+   row is visible. Otherwise use the row at the vertical center of the
+   visible table area. Leave an off-screen selection in place. Capture
+   the database UUID, `ingestion_id`, original `utc_ns` and vertical pixel
+   coordinate of the row's top relative to the viewport. A partially
+   hidden first row can have a negative coordinate. A timestamp, row
+   number, array index, scrollbar position or distance from either end
+   cannot identify the anchor on its own.
+2. **Apply the update.** Incorporate additional history, incremental
+   pages, late events, resolved gaps and recovered or continued selections
+   into `(utc_ns, ingestion_id)` order over the available entries. Use the
+   existing configurable refresh policy, initially 500 ms for automatic
+   incremental starts. Include older events at the next update regardless
+   of lateness, without waiting for manual refresh.
+3. **Find the same event.** Check database continuity before looking up
+   the ingestion ID. The stored composite key can locate the entry in a
+   chronological index. If that lookup is efficient, anchoring requires
+   no additional full map from ingestion IDs to row numbers. The index
+   structure remains open. Preserve selection by identity independently
+   of row numbers.
+4. **Restore the view.** Scroll until the anchor returns to its saved
+   vertical pixel coordinate. Rebuild the surrounding rows in their new
+   chronological order. Resolve visible bodies lazily through the shared
+   cache and existing viewport requests. Each event occupies one
+   [fixed-height row](viewer-design.md#event-table-and-inspection).
+
+For example, if a selected row begins 7 pixels above the viewport and
+three 20-pixel rows arrive before it, increasing the scroll offset by
+60 pixels keeps its top at −7 pixels.
+
+### Exceptions
+
+- **Follow Tail** keeps the newest chronological edge at the bottom.
+  Insert late arrivals at their proper positions even when they are older
+  than every visible row. Browsing history suspends following. A direct
+  **Jump to latest** action returns to the newest edge.
+- **Anchor removal** after retention or another change requires the nearest
+  surviving chronological neighbor as the replacement anchor. Use the saved
+  coordinate where possible. The replacement does not inherit the removed
+  event's identity. An empty result has no anchor.
+- **Viewport boundaries** can prevent exact placement. Clamp the scroll
+  offset to the available range.
+- **Lost continuity** invalidates the saved anchor. Never reuse an ingestion
+  ID across unrelated histories, even when its value and timestamp match.
+  Reuse after reconnect requires verified continuity under
+  [ADR 0022](adr/0022-persistent-database-identity.md).
+
+### Future viewport verification
+
+These scenarios specify future graphical checks. N2.2 has no graphical
+tests or viewport stabilization implementation.
+
+| Update or condition | Expected observation |
+| --- | --- |
+| Insert above the viewport | The anchor keeps its pixel position, including partial clipping. |
+| Insert below the viewport | The visible rows stay in place while the available range grows. |
+| Insert immediately before the visible selection | Its new predecessor appears above it and the selection stays at the same height. |
+| Insert immediately after the visible selection | Its new successor appears below it and the selection stays at the same height. |
+| Several events share a timestamp | Order ties by ingestion ID and restore the exact anchored ID. |
+| A historical gap fills around the anchor | Both sides show the new neighbors at the next update without moving the anchor. |
+| The selected event is off screen | The center event stays fixed and the selection remains off screen unless the new layout makes it visible. |
+| Retention removes the anchor | The nearest surviving chronological neighbor takes the anchor position where possible. |
+| Follow Tail receives an older event | The event enters at its proper time and the newest edge remains at the bottom. |
+| Reconnect to a continuous database and resume interrupted pages | The same anchor and pixel offset survive the new rows. |
+| Replace the database with one reusing the ID | Discard the saved anchor before positioning the new result. |
+| The desired position exceeds a scroll boundary | The viewport stops at the first or last valid offset. |
+| A multiline body arrives after the index | Row height stays fixed and the full text is available on hover and in inspection windows. |
+
+### Concurrent navigation
 
 Historical pagination and incremental retrieval can run concurrently.
 The client owns [both continuation contexts](viewer-design.md#two-independent-ways-to-continue).
@@ -175,17 +266,16 @@ scrolling need not suspend receipt of new events.
 | Quantity | What it controls |
 | --- | --- |
 | Logical query page size | The number of matches requested before a continuation is needed |
-| Identifier chunk | Count per execute call, independent of page and block sizes |
+| Index chunk | Count per execute call, independent of page and block sizes |
 | Event request | All ordered positions in one response, subject to count and data budgets |
 | Transport serialization block size | How much data is serialized and delivered together |
 | Viewer cache capacity | The number and memory footprint of display records retained locally |
 
-One response may span multiple independently serialized blocks. The server
-should be able to send each block as rows become available. The viewer
-converts events into its own visualization structures and can release a
-block after conversion. Retained strings and separately fetched attachment bytes must remain valid.
+One page may span multiple independently serialized blocks. The server
+sends each block as entries become available. The viewer owns the entries
+after decoding and can release each block. Retained strings and separately fetched attachment bytes must remain valid.
 Block boundaries affect neither pagination nor event identity. The display
-model is independent of the serialization library. The format remains open.
+model is independent of the serialization library. The presentation structure remains open.
 
 ## WeaveQL integration
 
@@ -196,7 +286,9 @@ inherits that program's temporal scope and execution context. It needs no
 independent lower bound. A time comparison in a navigation filter can
 restrict the search for a target, but cannot redefine the primary history.
 
-W2 compiles the first two steps and W3 executes them locally. Restoring a view remains future work.
+W2 and W3 support directional search in ingestion order. Such a hit
+can be far from the next chronological match. How to find that match
+across loaded and unloaded entries remains a future viewer decision.
 
 1. **Analyze a reusable event predicate.** Use the existing
    [IR](../openspec/specs/weaveql-ir/spec.md), [event types](../openspec/specs/weaveql-types/spec.md)
@@ -205,12 +297,12 @@ W2 compiles the first two steps and W3 executes them locally. Restoring a view r
    analysis separate from [mandatory time extraction](../openspec/specs/weaveql-analysis/spec.md).
 2. **Generate a directional search.** Combine the primary selection and
    the additional predicate to find a target strictly before or after the
-   current position. Preserve the historical watermark, original `$NOW`
+   current ingestion position. Preserve the historical watermark, original `$NOW`
    and fixed UTC offset for the search and any subqueries. Fetch surrounding records with the
    primary selection alone.
 3. **Resolve and restore positions.** Support seeking by time, identity
-   and database position, and define behavior for missing targets and
-   ties. Investigate exact movement by a count of matching records without
+   and database position, and define behavior for missing targets.
+   Equal timestamps use the ingestion ID as the tie-breaker. Investigate exact movement by a count of matching records without
    counting or materializing the whole result.
 
 [ADR 0011](adr/0011-weaveql-sql-generation.md) keeps continuation state

@@ -146,7 +146,7 @@ namespace logweaver::impl::query {
 
             // W2 checks P, direction and L <= C <= U. Keep room for one
             // lookahead even when both caller limits exceed SQLite INTEGER.
-            const auto count = std::min<std::uint64_t>({start.remaining, limits.max_identifiers, max_id - 1});
+            const auto count = std::min<std::uint64_t>({start.remaining, limits.max_entries, max_id - 1});
             return {start.page, count + 1, start.origin.parameters};
         }
 
@@ -207,7 +207,7 @@ namespace logweaver::impl::query {
         void resume(QueryChunk& chunk)
         {
             auto& next = chunk.next.emplace(chunk.start);
-            next.remaining -= chunk.ingestion_ids.size();
+            next.remaining -= chunk.entries.size();
             if (next.remaining) {
                 chunk.status = PageStatus::more_in_page;
             } else {
@@ -232,15 +232,19 @@ namespace logweaver::impl::query {
                 for (const auto& value : query.parameters)
                     check(db, bind_sqlite_value(stmt.get(), index++, value), Error::binding);
 
-                require(sqlite3_column_count(stmt.get()) == 1, "Expected identifier selection");
+                require(sqlite3_column_count(stmt.get()) == 2, "Expected event index selection");
                 while (step(stmt.get())) {
-                    if (chunk.ingestion_ids.size() == page.limit - 1) {
+                    if (chunk.entries.size() == page.limit - 1) {
                         resume(chunk);
                         break;
                     }
                     const auto id = integer(stmt.get(), 0);
                     require(id > 0, "Invalid ingestion ID");
-                    chunk.ingestion_ids.push_back(id);
+                    // RPC caps native chunks at 1 Mi entries. Avoid vector growth
+                    // beyond that reservation, without preallocating arbitrary limits.
+                    if (chunk.entries.empty() && page.limit - 1 <= 1024 * 1024)
+                        chunk.entries.reserve(page.limit - 1);
+                    chunk.entries.push_back({id, Timestamp{integer(stmt.get(), 1)}});
                 }
                 return chunk;
             });
@@ -267,7 +271,7 @@ namespace logweaver::impl::query {
     SQLiteQueryExecutor::SQLiteQueryExecutor(const std::filesystem::path& file, ChunkLimits limits, Clock clock)
         : db_(nullptr, sqlite3_close_v2), limits_(limits), clock_(std::move(clock))
     {
-        if (!limits.max_identifiers || !limits.max_event_ids || !limits.max_event_bytes || !limits.max_attachment_bytes)
+        if (!limits.max_entries || !limits.max_event_ids || !limits.max_event_bytes || !limits.max_attachment_bytes)
             throw ExecutionError(Error::invalid_limits, "Chunk limits must be positive");
 
         guarded([&] {

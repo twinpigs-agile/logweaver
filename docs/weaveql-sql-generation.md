@@ -105,10 +105,11 @@ The [19 logical fields](../openspec/specs/weaveql-types/spec.md) append
 utc_offset and derived local_time to the original 17. Timestamp expressions
 carry an optional source minutes expression through reductions, lists,
 tuples and chains. Only calendar projections consume it. Sorting and instant
-comparisons use the unshifted value. The physical result is one INTEGER column,
-`ingestion_id`, for both program and navigation execution. No other
-fields are selected for delivery. A predicate may still depend on text,
-binary content or source time. See [ADR 0020](adr/0020-identifier-only-query-results-and-on-demand-event-retrieval.md).
+comparisons use the unshifted value. The outer result has two INTEGER columns,
+`ingestion_id` and `utc_ns`, for both program and navigation execution.
+Read both from the same row. Only the ID determines retrieval order.
+The projection leaves nested queries unchanged. A predicate may still depend on text,
+binary content or source time. See [ADR 0027](adr/0027-event-index-timestamps.md).
 
 ### Ordered event lookup
 
@@ -152,7 +153,7 @@ with an absolute timestamp at the Unix epoch. The generated statement,
 reformatted for reading, is
 
 ```sql
-SELECT m.ingestion_id
+SELECT m.ingestion_id, m.utc_ns
 FROM events AS m
 WHERE m.ingestion_id <= ?1 AND m.utc_ns >= ?2
   AND m.ingestion_id > ?3 AND ((m.utc_ns >= ?2))

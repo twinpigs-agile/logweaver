@@ -326,7 +326,7 @@ auxiliary rowids.
 
 - Unique `events_identity(storage_id, counter)` for source identity
 - `events_utc_ns(utc_ns)` for expiration and time intervals
-- `events_cover(ingestion_id, utc_ns, severity)` for ordered ID selection
+- `events_cover(ingestion_id, utc_ns, severity)` for ordered index entry selection
 
 The singleton `database_state` has an integer primary key constrained to 1,
 a nonnegative watermark and a 16-byte platform UUID. Read both values
@@ -498,7 +498,7 @@ The [SQL generator](docs/weaveql-sql-generation.md) compiles an analyzed
 program and caller-supplied coordinates into a parameterized SQLite SELECT.
 It supports historical pages, incremental intervals and navigation filters.
 The [local C++ executor](docs/weaveql-query-execution.md) returns owned
-ID chunks. Use `get_events()` to load complete records in request order,
+chunks of ingestion IDs paired with original UTC nanoseconds. Use `get_events()` to load complete records in request order,
 including attachment format, size and optional source offset. Read binary
 content separately with `read_attachment()`. See [W4.2 verification](docs/weaveql-identifier-verification.md).
 Use `time.date` for the execution calendar and `local_time.date` for each
@@ -525,7 +525,9 @@ enabled = 1
 
 The operating system assigns a port. The foreground daemon reports it
 on standard error. Startup readiness still describes collection and
-control. See [N2 verification and build options](docs/rpc-n2-verification.md)
+control. See [N2.2 timestamp measurements](docs/rpc-n22-verification.md),
+[N2.1 viewer measurements](docs/rpc-n21-verification.md) and
+[N2 verification and build options](docs/rpc-n2-verification.md)
 for the separate tests, Python probe and measured limitations.
 
 ## Build and install the client

@@ -8,7 +8,7 @@ namespace logweaver::impl::rpc
     struct Block {
         std::optional<q::QueryOrigin> origin;
         int64_t upper{};
-        std::vector<int64_t> ids;
+        std::vector<q::EventIndexEntry> entries;
         std::optional<q::PageStatus> final;
     };
     using Accept = std::function<kj::Promise<void>(Block)>;
@@ -22,6 +22,9 @@ namespace logweaver::impl::rpc
         std::unique_ptr<Link> link;
         kj::Canceler pending;
         Link& connected();
+        std::shared_ptr<const DatabaseState> identity;
+        friend class Tab;
+        std::weak_ptr<const DatabaseState> connection() const { return identity; }
 
     public:
         explicit Session(kj::AsyncIoContext&);

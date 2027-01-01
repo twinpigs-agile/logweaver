@@ -37,14 +37,14 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.series:
         cases = [(n, size, "series-" + distribution) for n in (10000, 100000, 1000000)
-                 for size in (256, 1000, 4096, 16384, 65536) for distribution in ("short", "mixed")]
+                 for size in (256, 1000, 4096, 8192, 16384, 65536) for distribution in ("short", "mixed")]
         cases.append((100000, 4096, "series-mixed-2"))
         random.Random(2027).shuffle(cases)
         for n, size, mode in cases:
             run(args.server, args.client, n, size, mode)
     elif args.measure:
         for n in (10000, 100000, 1000000):
-            for size in (256, 1000, 4096, 16384, 65536):
+            for size in (256, 1000, 4096, 8192, 16384, 65536):
                 run(args.server, args.client, n, size, "measure")
     else:
         run(args.server, args.client, 40, 3, "test")

@@ -8,7 +8,7 @@ Compile [analyzed event queries](../weaveql-analysis/spec.md) for retrieval with
 
 ### Requirement: Portable compilation
 
-A connection-free virtual generator SHALL accept an analyzed program or search with execution time and delivery context. SQLite SHALL emit one deterministic read-only statement with owned typed parameters in contiguous numbered order starting at one, with every slot referenced and fixed schema identifiers. Return only ingestion_id from the outer SELECT. Use utc_ns for time. Preserve required predicate and nested fields. Report structured generation failures.
+A connection-free virtual generator SHALL accept an analyzed program or search with execution time and delivery context. SQLite SHALL emit one deterministic read-only statement with owned typed parameters in contiguous numbered order starting at one, with every slot referenced and fixed schema identifiers. Project ingestion_id and utc_ns together in requested ingestion ID order. Use utc_ns for time. Preserve required predicate and nested fields. Report structured generation failures.
 
 #### Scenario: Independent ownership
 
@@ -38,7 +38,12 @@ A connection-free virtual generator SHALL accept an analyzed program or search w
 #### Scenario: Binary predicates
 
 - **WHEN** a predicate matches the original blob
-- **THEN** the predicate uses the bytes and the main result delivers only matching identifiers
+- **THEN** the predicate uses the bytes and the main result delivers only matching ID and UTC pairs
+
+#### Scenario: Non-monotonic event time
+
+- **WHEN** two outer events have equal or decreasing occurrence times
+- **THEN** both columns come from the same row and only ingestion ID determines retrieval order and seek positions
 
 ### Requirement: Main and nested visibility
 

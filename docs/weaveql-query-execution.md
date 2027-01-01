@@ -1,9 +1,9 @@
 # WeaveQL query execution
 
 [ADR 0020](adr/0020-identifier-only-query-results-and-on-demand-event-retrieval.md) separates
-selection from event loading. W4.2 retains [pull execution](adr/0013-pull-based-weaveql-execution.md)
+selection from event loading. [ADR 0027](adr/0027-event-index-timestamps.md) adds original timestamps to the index. Keep [pull execution](adr/0013-pull-based-weaveql-execution.md)
 and [textual WeaveQL](weaveql-language.md). See the
-[current verification](weaveql-identifier-verification.md) and
+[N2.2 results](rpc-n22-verification.md), [W4.2 verification](weaveql-identifier-verification.md) and
 [historical W3 report](weaveql-execution-verification.md).
 
 ## Interface and ownership
@@ -24,7 +24,7 @@ C++20 contract in `logweaver::impl::query`. The four virtual methods are
 The two execute overloads share one implementation. W1 analyzes the program
 once. The [W2 generator](weaveql-sql-generation.md) compiles each requested
 window with bound values. SQLite evaluates all filters, including binary
-predicates. Execution delivers only the identifiers in SQL order.
+predicates. Execution delivers ID and time pairs in ingestion order.
 
 Since W3.1, selecting a field of a nested event or the size of its
 attachment uses a [narrow intermediate projection](weaveql-sql-generation.md#collections)
@@ -40,11 +40,14 @@ Each instance owns one read-only connection. Serialize calls on an instance.
 Use separate instances for overlapping reads. The collector has its own
 writer. Queries require neither the logging storage lock nor the rings.
 
-`QueryChunk::ingestion_ids` owns a contiguous vector of signed 64-bit
-IDs along with resolved `start`, status and optional `next`. The optional
+`QueryChunk::entries` owns a contiguous vector of 16-byte
+`EventIndexEntry{ingestion_id, time}` values. Both fields are signed 64-bit
+integers. The native Timestamp wraps the exact occurrence time from
+`events.utc_ns` without adjustment. Positions use the ID alone.
+The chunk also carries resolved `start`, status and optional `next`. The optional
 `first_id()` and `last_id()` follow delivery order and are absent on an
-empty result. IDs describe matches at selection time. Retention can remove
-them before retrieval. No query is repeated to fill a gap.
+empty result. Entries describe matches at selection time. Retention can remove
+their bodies before retrieval without invalidating the original timestamps. No query is repeated to fill a gap.
 
 `EventBatch::results` owns a vector of `EventResult{ingestion_id, event}`
 in the exact order supplied. The shared immutable event pointer is empty
@@ -100,7 +103,7 @@ Nested queries still see retained history through H or U, including rows
 before P, L or C. An increment never reissues older main rows just because
 a nested result changed.
 
-| Status | Action after processing the returned IDs |
+| Status | Action after processing the returned entries |
 | --- | --- |
 | `more_in_page` | Request `*next` to continue the same logical page with its remaining allowance. |
 | `more_pages` | This page is complete. Save `*next` with a full page allowance for the next page of the same operation. An interval still has work. |
@@ -135,14 +138,14 @@ of logical page size and any future transport block size.
 
 | Setting | Default | Scope |
 | --- | ---: | --- |
-| max_identifiers | 1,000 | IDs per execute call |
+| max_entries | 1,000 | Entries per execute call |
 | max_event_bytes | 1 MiB | Aggregate owned event data per get_events call |
 | max_attachment_bytes | 256 KiB | Attachment bytes per range |
 | max_event_ids | 1,000 | Input positions per get_events call |
 
 Selection uses a count alone. Its SQL limit adds one lookahead to the
-least of remaining allowance, max_identifiers and INT64_MAX minus one.
-No message size affects page boundaries. One million IDs occupy 8,000,000
+least of remaining allowance, max_entries and INT64_MAX minus one.
+No message size affects page boundaries. One million entries occupy 16,000,000
 element bytes, excluding unused capacity and execution metadata.
 
 ## Lookups and ranges
@@ -223,12 +226,12 @@ void browse(const std::filesystem::path& file, std::ostream& output)
     const auto search = analyze_navigation("time >= @1970-01-01", "severity >= @error");
     const auto& program = search.program();
 
-    // 1. Start an identifier index. Each execute owns its returned IDs.
+    // 1. Start an event index. Each execute owns its returned entries.
     auto part = reader.execute(program, InitialRequest{100'000});
     const auto origin = part.start.origin;
-    std::vector<IngestionId> index;
+    std::vector<EventIndexEntry> index;
     const auto append = [&](const QueryChunk& c) {
-        index.insert(index.end(), c.ingestion_ids.begin(), c.ingestion_ids.end());
+        index.insert(index.end(), c.entries.begin(), c.entries.end());
     };
     append(part);
 
@@ -240,7 +243,10 @@ void browse(const std::filesystem::path& file, std::ostream& output)
     const auto next_page = part.next;
 
     // 3. Load just a visible window. Missing rows retain their positions.
-    const auto display = [&](std::span<const IngestionId> ids) {
+    const auto display = [&](std::span<const EventIndexEntry> rows) {
+        std::vector<IngestionId> ids;
+        for (auto entry : rows)
+            ids.push_back(entry.ingestion_id);
         const auto batch = reader.get_events(ids);
         for (const auto& row : batch.results) {
             if (row.event)
@@ -251,7 +257,7 @@ void browse(const std::filesystem::path& file, std::ostream& output)
     };
     const auto visible = std::min<std::size_t>(index.size(), 100);
     try {
-        display(std::span<const IngestionId>(index).first(visible));
+        display(std::span<const EventIndexEntry>(index).first(visible));
     } catch (const ExecutionError& e) {
         if (e.code != ExecutionErrorCode::request_limit || index.empty())
             throw;
@@ -261,7 +267,7 @@ void browse(const std::filesystem::path& file, std::ostream& output)
 
     // 5. Navigate within the original historical context.
     const auto hit = reader.execute(search, HistoryRequest{origin, 1});
-    display(hit.ingestion_ids);
+    display(hit.entries);
     if (const auto id = hit.first_id()) {
         // 6. A singleton is an ordinary list. Retention can intervene.
         const auto data = reader.get_events(std::array{*id});
@@ -286,11 +292,11 @@ void browse(const std::filesystem::path& file, std::ostream& output)
     }
 
     // 8. Keep arrivals separate while older history remains unfilled.
-    std::vector<IngestionId> arrivals;
+    std::vector<EventIndexEntry> arrivals;
     auto acknowledged = origin.history;
     auto update = reader.execute(program, IncrementRequest{origin, 2000, acknowledged});
     for (;;) {
-        arrivals.insert(arrivals.end(), update.ingestion_ids.begin(), update.ingestion_ids.end());
+        arrivals.insert(arrivals.end(), update.entries.begin(), update.entries.end());
         if (auto through = update.completed_through()) {
             acknowledged = *through;
             break;

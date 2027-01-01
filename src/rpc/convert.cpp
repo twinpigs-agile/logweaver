@@ -294,7 +294,8 @@ namespace logweaver::impl::rpc
                     words += (uint64_t(s->size()) + 7) / 8;
             }
         if (words > budget / 8) {
-            encode(b.initError(), {Kind::LIMIT, "Event response too large. Request fewer positions."});
+            encode(b.initError(), {Kind::LIMIT, "Event response too large. Request fewer positions.",
+                                   unsigned(q::ExecutionErrorCode::request_limit)});
             return;
         }
         auto slots = b.initEvents(batch.results.size());

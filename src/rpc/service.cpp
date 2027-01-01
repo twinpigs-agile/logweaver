@@ -133,7 +133,7 @@ namespace logweaver::impl::rpc
                 wire::QueryReceiver::Client receiver;
                 std::shared_ptr<Selection> selection;
                 std::optional<q::QueryChunk> chunk;
-                std::vector<int64_t> pending;
+                std::vector<q::EventIndexEntry> pending;
                 size_t offset{};
                 unsigned outstanding{};
                 bool first = true, complete = false;
@@ -159,9 +159,11 @@ namespace logweaver::impl::rpc
                         encode(block.initStart(), chunk->start);
                         first = false;
                     }
-                    auto ids = block.initIds(pending.size());
-                    for (unsigned i = 0; i < ids.size(); ++i)
-                        ids.set(i, pending[i]);
+                    auto entries = block.initEntries(pending.size());
+                    for (unsigned i = 0; i < entries.size(); ++i) {
+                        entries[i].setIngestionId(pending[i].ingestion_id);
+                        entries[i].setUtcNs(pending[i].time.ns);
+                    }
                     pending.clear();
                 }
                 kj::Promise<void> read()
@@ -184,11 +186,11 @@ namespace logweaver::impl::rpc
                 }
                 kj::Promise<void> deliver()
                 {
-                    auto& ids = chunk->ingestion_ids;
-                    auto count = std::min(owner.pool.limits.block - pending.size(), ids.size() - offset);
-                    pending.insert(pending.end(), ids.begin() + offset, ids.begin() + offset + count);
+                    auto& entries = chunk->entries;
+                    auto count = std::min(owner.pool.limits.block - pending.size(), entries.size() - offset);
+                    pending.insert(pending.end(), entries.begin() + offset, entries.begin() + offset + count);
                     offset += count;
-                    if (offset == ids.size() && chunk->status != q::PageStatus::more_in_page) {
+                    if (offset == entries.size() && chunk->status != q::PageStatus::more_in_page) {
                         auto request = receiver.finishRequest();
                         fill(request.initBlock());
                         request.setStatus(chunk->status == q::PageStatus::more_pages ? wire::Status::MORE_PAGES
@@ -225,9 +227,7 @@ namespace logweaver::impl::rpc
             {
                 try {
                     auto input = c.getParams().getRequest();
-                    uint64_t cost =
-                        check(input.getInput()) + 8192 +
-                        8ull * (limits.native.max_identifiers + uint64_t(limits.block) * (limits.pushes + 2));
+                    const auto cost = check(input.getInput()) + 8192 + queryPayloadBytes(limits);
                     if (active >= limits.queries || metrics.active >= limits.total_queries)
                         throw Failure{Kind::LIMIT, "Query capacity exhausted"};
                     // A cancelled job may still own bytes after its page slot reopens.
@@ -245,11 +245,17 @@ namespace logweaver::impl::rpc
                 try {
                     auto h = ordinary(0);
                     return pool.submit([](auto& db) -> Result { return db.database_state(); }, client, h)
-                        .then([c, h](Result&& r) mutable {
+                        .then([this, c, h](Result&& r) mutable {
                             if (auto f = std::get_if<Failure>(&r))
                                 encode(c.getResults().initError(), *f);
-                            else
-                                encode(c.getResults().initState(), std::get<DatabaseState>(r));
+                            else {
+                                auto state = std::get<DatabaseState>(r);
+                                encode(c.getResults().initState(), state);
+#ifdef LOGWEAVER_RPC_TESTING
+                                if (metrics.mirrorState)
+                                    metrics.mirrorState->publish(state);
+#endif
+                            }
                         });
                 } catch (const Failure& f) {
                     encode(c.getResults().initError(), f);
@@ -259,9 +265,12 @@ namespace logweaver::impl::rpc
             kj::Promise<void> getEvents(GetEventsContext c) override
             {
                 try {
+#ifdef LOGWEAVER_RPC_TESTING
+                    ++metrics.eventCalls;
+#endif
                     auto input = c.getParams().getIds();
                     if (input.size() > limits.native.max_event_ids)
-                        throw Failure{Kind::LIMIT, "Request fewer event IDs"};
+                        throw Failure{Kind::LIMIT, "Request fewer event IDs", unsigned(q::ExecutionErrorCode::request_limit)};
                     auto budget = input.size() == 1 ? limits.single_bytes : limits.event_bytes;
                     auto native = input.size() == 1 ? limits.single_bytes + sizeof(q::RetrievedEvent)
                                                     : limits.native.max_event_bytes;
@@ -375,7 +384,14 @@ namespace logweaver::impl::rpc
                 ++metrics.connections;
                 ++metrics.sessions;
             }
-            ~Connection() { --metrics.connections; }
+            ~Connection()
+            {
+                --metrics.connections;
+#ifdef LOGWEAVER_RPC_TESTING
+                if (metrics.disconnected)
+                    metrics.disconnected();
+#endif
+            }
         };
     } // namespace
 
@@ -393,8 +409,8 @@ namespace logweaver::impl::rpc
         KJ_REQUIRE(!stopped && !listener);
         auto addr = io.provider->getNetwork().parseAddress("127.0.0.1", 0).wait(io.waitScope);
         listener = addr->listen();
-        tasks.add(accept().catch_([this](kj::Exception&&) { failed = true; }));
-        tasks.add(tick().catch_([this](kj::Exception&&) { failed = true; }));
+        tasks.add(accept().catch_([this](kj::Exception&&) { failure.fulfiller->fulfill(); }));
+        tasks.add(listenForCommits().catch_([this](kj::Exception&&) { failure.fulfiller->fulfill(); }));
         return listener->getPort();
     }
     kj::Promise<void> Server::accept()
@@ -413,17 +429,37 @@ namespace logweaver::impl::rpc
         ++metrics.failures;
     }
 
-    kj::Promise<void> Server::tick()
+    kj::Promise<void> Publisher::after(DatabaseState seen)
     {
-        return io.provider->getTimer().afterDelay(2 * kj::MILLISECONDS).then([this] {
-            auto next = publication.snapshot();
-            if (next != last) {
-                last = next;
-                signal.fulfiller->fulfill();
-                signal = kj::newPromiseAndFulfiller<void>();
-                updates = signal.promise.fork();
-            }
-            return tick();
+        auto pair = kj::newPromiseAndCrossThreadFulfiller<void>();
+        std::lock_guard lock(mutex);
+        // Check and arm together. A commit between snapshot and rearm is already ready.
+        if (latest != seen)
+            return kj::READY_NOW;
+        KJ_REQUIRE(!wake, "One service per writer generation");
+        wake = kj::mv(pair.fulfiller);
+        return kj::mv(pair.promise);
+    }
+
+    void Publisher::detach()
+    {
+        std::lock_guard lock(mutex);
+        wake = nullptr;
+    }
+
+    kj::Promise<void> Server::listenForCommits()
+    {
+        return publication.after(last).then([this] {
+            last = publication.snapshot();
+            signal.fulfiller->fulfill();
+            signal = kj::newPromiseAndFulfiller<void>();
+            updates = signal.promise.fork();
+#ifdef LOGWEAVER_RPC_TESTING
+            ++metrics.commitWakes;
+            if (metrics.beforeRearm)
+                metrics.beforeRearm();
+#endif
+            return listenForCommits();
         });
     }
 
@@ -433,6 +469,8 @@ namespace logweaver::impl::rpc
             return;
         stopped = true;
         tasks.clear();
+        if (listener)
+            publication.detach();
         listener = nullptr;
         pool.shutdown();
     }

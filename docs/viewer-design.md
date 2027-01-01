@@ -4,7 +4,7 @@
 W1 provides the query representation and static analysis. W2 adds
 [SQL generation](weaveql-sql-generation.md) for explicit retrieval contexts.
 W3 provides [local execution](weaveql-query-execution.md).
-[N2](rpc-protocol.md) implements a headless tab model and an optional
+[N2.1](rpc-protocol.md) implements a headless tab model and an optional
 loopback service within the [daemon](adr/0025-single-process-daemon.md).
 The graphical application and external deployment remain future work. The [textual language](weaveql-language.md) runs through the local C++ executor.
 
@@ -20,6 +20,24 @@ desktop interface. Distribution under the project's GPL policy is intended,
 subject to reviewing the selected Qt components and their licensing
 requirements. A Python API is desirable later for integration. Neither
 the choice of Qt components nor a Python interface is settled.
+
+## Event table and inspection
+
+The event table occupies most of the main window. Open the WeaveQL
+editor on demand. Each event occupies exactly one fixed-height row,
+regardless of message length or embedded line breaks. Show the full
+multiline text in hover tooltips and independent inspection windows.
+A fixed height keeps scroll calculations independent of body loading.
+
+Shift-click opens a separate non-modal inspection window. Each window
+retains its own immutable event reference. Multiple windows may remain
+open through scrolling, query replacement, retention and cache eviction.
+Request attachments separately while the original history is available.
+
+Ctrl-click on a suitable cell should construct or extend a condition
+from its value. The destination and combination rules are open. It
+could affect the primary query, a navigation predicate or a separate
+filter. N2.1 implements no graphical controls.
 
 ## Select events, then choose a view
 
@@ -157,20 +175,67 @@ The [navigation design](viewer-navigation.md#proposed-displacement-curve)
 describes the experimental curve and the distinction between matching
 event counts and database ingestion positions.
 
+## Chronological presentation
+
+Under [ADR 0027](adr/0027-event-index-timestamps.md), the future table's
+only normal order is ascending `(utc_ns, ingestion_id)`. Other fields
+support filters and navigation. Order the entries currently available,
+even for a partial selection. Any subsequent historical or incremental
+page can insert events anywhere at the next update. There is no maximum
+lateness. Leave the presentation data structure, merge algorithm and
+chronological search strategy for viewer development.
+
+### Stable viewport anchoring
+
+The anchor identifies an event by `ingestion_id` in a verified database
+history. Its chronological key tells the viewer where to look. Its screen
+coordinate tells the viewer where to draw it. Neither determines identity.
+
+Before changing the presentation, anchor the selected event if visible.
+Otherwise anchor the event at the vertical center of the table. Keep
+an off-screen selection without scrolling to it. Save the database UUID,
+ingestion ID, original UTC nanoseconds and the anchor row's vertical
+pixel coordinate relative to the viewport, including any clipped portion.
+
+At the next configured update, place new entries at their chronological
+positions, including older arrivals, historical gap fills and resumed
+pages. Restore the same anchor at the same pixel coordinate where possible.
+Keep selection by identity. Follow Tail instead keeps the newest
+chronological edge at the bottom. See the [restoration rules](viewer-navigation.md#restoring-the-viewport)
+and [future graphical checks](viewer-navigation.md#future-viewport-verification).
+
+N2.2 supplies the index metadata. The graphical viewer will implement
+chronological presentation and viewport restoration.
+
 ## Ownership from delivery to display
 
-Under [ADR 0020](adr/0020-identifier-only-query-results-and-on-demand-event-retrieval.md), each logical query
-owns an ordered local index of ingestion IDs. Populate the index from
-execute independently of display reads. Incremental arrivals can extend
-it. Keep arrivals separate while a historical gap remains. For each
-viewport request a small range including nearby rows through get_events.
-A successful call covers that entire range. On a request limit error
-choose a smaller range. Missing events can be removed from the index
-without rerunning the query or changing the watermark.
+Each logical query keeps [lazy body retrieval](adr/0020-identifier-only-query-results-and-on-demand-event-retrieval.md)
+and [independent ranges](adr/0026-viewer-selections-and-cache.md).
+Each range owns a contiguous array of ingestion IDs paired with original
+UTC nanoseconds. The
+[headless model](../src/rpc/viewer.hpp) shares one program, navigation
+expression, declarations, values, database UUID, H, fixed NOW and offset.
+Once the first block establishes this origin, a tab may run one historical
+page and one incremental page concurrently. Neither operation requests
+the next page on its own. The two arrays have independent provisional
+suffixes, committed counts and retry positions. New events can affect
+a later nested predicate without changing earlier matches. The combined
+view can differ from a fresh evaluation.
+
+Each logical query coalesces committed watermarks. The interactive
+default allows at most two automatic incremental starts per second,
+spaced at least 500 ms apart. Configure this interval on the tab.
+[One-shot scheduling](rpc-protocol.md) leaves idle queries asleep and
+allows manual refresh, navigation and inspection immediately.
+
+Keep the [retrieval ranges](viewer-navigation.md#materialized-ranges)
+independent of table order. The future viewport can draw from both
+ranges by passing the visible IDs in presentation order to lookup.
+Do not treat a missing slot as the end of a range.
 
 Keep payloads in a separate bounded cache shared by tabs using the same
 database instance. Key entries by `(database_id, ingestion_id)`.
-Evicting a message leaves the ID index intact. Connection management
+Evicting a message leaves the event index intact. Connection management
 must invalidate caches, indexes and continuations when a database is
 replaced or continuity cannot be established. A path alone cannot prove
 identity. On reconnect read both UUID and watermark. A different UUID
@@ -186,19 +251,19 @@ The local executor finishes its read transaction before handing back data.
 
 [ADR 0023](adr/0023-local-capnp-rpc.md) selects Cap’n Proto RPC for native
 communication. [ADR 0024](adr/0024-client-owned-rpc-pages.md) defines
-client-owned pages and streaming ID delivery.
+client-owned pages and streaming index delivery.
 
 | Concept | Responsibility |
 | --- | --- |
 | Logical query result | All selected events under the query and execution context |
 | Logical page | The requested number of matches, possibly spanning several chunks |
-| Execution chunk | One owned ID sequence subject to a count limit |
+| Execution chunk | One owned sequence of ID and UTC pairs subject to a count limit |
 | Event batch | One complete response to an ordered list, subject to position and data limits |
-| Serialized response block | An independently serialized group of identifiers |
+| Serialized response block | An independently serialized group of index entries |
 | Transport framing | How bytes are carried and delimited |
 | Display record | A viewer-owned C++ representation used for presentation |
 
-A query page may contain multiple identifier blocks. Accept each into
+A query page may contain multiple index blocks. Accept each into
 owned storage as it arrives. Read each event from the separate complete
 batch once, convert it into application-owned data and release the response. Strings, separately fetched attachment bytes and other retained fields
 must remain valid after the receive buffer is released. Repeated random
@@ -208,8 +273,7 @@ selection or pagination.
 
 Keep a bounded window of display records around the visible region. Fetch
 historical pages as needed and release records outside the useful window.
-While inspecting older events, anchor the current position and signal new
-arrivals without moving it. In explicit **follow-tail** mode the visible
-window can advance to the newest events. Leaving that mode restores
-user-controlled navigation. The cache policy, prefetch strategy, block
-sizes, Qt model, exact C++ interfaces and wire representation are open.
+Use [stable viewport anchoring](#stable-viewport-anchoring) while browsing.
+Leaving Follow Tail restores user-controlled navigation. The Qt model, prefetch strategy and final
+interaction tuning are open. The [native session and viewer](rpc-protocol.md#native-session-and-viewer)
+define current cache limits, notification pacing and ownership.

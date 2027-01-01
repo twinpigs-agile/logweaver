@@ -2,6 +2,7 @@
 
 - **Date** 2027-01-01
 - **Status** Accepted
+- **Superseded by** [ADR 0027](0027-event-index-timestamps.md) in part, for the physical selection layout.
 - **Supersedes** [ADR 0011](0011-weaveql-sql-generation.md) in part, for the physical outer result layout.
 - **Supersedes** [ADR 0013](0013-pull-based-weaveql-execution.md) in part, for event delivery and chunk accounting.
 

@@ -36,7 +36,7 @@ try {
     tab.reconnect(initial);
     tab.start(session, Tab::Mode::initial);
     KJ_REQUIRE(std::holds_alternative<std::monostate>(tab.wait(w)));
-    auto old = tab.committed();
+    auto old = tab.committed(Tab::Range::arrivals);
     int64_t latest = -1, notified{};
     auto subscription = session.observe([&](DatabaseState state) -> kj::Promise<void> {
         KJ_REQUIRE(state.database_id == initial.database_id);
@@ -81,26 +81,28 @@ try {
         clients.back()->close();
         clients.back()->connect(port);
     }
-    while (tab.committed() < old + count) {
+    while (tab.committed(Tab::Range::arrivals) < old + count) {
         auto previous = tab.acknowledged() ? tab.acknowledged() : tab.origin()->history;
         until([&] { return latest > previous; });
         auto signal = notified;
         auto watermark = latest;
         auto begin = now();
-        auto before = tab.committed();
+        auto before = tab.committed(Tab::Range::arrivals);
         kj::Promise<Result> background = nullptr;
         if (mode)
             background = peer.query(all, q::InitialRequest{mode ? 4500u : 1u},
                                     [](Block) -> kj::Promise<void> { return kj::READY_NOW; });
         tab.start(session, Tab::Mode::increment);
-        KJ_REQUIRE(std::holds_alternative<std::monostate>(tab.wait(w)));
+        KJ_REQUIRE(std::holds_alternative<std::monostate>(tab.wait(w, Tab::Range::arrivals)));
         auto selected = now();
-        if (auto n = tab.committed() - before) {
-            auto events = std::get<q::EventBatch>(tab.visible(session, before, n).wait(w));
+        if (auto n = tab.committed(Tab::Range::arrivals) - before) {
+            auto events = std::get<q::EventBatch>(tab.visible(session, Tab::Range::arrivals, before, n).wait(w).result);
             auto decoded = now();
             for (auto& pos : events.results) {
                 auto e = pos.event;
                 KJ_REQUIRE(e != nullptr && e->severity == Severity::info && e->tag == "n2");
+                const auto entry = tab.entries(Tab::Range::arrivals)[before++];
+                KJ_REQUIRE(entry.ingestion_id == e->ingestion_id && entry.time == e->time);
                 KJ_REQUIRE(e->counter > 0 && e->storage_id != Uuid{} && e->pid > 0 && e->tid > 0);
                 KJ_REQUIRE(e->time.ns == e->time_base.ns + e->monotonic.ns && e->received.ns > 0);
                 KJ_REQUIRE(e->attachment.format == "binary" && e->attachment.size == 4);

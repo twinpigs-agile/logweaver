@@ -26,6 +26,14 @@ namespace logweaver::impl::rpc
         uint64_t client_bytes = 64 * mib, total_bytes = 256 * mib;
     };
 
+    // Pool validates the limits before admission. Count native storage, assembly
+    // and two copies (encoded and transport) per outstanding push plus finish.
+    inline uint64_t queryPayloadBytes(const Limits& limits)
+    {
+        const uint64_t blocks = 1 + 2 * (uint64_t(limits.pushes) + 1);
+        return sizeof(q::EventIndexEntry) * (limits.native.max_entries + uint64_t(limits.block) * blocks);
+    }
+
     class Pool
     {
     public:

@@ -29,7 +29,7 @@ namespace logweaver::impl::query {
     struct GeneratedQuery {
         std::string sql;
         std::vector<Value> parameters; // Owned values. Slot 0 binds parameter 1.
-        // Each result row contains only the database-local ingestion ID.
+        // The outer row pairs the ingestion ID with original signed UTC nanoseconds.
         bool operator==(const GeneratedQuery&) const = default;
     };
 

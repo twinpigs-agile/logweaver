@@ -50,7 +50,7 @@ try {
     if (std::string_view(argv[4]).ends_with("-2"))
         limits.pushes = 2;
     if (test)
-        limits.native.max_identifiers = 5;
+        limits.native.max_entries = 5;
     seed(root / "first", rows, test || std::string_view(argv[4]) == "python",
          std::string_view(argv[4]).starts_with("series-mixed"));
 #ifdef __linux__
@@ -63,32 +63,39 @@ try {
 #endif
     auto io = kj::setupAsyncIo();
     auto path = root / "first" / "logweaver.db";
+    if (std::string_view(argv[4]) == "python")
+        daemon::Sql(path).exec("UPDATE events SET utc_ns=CASE ingestion_id WHEN 1 THEN -9223372036854775808 "
+                               "WHEN 2 THEN 0 WHEN 5 THEN -1 WHEN 6 THEN 9223372036854775807 ELSE utc_ns END");
     rpc::Publisher state(query::SQLiteQueryExecutor(path).database_state());
     rpc::Server server(io, path, state, limits);
     std::optional<rpc::Publisher> secondState;
     std::optional<rpc::Server> second;
-    std::jthread bridge;
     if (test) {
         seed(root / "second", rows, true);
         auto other = root / "second" / "logweaver.db";
         secondState.emplace(query::SQLiteQueryExecutor(other).database_state());
         second.emplace(io, other, *secondState, limits);
         std::ofstream(root / "second.port") << second->start();
-        // N1 alone writes from the other process. Mirror those commits into
-        // the same publisher used directly by the in-process N2 writer.
-        bridge = std::jthread([&](std::stop_token stop) {
-            query::SQLiteQueryExecutor reader(path);
-            while (!stop.stop_requested()) {
-                state.publish(reader.database_state());
-                std::this_thread::sleep_for(std::chrono::milliseconds(5));
-            }
-        });
+        // The external fixture writer explicitly reads state after each commit.
+        server.metrics.mirrorState = &state;
     }
-    std::cout << server.start() << std::endl;
     auto& m = server.metrics;
-    while (m.sessions < (test ? 2u : 1u) || m.connections ||
-           (second && (!second->metrics.sessions || second->metrics.connections)))
-        io.provider->getTimer().afterDelay(2 * kj::MILLISECONDS).wait(io.waitScope);
+    auto done = kj::newPromiseAndFulfiller<void>();
+    auto disconnected = [&] {
+        if (m.sessions >= (test ? 2u : 1u) && !m.connections &&
+            (!second || (second->metrics.sessions && !second->metrics.connections)))
+            done.fulfiller->fulfill();
+    };
+    KJ_DEFER({
+        m.disconnected = {};
+        if (second)
+            second->metrics.disconnected = {};
+    });
+    m.disconnected = disconnected;
+    if (second)
+        second->metrics.disconnected = disconnected;
+    std::cout << server.start() << std::endl;
+    done.promise.wait(io.waitScope);
     if (second)
         second->shutdown();
     server.shutdown();

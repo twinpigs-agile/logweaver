@@ -4,7 +4,8 @@ The [single-process daemon](adr/0025-single-process-daemon.md) can host the
 native service under [ADR 0023](adr/0023-local-capnp-rpc.md) and
 [ADR 0024](adr/0024-client-owned-rpc-pages.md). See the
 [local RPC contract](../openspec/specs/local-query-rpc/spec.md) and
-[N2 verification](rpc-n2-verification.md).
+[N2 verification](rpc-n2-verification.md), [N2.1 results](rpc-n21-verification.md)
+and [N2.2 measurements](rpc-n22-verification.md).
 
 ## Endpoint and lifecycle
 
@@ -36,9 +37,13 @@ flowchart LR
 RPC starts independently of collection readiness. The application owns
 the writer and collector. Each successful database open supplies a fresh
 publisher initialized from committed state. A writer disconnect removes
-the current generation, including after an ambiguous commit. On the KJ
-thread, the host checks the generation every 5 ms, retires stale listeners
-and connections, cancels jobs and joins readers before starting a replacement.
+the current generation, including after an ambiguous commit. A condition
+variable waits for availability. After binding, the service checks the
+generation and arms a cross-thread signal under the same lock. The KJ
+thread waits for either that signal or listener failure. Stop, offline and
+replacement wake the service directly. It retires stale listeners and
+connections, cancels jobs and joins readers before starting a replacement.
+Only failure recovery uses a timed wait, interrupted by stop or replacement.
 The endpoint can change. A reader assumes stable file identity while open.
 Close all connections before administrative file replacement. Reopening
 after a failure resamples committed state even with an unchanged UUID.
@@ -58,8 +63,9 @@ joining. All threads share the process failure domain.
 
 The [component fixture](../scripts/rpc_fixture.py) also hosts the same
 server independently. It passes ports through its local fixture and uses
-only fresh synthetic databases. Its legacy external writer uses one
-test-only state bridge. The daemon has no such bridge. No custom framing,
+only fresh synthetic databases. Its external writer explicitly reads state
+after each commit to trigger a test-only publication hook. Disconnects
+signal fixture completion. The daemon publishes directly. No custom framing,
 application request IDs or discovery protocol is used.
 
 ## Interfaces
@@ -68,6 +74,8 @@ The [shared schema](../src/rpc/reader.capnp) is authoritative. Its file
 ID is `0xc3af8fa82057cd9b`. The C++ namespace is `logweaver::impl::rpc::wire`.
 
 ```capnp
+struct EventIndexEntry { ingestionId @0 :Int64; utcNs @1 :Int64; }
+struct QueryBlock { start @0 :Start; entries @1 :List(EventIndexEntry); }
 interface QueryReceiver {
   push @0 (block :QueryBlock) -> stream;
   finish @1 (block :QueryBlock, status :Status) -> () $Cxx.allowCancellation;
@@ -76,7 +84,7 @@ interface QueryReceiver {
 interface DatabaseObserver { changed @0 (state :DatabaseState) -> (); }
 interface Subscription { unsubscribe @0 () -> (); }
 interface Delivery {}
-interface LogReader $Cxx.allowCancellation {
+interface LogReader @0xdcfd1a4b310d5454 $Cxx.allowCancellation {
   query @0 (request :QueryRequest, receiver :QueryReceiver) -> (result :Outcome);
   getEvents @1 (ids :List(Int64)) -> (result :EventsResult, delivery :Delivery);
   readAttachment @2 (request :Range) -> (result :AttachmentResult, delivery :Delivery);
@@ -101,7 +109,7 @@ selection, parameters, lookahead, retention and calendar arithmetic.
 | Scalar, Date | Boolean, Int64, Float64, distinct text and binary Data, Uuid, Int64 timestamp, duration and time of day in nanoseconds, calendar year/month/day and UInt8 severity. |
 | Start | Initial database UUID and ingestion horizon H in history, original Unix nanoseconds T for `$NOW`, signed fixed UTC offset O in minutes and incremental upper bound U when applicable. |
 | Position, Coordinates | Optional exclusive ID in a pointer, resolved Start, acknowledged lower bound L and remaining logical allowance for a retry. |
-| QueryBlock, Status | List of signed 64-bit ingestion IDs and optional Start. Only finish carries exhausted or morePages. |
+| QueryBlock, Status | Optional Start and an inline list of signed ingestion ID and original UTC nanosecond pairs. Only finish carries exhausted or morePages. |
 
 `validate` runs `analyze_text` and, when present, `analyze_navigation`
 against declarations only. It performs no event selection. `query`
@@ -148,7 +156,7 @@ sequenceDiagram
         R->>W: Native request or next continuation
         W-->>R: Owned QueryChunk after transaction ends
         opt Full nonfinal block
-            R->>C: push(IDs, Start on first block)
+            R->>C: push(entries, Start on first block)
             C->>C: Accept into owned storage
         end
         opt Eight pushes issued
@@ -163,11 +171,11 @@ sequenceDiagram
 
 Each invocation gets a fresh receiver. Native more_in_page is internal.
 The [service](../src/rpc/service.cpp) splits or combines native chunks,
-stops at the logical boundary and puts final IDs in finish when available.
+stops at the logical boundary and puts final entries in finish when available.
 An empty or single-block page calls finish directly with Start. Only the
-first block has Start, including when a final block has no IDs.
+first block has Start, including when a final block has no entries.
 
-A handler fulfills its promise after copying IDs to owned storage. A posted
+A handler fulfills its promise after copying entries to owned storage. A posted
 UI action alone cannot acknowledge acceptance. Rendering may follow later.
 Streaming send readiness regulates bytes. An ordinary drain every eight
 pushes on the same capability bounds the number of pending pushes. It
@@ -240,13 +248,17 @@ before pool shutdown joins workers.
 A single slot holds the latest committed UUID and watermark. The
 [writer](../src/daemon/sqlitedatabase.cpp) invokes a nonthrowing internal
 callback after a successful COMMIT that advanced the watermark. It copies
-one pair under a short mutex. There is no work queue or RPC callback on
-the writer. The KJ thread samples the slot every 2 ms. It updates its
-local pair and resolves a shared signal if either field changed. No SQL
-read or network operation occurs while holding the publication mutex.
+one pair under a short mutex and takes any armed KJ cross-thread
+fulfiller. It signals outside the lock. The writer never calls a subscriber.
+A publisher serves one server generation. While a wake is pending, further
+commits replace only the pair. On wake the service reads the latest pair
+and resolves a shared signal. Under the same mutex as publication it
+compares the consumed pair and arms the next wait. An intervening change
+returns an immediately ready promise. Shutdown cancels the task and
+detaches the waiter. Idle publication requires no timer.
 
-Registration sends the last observed committed pair. A newer publication
-racing registration is seen on the next tick. After each acknowledged
+Registration sends the last observed committed pair. A publication
+racing registration is visible when the pending signal runs. After each acknowledged
 changed call the subscription compares against the latest pair before
 waiting on the next signal. Both actions run on the same loop, closing
 the check/register race. One pending call per subscriber can coalesce any
@@ -267,7 +279,7 @@ The test programs can use smaller limits to exercise boundaries.
 | Pending jobs | 12 | 48 plus 3 workers |
 | Subscriptions | 8 | 64 |
 | Delivery reservations | 64 MiB | 256 MiB |
-| Native IDs / block / push fence | 8,192 / 4,096 / 8 | Physical block maximum 65,536 |
+| Native entries / block / push fence | 8,192 / 4,096 / 8 | Physical block maximum 65,536 |
 | Input | 1 MiB schema size, 128 parameters, 4,096 type and literal nodes | Depth 24 before native semantic checks |
 | Event lookup | 1,000 positions, 1 MiB native multiple-event data | 4 MiB response, 12 MiB individual exception |
 | Attachment | 256 KiB per range | Subject to ordinary limits |
@@ -294,15 +306,22 @@ Releasing the response and any extracted capability, or closing the
 connection, releases this hold. This is a lifetime token, with no methods,
 request ID or credit exchange. The native session decodes owned data and
 drops the wire reply. Holding a capability deliberately can reduce future
-capacity. Old result fields and method ordinals are unchanged.
+capacity. Bulk result fields and method ordinals are unchanged.
 
 Reservations use 64-bit arithmetic and checked remaining capacity. They
 cover the following application data estimates.
 
 - Query input costs four times its schema bytes plus 512 bytes per
-  parameter node. A page adds 8 KiB and eight bytes per native ID and
-  per block ID times the fence width plus two assembly/final blocks.
-  At default sizes this adds 401,408 bytes before input.
+  parameter node. A page adds 8 KiB plus 16 bytes per index entry.
+  Reserve one native chunk, one pending block and two payload copies
+  (encoded and transport) for each push in the window and the final
+  block. The conservative formula is
+  `8192 + 16 * (native + block * (1 + 2 * (pushes + 1)))`.
+  Defaults add 1,384,448 bytes before input. Pool construction caps
+  native entries at 1,048,576, block entries at 65,536 and pushes at
+  1,024 before 64-bit multiplication. Admission checks both remaining
+  budgets even on 32-bit builds. This estimate excludes allocator and
+  network stack overhead.
 - Ordinary work adds 4 KiB. Event retrieval reserves the applicable
   native budget, two serialized budgets and 128 bytes per position.
   A single ID reserves the large allowance even for a small message.
@@ -357,7 +376,7 @@ scope invalidates delayed callbacks when their operation goes away.
 [Tab](../src/rpc/viewer.hpp) owns the immutable input, direction, limit
 and offset. Pass the state returned by connect to reconnect on every tab
 before reuse. Each operation captures the generation weakly. Replacement
-or close invalidates earlier handlers. Accepted IDs are available for
+or close invalidates earlier handlers. Accepted entries are available for
 visible lookup before commitment. The optional Handoff holds one owned
 block. The consumer may take it on another thread, waking the waiting
 handler without waiting for rendering. Without a handoff, acceptance
@@ -371,11 +390,83 @@ replay from the saved page boundary. An unresolved increment without an
 upper bound must start again from the last confirmed acknowledgment.
 An unresolved initial request needs another initial call. A fresh page
 after morePages preserves U. Only successful incremental exhaustion
-advances the confirmed watermark. The current viewport cache belongs to
-the observed UUID and clears on reconnect. A rewind, changed UUID or
-explicit restore indication also clears the query state and index.
+advances the confirmed watermark, including on an empty result.
+
+### Independent progress
+
+[ADR 0026](adr/0026-viewer-selections-and-cache.md) separates the two
+page operations. Use initial to establish H and L. Then history and
+increment can run together. Wait or cancel by range. Retry only the
+interrupted range. Each owns its entry vector, allowance, provisional suffix,
+finish status and generation. Replacement invalidates both operations.
+A new historical page continues from its own last accepted boundary.
+An increment preserves U through every continuation, then starts the next
+interval from confirmed L. The original NOW, fixed offset and bindings
+stay unchanged. See [range ordering](viewer-navigation.md#materialized-ranges).
+
+Feed committed observations to `notify`. The first unprocessed advance
+sets a one-shot deadline. Further advances raise the target without
+postponing it. The configurable interval defaults to 500 ms. It also
+sets the minimum spacing between automatic incremental starts for this
+query. Measure from the actual start, even if the caller woke late.
+A newer watermark received before the first block can exceed the U that
+block reports. Keep that demand without reusing the expired deadline.
+
+Arm one timer for `refreshDue()` and recheck after completion. No timer
+is needed with no demand, an active incremental page or a pending
+continuation. Resume interrupted operations explicitly. An immediate
+manual refresh bypasses the delay while respecting the single active
+increment. Initial queries, history, explicit continuation, viewport
+and inspection reads, attachment ranges, validation and search remain
+independent. No server, native session or Python client inherits the
+viewer delay.
+
+### Viewports and cache
+
+Pass one EventCache to cooperating tabs on the same KJ thread. A tab
+without an injected cache gets a private one. Reconnect each tab with
+the actual state before use. A continuous reconnect preserves bodies.
+A UUID change, lower watermark or explicit restore replaces the shared
+history token. Other tabs then fail valid() until rebound. A copied UUID
+with an equal or higher watermark still requires external knowledge of
+a restore. Use separate caches for independent histories.
+
+Visible rows resolve to a snapshot of IDs. A request token and the
+history token determine current() even if another viewport starts after
+completion. Recheck immediately before displaying. Page progress alone
+does not replace the viewport. An obsolete response cannot populate or
+evict bodies. Each request deduplicates IDs, fetches misses in groups of
+at most 1,000 and restores all positions including missing rows. Concurrent
+views may independently fetch a shared miss. No persistent negative entry
+is created.
+
+Only a limit with native request_limit code (2) can split a list in half.
+Position and encoded-size refusals now carry this existing code alongside
+native payload-size failures. Older generic limit errors, capacity failures
+and individual oversize errors propagate. A group of n distinct misses
+has at most 2n minus 1 calls. Each call has its own snapshot. A failure
+returns no partial viewport. The wire layout is unchanged.
+
+The LRU defaults to 4,096 entries and 32 MiB. Charge sizeof(RetrievedEvent),
+the five text byte lengths, the ID, shared pointer and eight pointer widths
+for estimated container and ownership overhead. Oversized entries bypass
+retention. This accounting excludes allocator slack, active request data,
+materialized entries and external owners after eviction. Bodies are immutable
+shared values. Their presence cannot prove that SQLite still has the row.
+An attachment can report missing even while an inspection window retains
+the event. Binary attachment bytes never enter this cache.
 
 ## Evolution
+
+[ADR 0027](adr/0027-event-index-timestamps.md) requires original event
+time even when it is zero. The [Cap’n Proto evolution rules](https://capnproto.org/language#evolving-your-protocol)
+allow a primitive list to be read as structs with that primitive first.
+A legacy block could therefore supply default zero for missing times.
+N2.2 keeps the file ID and method ordinals but explicitly changes the
+LogReader interface ID. Old and new RPC calls fail dispatch in either
+direction. Upgrade the client, daemon and Python schema together.
+There is no standalone block interchange or alternate list.
+See [compatibility and measurements](rpc-n22-verification.md).
 
 Keep the schema ID, existing ordinals, discriminants, units and defaults.
 Append fields with backward-compatible defaults and new methods with new

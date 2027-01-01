@@ -36,6 +36,10 @@ research notes and carry no decision status.
 | 0023 | 2027-01-01 | [Local Cap’n Proto RPC](0023-local-capnp-rpc.md) | Accepted |
 | 0024 | 2027-01-01 | [Client-owned RPC pages](0024-client-owned-rpc-pages.md) | Accepted |
 | 0025 | 2027-01-01 | [Single-process daemon with isolated ingestion and query execution responsibilities](0025-single-process-daemon.md) | Accepted |
+| 0026 | 2027-01-01 | [Independent viewer selections and shared event bodies](0026-viewer-selections-and-cache.md) | Accepted |
+| 0027 | 2027-01-01 | [Original timestamps in the event index](0027-event-index-timestamps.md) | Accepted |
+
+[ADR 0027](0027-event-index-timestamps.md) revises the ID-only representation of ADRs 0020 and 0026 and separates retrieval from chronological presentation.
 
 [ADR 0021](0021-sqlite-event-layout.md) replaces the separate ingestion index of ADR 0007 and the SQLite version of ADR 0019. [ADR 0022](0022-persistent-database-identity.md) extends the origins and cache identity of ADRs 0013 and 0020.
 

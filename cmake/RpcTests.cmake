@@ -29,8 +29,11 @@ foreach(role server client)
     add_executable(logweaver-rpc-test-${role} tests/rpc/${role}.cpp)
     target_link_libraries(logweaver-rpc-test-${role} PRIVATE logweaver_rpc_fixture)
 endforeach()
-add_executable(logweaver_rpc_tests tests/rpc/unit.cpp tests/rpc/multi.cpp)
+add_executable(logweaver_rpc_tests tests/rpc/unit.cpp tests/rpc/multi.cpp tests/rpc/viewer.cpp
+    src/daemon/queryservice.cpp)
 target_link_libraries(logweaver_rpc_tests PRIVATE logweaver_rpc_fixture GTest::gtest_main)
+add_executable(logweaver-rpc-viewer-bench EXCLUDE_FROM_ALL tests/rpc/measure.cpp)
+target_link_libraries(logweaver-rpc-viewer-bench PRIVATE logweaver_rpc_fixture GTest::gtest)
 add_test(NAME Rpc.ConversionAndWorkers COMMAND logweaver_rpc_tests)
 add_test(NAME Rpc.Loopback COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/scripts/rpc_fixture.py"
     $<TARGET_FILE:logweaver-rpc-test-server> $<TARGET_FILE:logweaver-rpc-test-client>)

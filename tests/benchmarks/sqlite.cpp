@@ -28,7 +28,7 @@ namespace logweaver::impl::query
         }
         static void chunk(SQLiteQueryExecutor &e, size_t n)
         {
-            e.limits_.max_identifiers = n;
+            e.limits_.max_entries = n;
         }
     };
 } // namespace logweaver::impl::query
@@ -226,8 +226,8 @@ namespace
                 first = us(t);
             if (!page && c.status != PageStatus::more_in_page)
                 page = us(t);
-            count += c.ingestion_ids.size();
-            peak = max(peak, c.ingestion_ids.capacity() * sizeof(IngestionId));
+            count += c.entries.size();
+            peak = max(peak, c.entries.capacity() * sizeof(EventIndexEntry));
             if (!c.next)
                 break;
             request = *c.next;
@@ -304,7 +304,7 @@ namespace
                 auto begin = Timer::now();
                 auto page = reader.execute(broad, seek);
                 cout << "seek " << pos << " " << (dir == Direction::ascending) << " " << us(begin)
-                     << " " << page.ingestion_ids.size() << endl;
+                     << " " << page.entries.size() << endl;
                 HistoryRequest req{origin, 1, pos, dir};
                 auto t = Timer::now();
                 auto result = reader.execute(nav, req);

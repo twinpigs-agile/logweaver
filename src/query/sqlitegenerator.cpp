@@ -549,7 +549,7 @@ namespace logweaver::impl::query {
             // zero. Keep H unchanged for all nested event sources.
             const auto upper = descending && position
                 ? "min(" + horizon_ + ", " + parameter(*position) + " - 1)" : horizon_;
-            std::string sql = "SELECT m.ingestion_id FROM events AS m WHERE " + scope("m", upper);
+            std::string sql = "SELECT m.ingestion_id, m.utc_ns FROM events AS m WHERE " + scope("m", upper);
             if (position && !descending)
                 sql += " AND m.ingestion_id > " + parameter(*position);
             for (const auto* predicate : {program_.query.predicate.get(), navigation}) {

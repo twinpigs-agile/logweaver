@@ -6,12 +6,20 @@
 #include "../databasestate.hpp"
 
 #include <span>
+#include <type_traits>
 
 
 namespace logweaver::impl::query {
 
     using IngestionId = std::int64_t;
     static_assert(sizeof(IngestionId) == 8);
+
+    struct EventIndexEntry {
+        IngestionId ingestion_id;
+        Timestamp time;
+        bool operator==(const EventIndexEntry&) const = default;
+    };
+    static_assert(sizeof(EventIndexEntry) == 16 && std::is_trivially_copyable_v<EventIndexEntry>);
 
     struct AttachmentInfo {
         std::string format;
@@ -65,7 +73,7 @@ namespace logweaver::impl::query {
     };
 
     struct ChunkLimits {
-        std::size_t max_identifiers{1000};
+        std::size_t max_entries{1000};
         std::size_t max_event_bytes{1024 * 1024};
         std::size_t max_attachment_bytes{256 * 1024};
         std::size_t max_event_ids{1000};
@@ -111,22 +119,22 @@ namespace logweaver::impl::query {
 
     struct QueryChunk {
         Continuation start;
-        std::vector<IngestionId> ingestion_ids{};
+        std::vector<EventIndexEntry> entries{};
         PageStatus status{PageStatus::exhausted};
         std::optional<Continuation> next{};
 
         [[nodiscard]] std::optional<std::int64_t> first_id() const
         {
-            if (ingestion_ids.empty())
+            if (entries.empty())
                 return {};
-            return ingestion_ids.front();
+            return entries.front().ingestion_id;
         }
 
         [[nodiscard]] std::optional<std::int64_t> last_id() const
         {
-            if (ingestion_ids.empty())
+            if (entries.empty())
                 return {};
-            return ingestion_ids.back();
+            return entries.back().ingestion_id;
         }
 
         // A proposal only. The caller accepts this after processing the chunk.

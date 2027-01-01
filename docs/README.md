@@ -18,7 +18,7 @@
 - [Calendar semantics](weaveql-temporal-semantics.md) covers date ranges, recurring times, UTC arithmetic and fixed UTC offsets.
 - [W3.3 verification](weaveql-fixed-offset-verification.md) records conversion and continuation tests, SQLite plans and regression results.
 - [W3.2 verification](weaveql-temporal-verification.md) documents the earlier named-zone implementation and its platform limits.
-- [Query execution](weaveql-query-execution.md) covers ID selection, ordered event loading and attachment ranges.
+- [Query execution](weaveql-query-execution.md) covers index entries, ordered event loading and attachment ranges.
 - [W4.2 verification](weaveql-identifier-verification.md) covers delivery, query plans and measurements.
 - [W3 verification](weaveql-execution-verification.md) records transaction checks, limits, measurements and test results.
 - [SQL generation](weaveql-sql-generation.md) describes the C++ interface, parameters, result columns and SQLite semantics.
@@ -26,7 +26,9 @@
 
 ## Local query RPC
 
-- [Protocol](rpc-protocol.md) describes the native N2 interfaces, ownership and limits.
+- [Protocol](rpc-protocol.md) describes the native interfaces, ownership and limits.
+- [N2.2 verification](rpc-n22-verification.md) covers the timestamp index, RPC compatibility, delivery costs and retrieval order.
+- [N2.1 verification](rpc-n21-verification.md) covers independent selections, viewport order, the shared cache and event-driven publication.
 - [N2 verification](rpc-n2-verification.md) covers daemon integration, resource limits, Python and measurements.
 - [N1 verification](rpc-prototype-verification.md) includes the optional build, tests, measurements and integration assessment.
 

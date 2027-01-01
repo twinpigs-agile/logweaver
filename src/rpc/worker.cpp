@@ -9,8 +9,8 @@ namespace logweaver::impl::rpc
     {
         auto& n = limits.native;
         if (!limits.workers || !limits.queue || !limits.client_queue || !limits.block || limits.block > 65536 ||
-            !limits.pushes || limits.pushes > 1024 || limits.depth > 24 || !n.max_identifiers ||
-            n.max_identifiers > mib || !n.max_event_ids || n.max_event_ids > 65536 || !n.max_attachment_bytes ||
+            !limits.pushes || limits.pushes > 1024 || limits.depth > 24 || !n.max_entries ||
+            n.max_entries > mib || !n.max_event_ids || n.max_event_ids > 65536 || !n.max_attachment_bytes ||
             n.max_attachment_bytes > 16 * mib || !n.max_event_bytes || n.max_event_bytes > 16 * mib ||
             limits.input_bytes > 4 * mib || limits.nodes > 65536 || limits.event_bytes > 16 * mib ||
             limits.single_bytes > 16 * mib || !limits.single_bytes || !limits.event_bytes ||

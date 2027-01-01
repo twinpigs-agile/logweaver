@@ -12,7 +12,7 @@ namespace logweaver::impl::query::layout {
 
     // Stored fields match the first logical slots. The derived local_time
     // uses time and utc_offset. Event lookup substitutes size for content and
-    // appends the ID and the requested position. Selection returns just the ID.
+    // appends the ID and the requested position. Selection projects ingestion_id and utc_ns.
     inline constexpr std::array columns{
         "storage_id", "counter", "record_crc", "ring", "received_ns", "time_base", "monotonic_ns",
         "utc_ns", "hostname", "process", "pid", "tid", "severity", "tag", "message", "format", "blob",

@@ -207,12 +207,13 @@ namespace logweaver::impl::query {
                 SCOPED_TRACE(query.sql);
                 auto statement = prepare(query);
                 auto* s = statement.get();
-                EXPECT_EQ(sqlite3_column_count(s), 1);
+                EXPECT_EQ(sqlite3_column_count(s), 2);
                 Ids result;
                 int rc;
                 while ((rc = sqlite3_step(s)) == SQLITE_ROW) {
                     const auto id = sqlite3_column_int64(s, 0);
                     EXPECT_EQ(sqlite3_column_type(s, 0), SQLITE_INTEGER);
+                    EXPECT_EQ(sqlite3_column_type(s, 1), SQLITE_INTEGER);
                     EXPECT_GT(id, 0);
                     result.push_back(id);
                 }
@@ -252,8 +253,10 @@ namespace logweaver::impl::query {
             auto stmt = prepare(query);
             auto* s = stmt.get();
             ASSERT_EQ(sqlite3_step(s), SQLITE_ROW);
-            ASSERT_EQ(sqlite3_column_count(s), 1);
+            ASSERT_EQ(sqlite3_column_count(s), 2);
             EXPECT_STREQ(sqlite3_column_name(s, 0), "ingestion_id");
+            EXPECT_STREQ(sqlite3_column_name(s, 1), "utc_ns");
+            EXPECT_EQ(sqlite3_column_type(s, 1), SQLITE_INTEGER);
             EXPECT_EQ(sqlite3_column_type(s, 0), SQLITE_INTEGER);
             EXPECT_EQ(sqlite3_column_int64(s, 0), 1);
             EXPECT_EQ(query.sql.find("blob"), query.sql.npos);

@@ -3,6 +3,7 @@
 #pragma once
 #include "output.hpp"
 #include "../rpc/service.hpp"
+#include <condition_variable>
 #include <thread>
 
 namespace logweaver::impl::daemon
@@ -14,15 +15,20 @@ namespace logweaver::impl::daemon
     {
         std::filesystem::path file;
         Destination output;
-        std::atomic<std::shared_ptr<rpc::Publisher>> current;
+        std::mutex mutex;
+        std::condition_variable changed;
+        std::shared_ptr<rpc::Publisher> current;
+        kj::Own<kj::CrossThreadPromiseFulfiller<void>> wake;
+        void replace(std::shared_ptr<rpc::Publisher> next);
         DatabaseState committed{};
         std::jthread thread;
         void run(std::stop_token stop) noexcept;
 
     public:
         QueryService(const std::filesystem::path& directory, Destination destination);
+        ~QueryService() noexcept;
         void online(DatabaseState state);
-        void offline() noexcept { current.store(nullptr); }
+        void offline() noexcept { replace(nullptr); }
         static void publish(void*, int64_t watermark) noexcept;
     };
 } // namespace logweaver::impl::daemon

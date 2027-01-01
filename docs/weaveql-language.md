@@ -179,7 +179,7 @@ negative operand needs whitespace to avoid opening a line comment.
 | local_time | Nullable Timestamp with the source projection context |
 
 The first 18 fields describe stored data. The last is derived. Only the last
-two are nullable on a present event. Programs and searches deliver only ingestion IDs.
+two are nullable on a present event. Programs and searches deliver ingestion IDs paired with original UTC nanoseconds.
 Load event text, attachment size and format with get_events. Request
 attachment contents separately. Physical utc_ns and database-local
 ingestion_id are outside the language.
@@ -307,7 +307,10 @@ auto values = bind_parameters(plan, data);
 SQLiteQueryExecutor reader(database_path);
 InitialRequest request{100, Direction::ascending, 60, values};
 auto chunk = reader.execute(plan, request);
-auto visible = reader.get_events(chunk.ingestion_ids);
+std::vector<IngestionId> ids;
+for (auto entry : chunk.entries)
+    ids.push_back(entry.ingestion_id);
+auto visible = reader.get_events(ids);
 auto search = analyze_navigation(source, "message CONTAINS 'retry' NOCASE", declarations);
 auto next = reader.execute(search, HistoryRequest{chunk.start.origin, 1, chunk.last_id()});
 ~~~

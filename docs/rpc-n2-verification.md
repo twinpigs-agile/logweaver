@@ -1,5 +1,7 @@
 # N2 verification of the embedded native query service
 
+**Historical scope.** [N2.1](rpc-n21-verification.md) replaced the shared cursor, per-tab cache and timer-based publication described below. [N2.2](rpc-n22-verification.md) changed the index and reader interface.
+
 **Scope.** [ADR 0025](adr/0025-single-process-daemon.md) keeps collection,
 persistence and optional RPC in one process. N2 exercised that process
 and a separate deterministic component harness. Only cooperating IPv4

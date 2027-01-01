@@ -216,9 +216,10 @@ namespace logweaver::impl::rpc
                     b.upper = s.getUpper();
                     first = false;
                 }
-                b.ids.reserve(x.getIds().size());
-                for (auto id : x.getIds())
-                    b.ids.push_back(id);
+                auto entries = x.getEntries();
+                b.entries.reserve(entries.size());
+                for (auto entry : entries)
+                    b.entries.push_back({entry.getIngestionId(), {entry.getUtcNs()}});
                 b.final = status;
                 finished = status.has_value();
                 auto live = lifetime.lock();
@@ -281,7 +282,8 @@ namespace logweaver::impl::rpc
         try {
             auto r = state().wait(io.waitScope);
             KJ_REQUIRE(std::holds_alternative<DatabaseState>(r), "State unavailable");
-            return std::get<DatabaseState>(r);
+            identity = std::make_shared<DatabaseState>(std::get<DatabaseState>(r));
+            return *identity;
         } catch (...) {
             close();
             throw;
@@ -289,6 +291,7 @@ namespace logweaver::impl::rpc
     }
     void Session::close()
     {
+        identity.reset();
         pending.cancel("Session closed");
         link.reset();
     }
