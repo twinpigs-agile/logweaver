@@ -22,7 +22,7 @@ namespace logweaver::impl::query {
 
         [[nodiscard]] QueryChunk execute(const AnalyzedProgram&, const QueryRequest&) override;
         [[nodiscard]] QueryChunk execute(const AnalyzedSearch&, const QueryRequest&) override;
-        [[nodiscard]] RetrievedEvent get_event(std::int64_t ingestion_id) override;
+        [[nodiscard]] EventBatch get_events(std::span<const IngestionId> ids) override;
         [[nodiscard]] AttachmentChunk read_attachment(const AttachmentRequest&) override;
 
     private:

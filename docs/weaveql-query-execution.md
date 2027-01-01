@@ -1,14 +1,14 @@
 # WeaveQL query execution
 
-W3 reads events from an existing local LogWeaver database. See
-[ADR 0013](adr/0013-pull-based-weaveql-execution.md) and the
-[verification report](weaveql-execution-verification.md). The examples
-use the analyzed C++ model directly. [Text input](weaveql-language.md) is available. Viewer state, polling,
-serialization and transport are future work.
+[ADR 0020](adr/0020-identifier-only-query-results-and-on-demand-event-retrieval.md) separates
+selection from event loading. W4.2 retains [pull execution](adr/0013-pull-based-weaveql-execution.md)
+and [textual WeaveQL](weaveql-language.md). See the
+[current verification](weaveql-identifier-verification.md) and
+[historical W3 report](weaveql-execution-verification.md).
 
 ## Interface and ownership
 
-Both chunk and individual reads expose the optional original signed minutes
+Only event reads expose the optional original signed minutes
 in `RetrievedEvent::utc_offset_minutes`. This differs from the query clock
 offset. Derive the [source-local calendar](source-offsets.md) from the
 delivered UTC time and minutes. Keep unknown distinct from zero.
@@ -18,19 +18,18 @@ C++20 contract in `logweaver::impl::query`. The four virtual methods are
 
 - `QueryChunk execute(const AnalyzedProgram&, const QueryRequest&)`
 - `QueryChunk execute(const AnalyzedSearch&, const QueryRequest&)`
-- `RetrievedEvent get_event(std::int64_t ingestion_id)`
+- `EventBatch get_events(std::span<const IngestionId> ids)`
 - `AttachmentChunk read_attachment(const AttachmentRequest&)`
 
 The two execute overloads share one implementation. W1 analyzes the program
 once. The [W2 generator](weaveql-sql-generation.md) compiles each requested
 window with bound values. SQLite evaluates all filters, including binary
-predicates. Execution decodes the rows in the order selected by SQL.
+predicates. Execution delivers only the identifiers in SQL order.
 
 Since W3.1, selecting a field of a nested event or the size of its
 attachment uses a [narrow intermediate projection](weaveql-sql-generation.md#collections)
 inside the same statement. A reader can select a PID without making an
-intermediate copy of an unrelated large message or attachment. The final
-event still includes its complete message. SQLite limits continue to apply
+intermediate copy of an unrelated large message or attachment. Only get_events delivers a message. SQLite limits continue to apply
 to actual requested values, including explicit binary comparisons.
 
 Enable `LOGWEAVER_BUILD_SQLITE_QUERY` and link `logweaver_query_sqlite`.
@@ -41,12 +40,17 @@ Each instance owns one read-only connection. Serialize calls on an instance.
 Use separate instances for overlapping reads. The collector has its own
 writer. Queries require neither the logging storage lock nor the rings.
 
-Each call returns an ordinary value. `QueryChunk` owns a vector of
-`RetrievedEvent`, its accounted byte count, resolved `start`, status and
-optional `next`. The optional `first_id()` and `last_id()` follow delivery
-order and are absent for an empty result. Events survive a new request,
-retention and destruction of the reader. Keep just the continuation when
-the data can be released.
+`QueryChunk::ingestion_ids` owns a contiguous vector of signed 64-bit
+IDs along with resolved `start`, status and optional `next`. The optional
+`first_id()` and `last_id()` follow delivery order and are absent on an
+empty result. IDs describe matches at selection time. Retention can remove
+them before retrieval. No query is repeated to fill a gap.
+
+`EventBatch::results` owns a vector of `EventResult{ingestion_id, event}`
+in the exact order supplied. The shared immutable event pointer is empty
+only for an unavailable row. Duplicate inputs retain separate positions
+and share payloads. The batch survives reader destruction. The operation
+has no continuation or page status.
 
 Each event carries the database-local ingestion ID alongside its storage
 UUID, counter, record CRC, ring, reception time, time base, monotonic
@@ -86,7 +90,7 @@ Nested queries still see retained history through H or U, including rows
 before P, L or C. An increment never reissues older main rows just because
 a nested result changed.
 
-| Status | Action after processing the returned events |
+| Status | Action after processing the returned IDs |
 | --- | --- |
 | `more_in_page` | Request `*next` to continue the same logical page with its remaining allowance. |
 | `more_pages` | This page is complete. Save `*next` with a full page allowance for the next page of the same operation. An interval still has work. |
@@ -94,7 +98,7 @@ a nested result changed.
 
 Advance only after processing succeeds. The next position is the last
 **delivered** ID. For example, for H = 9 and matches 2, 5, 9, a descending
-page of two with a one-event limit returns 9 then 5. The next page starts
+page of two with a one-ID limit returns 9 then 5. The next page starts
 below 5. Independently, if L = 9 and U = 15 and only 12 and 14 match,
 a one-event page returns 12 with C = 12 for the next page. After 14 the
 caller can accept 15. A later arrival at 16 belongs to a new interval.
@@ -116,31 +120,45 @@ bound of `$NOW - 1 hour` keeps 11:00 as its lower bound. Adding an upper
 bound of `$NOW` also fixes the upper bound at noon. Start a new query to
 resample time.
 
-`ChunkLimits` defaults to 1,000 events, 1 MiB of event data and 256 KiB per
-attachment request. All limits must be positive. A page of a million rows
-requires no allocation for a million events. The SQL limit is one plus
-the smallest of remaining page allowance, configured event count and
-`INT64_MAX - 1`. One matching lookahead row distinguishes an exact ending
-from more work. No whole-result count is needed. The reader may stop
-earlier on bytes and does not copy or advance over the withheld row.
+All four `ChunkLimits` settings must be positive. They are independent
+of logical page size and any future transport block size.
 
-Charge each event `sizeof(RetrievedEvent)` plus the byte lengths of hostname,
-process, tag, message and attachment format. Checked addition protects the
-size calculation. This is a delivery measure. It excludes vector capacity,
-allocator overhead, terminators, SQLite workspace and attachment contents.
-A first event exceeding the target is returned alone with every field
-intact. A future serialization block size is independent of both limits.
+| Setting | Default | Scope |
+| --- | ---: | --- |
+| max_identifiers | 1,000 | IDs per execute call |
+| max_event_bytes | 1 MiB | Aggregate owned event data per get_events call |
+| max_attachment_bytes | 256 KiB | Attachment bytes per range |
+| max_event_ids | 1,000 | Input positions per get_events call |
+
+Selection uses a count alone. Its SQL limit adds one lookahead to the
+least of remaining allowance, max_identifiers and INT64_MAX minus one.
+No message size affects page boundaries. One million IDs occupy 8,000,000
+element bytes, excluding unused capacity and execution metadata.
 
 ## Lookups and ranges
 
-A positive ID suffices for `get_event` and `read_attachment`. Both inspect
-the current database independently of any selection. The latter accepts
-`{ingestion_id, offset, length}` and returns `{total_size, offset, data}`
-with owned binary data. Start at zero and advance by the actual bytes read.
-`has_more()` indicates an unread suffix. Request a positive length to
-make progress. A length of zero is useful for metadata. An empty attachment
-or an offset at the end succeeds with empty data. Beyond the end yields
-`invalid_range`. A missing row yields `not_found`, including after retention.
+Pass positive IDs from the same database in any order. Empty input
+returns an empty batch without SQL. Invalid IDs fail with invalid_request.
+The position limit counts every missing or duplicate entry. `EventBatch::bytes`
+charges each distinct available event once at sizeof(RetrievedEvent) plus
+hostname, process, tag, message and attachment format byte lengths. This
+excludes positions, map and allocation overhead, terminators, SQLite workspace
+and binary content. A request for exactly one ID may exceed the byte budget.
+Any other excess yields request_limit and no partial result. Choose a
+smaller list. Even a repeated ID is a multi-position request.
+
+Within one read transaction the reader deduplicates IDs and binds groups
+of at most 64 distinct IDs or the lower connection variable limit. A
+[VALUES join](weaveql-sql-generation.md#result-layout) returns an ordinal
+for direct placement. Repeated full groups reuse the statement. Each
+call releases all statements, including after failure.
+
+`read_attachment({ingestion_id, offset, length})` accepts a positive ID
+and returns `{total_size, offset, data}`. Start at zero and advance by
+the actual bytes read. Request a positive length to make progress.
+`has_more()` indicates an unread suffix. A zero length or an offset at
+the end succeeds with empty data. Beyond the end yields invalid_range.
+A missing event yields not_found, including after retention.
 
 The indexed [range SELECT](../src/query/sqlitelayout.hpp) uses BLOB
 `length` and guarded one-based `substr`. It clips the length to the configured
@@ -155,7 +173,7 @@ repeated slices. No constant-memory or proportional-I/O guarantee follows.
 
 The constructor checks the existing schema with the shared validator
 and registers W2 functions. It cannot create or upgrade a database. A
-deferred `BEGIN` scopes each call. Any watermark read and event SELECT
+deferred `BEGIN` scopes each database read. Any watermark read and event SELECT
 share that transaction. Local statements are finalized before commit
 and the result is returned after commit. Exceptions unwind the statements
 and the transaction guard rolls back an unfinished read. No request keeps
@@ -168,107 +186,108 @@ all rows accumulated by that call.
 | Codes | Caller response |
 | --- | --- |
 | `invalid_request`, `invalid_continuation`, `invalid_limits`, `invalid_range` | Check sizes, coordinates and ID. |
-| `not_found` | Handle an absent or expired event. |
+| `request_limit` | Reduce the requested ID list. |
+| `not_found` | Handle an expired attachment source. |
 | `unavailable`, `incompatible_schema`, `contention` | Check the file and version or retry transient contention later. |
 | `generation`, `preparation`, `binding`, `evaluation` | Inspect the failing stage and diagnostic. |
 | `representation`, `resource`, `transaction` | Discard the attempt and retain the last accepted position. |
 
 ## Eight operations in one example
 
-Pass an existing database path and a binary output stream. The function
-propagates failures other than a missing individual event. It prints each
-chunk as it arrives. The saved page can be used after any intervening work.
+Use an existing database file and a binary output stream. A new viewport
+can request another independent subspan of the index at any time.
 
 ```cpp
+#include "src/query/text.hpp"
 #include "src/query/sqliteexecutor.hpp"
+#include <algorithm>
+#include <array>
 #include <iostream>
 
 using namespace logweaver::impl::query;
 
-void browse(const std::filesystem::path& file, std::ostream& attachment_output)
+void browse(const std::filesystem::path& file, std::ostream& output)
 {
-    SQLiteQueryExecutor sqlite(file, {1000, 1024 * 1024, 64 * 1024});
-    QueryExecutor& reader = sqlite;
-    Program input{.query = {op(Opcode::greater_equal, Field::time, Value{Timestamp{0}})}};
-    const auto search = SemanticAnalyzer::analyze_search(input,
-        op(Opcode::greater_equal, Field::severity, NamedConstant{"error"}));
-    const auto& primary = search.program();
-    const auto show = [](const QueryChunk& part) {
-        for (const auto& event : part.events)
-            std::cout << event.ingestion_id << ' ' << event.message << '\n';
-    };
+    SQLiteQueryExecutor reader(file);
+    const auto search = analyze_navigation("time >= @1970-01-01", "severity >= @error");
+    const auto& program = search.program();
 
-    // 1. Start a logical page. Even an empty chunk establishes H and T.
-    auto part = reader.execute(primary, InitialRequest{1'000'000});
+    // 1. Start an identifier index. Each execute owns its returned IDs.
+    auto part = reader.execute(program, InitialRequest{100'000});
     const auto origin = part.start.origin;
-    auto acknowledged = origin.history;
-    const auto first = part.first_id();
-    show(part);
+    std::vector<IngestionId> index;
+    const auto append = [&](const QueryChunk& c) {
+        index.insert(index.end(), c.ingestion_ids.begin(), c.ingestion_ids.end());
+    };
+    append(part);
 
-    // 2. Finish only this page. A saved next page has a fresh allowance.
+    // 2. Finish the logical page. Retain a next-page token separately.
     while (part.status == PageStatus::more_in_page) {
-        part = reader.execute(primary, part.next.value());
-        show(part);
+        part = reader.execute(program, part.next.value());
+        append(part);
     }
     const auto next_page = part.next;
-    const auto last = part.last_id();
 
-    // 3. Independent directional requests around a known event.
-    if (last) {
-        show(reader.execute(primary, HistoryRequest{origin, 10, last, Direction::descending}));
-        show(reader.execute(primary, HistoryRequest{origin, 10, last, Direction::ascending}));
+    // 3. Load just a visible window. Missing rows retain their positions.
+    const auto display = [&](std::span<const IngestionId> ids) {
+        const auto batch = reader.get_events(ids);
+        for (const auto& row : batch.results) {
+            if (row.event)
+                std::cout << row.ingestion_id << ' ' << row.event->message << '\n';
+            else
+                std::cout << row.ingestion_id << " expired\n";
+        }
+    };
+    const auto visible = std::min<std::size_t>(index.size(), 100);
+    try {
+        display(std::span<const IngestionId>(index).first(visible));
+    } catch (const ExecutionError& e) {
+        if (e.code != ExecutionErrorCode::request_limit || index.empty())
+            throw;
+        // 4. Choose a smaller independent request after a limit failure.
+        display(std::array{index.front()});
     }
 
-    // 4. Drain one interval through U, including additional logical pages.
-    auto update = reader.execute(primary, IncrementRequest{origin, 2000, acknowledged});
+    // 5. Navigate within the original historical context.
+    const auto hit = reader.execute(search, HistoryRequest{origin, 1});
+    display(hit.ingestion_ids);
+    if (const auto id = hit.first_id()) {
+        // 6. A singleton is an ordinary list. Retention can intervene.
+        const auto data = reader.get_events(std::array{*id});
+        if (const auto& event = data.results.front().event) {
+            std::cout << event->attachment.format << '\n';
+            // 7. Read the attachment independently, one byte range at a time.
+            try {
+                for (std::uint64_t offset = 0; offset < event->attachment.size; ) {
+                    auto range = reader.read_attachment({*id, offset, 65536});
+                    output.write(reinterpret_cast<const char*>(range.data.data()),
+                                 static_cast<std::streamsize>(range.data.size()));
+                    if (!output)
+                        throw std::runtime_error("Attachment write failed");
+                    offset += range.data.size();
+                }
+            } catch (const ExecutionError& e) {
+                if (e.code != ExecutionErrorCode::not_found)
+                    throw;
+                std::cerr << "Attachment expired. Discard any partial output.\n";
+            }
+        }
+    }
+
+    // 8. Keep arrivals separate while older history remains unfilled.
+    std::vector<IngestionId> arrivals;
+    auto acknowledged = origin.history;
+    auto update = reader.execute(program, IncrementRequest{origin, 2000, acknowledged});
     for (;;) {
-        show(update);
+        arrivals.insert(arrivals.end(), update.ingestion_ids.begin(), update.ingestion_ids.end());
         if (auto through = update.completed_through()) {
             acknowledged = *through;
             break;
         }
-        update = reader.execute(primary, update.next.value());
+        update = reader.execute(program, update.next.value());
     }
-    // Retain acknowledged for the next independent increment.
-
-    // 5. Find the next error, then restore the primary filter around it.
-    const auto hit = reader.execute(search, HistoryRequest{origin, 1, first});
-    if (const auto id = hit.first_id()) {
-        show(reader.execute(primary, HistoryRequest{origin, 5, id, Direction::descending}));
-        show(hit);
-        show(reader.execute(primary, HistoryRequest{origin, 5, id}));
-    }
-
-    if (first) {
-        try {
-            // 6. Read the current metadata for one event.
-            const auto event = reader.get_event(*first);
-            std::cout << event.attachment.format << ' ' << event.attachment.size << '\n';
-
-            // 7. Consume successive owned portions without assembling the BLOB.
-            std::uint64_t offset = 0;
-            while (offset < event.attachment.size) {
-                const auto bytes = reader.read_attachment({*first, offset, 64 * 1024});
-                attachment_output.write(reinterpret_cast<const char*>(bytes.data.data()),
-                                        static_cast<std::streamsize>(bytes.data.size()));
-                if (!attachment_output)
-                    throw std::runtime_error("Attachment write failed");
-                offset += bytes.data.size();
-                if (!bytes.has_more())
-                    break;
-            }
-        } catch (const ExecutionError& error) {
-            if (error.code != ExecutionErrorCode::not_found)
-                throw;
-            std::cerr << "Event no longer available\n";
-        }
-    }
-
-    // 8. After any delay a new reader can resume the saved historical page.
-    // The file must still represent the same database history.
-    if (next_page) {
-        SQLiteQueryExecutor reopened(file);
-        show(reopened.execute(primary, *next_page));
-    }
+    if (!next_page)
+        index.insert(index.end(), arrivals.begin(), arrivals.end());
+    // A real caller keeps next_page, arrivals and acknowledged for later.
 }
 ```

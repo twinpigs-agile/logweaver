@@ -200,6 +200,184 @@ namespace logweaver::impl::query {
             }
         }
 
+        // Compare typed trees including operand order, nullability and NOCASE.
+        // The outer NULL test lets navigation analyze non-Boolean fragments too.
+        void grouping(std::string_view text, Expression expected, ScalarType type = ScalarType::boolean)
+        {
+            SCOPED_TRACE(std::string(text));
+            const auto program = parse_program("time >= $NOW");
+            const auto inspect = [&](Expression input) {
+                const auto search = SemanticAnalyzer::analyze_search(program, op(Opcode::is_null, std::move(input)));
+                return std::get<AnalyzedOperation>(search.navigation().node).operands.front();
+            };
+            const auto actual = inspect(parse_expression(text));
+            EXPECT_EQ(actual, inspect(std::move(expected)));
+            EXPECT_EQ(std::get<ScalarType>(actual.type.shape), type);
+        }
+
+        TEST(WeaveQLLanguage, W41_A_LogicalNot)
+        {
+            using enum Opcode;
+            const Value yes{true}, no{false};
+            const auto p = op(equal, Field::pid, Value{10});
+            grouping("NOT TRUE", op(logical_not, yes));
+            grouping("NOT NOT TRUE", op(logical_not, op(logical_not, yes)));
+            grouping("NOT pid = 10", op(logical_not, p));
+            grouping("NOT pid IN (1, 2)", op(logical_not, op(in, Field::pid, op(list, Value{1}, Value{2}))));
+            grouping("NOT message LIKE '%error%'", op(logical_not, op(like, Field::message, Value{"%error%"})));
+            grouping("NOT (pid = 10 OR pid = 20)", op(logical_not, op(logical_or, p, op(equal, Field::pid, Value{20}))));
+            grouping("TRUE = (NOT FALSE)", op(equal, yes, op(logical_not, no)));
+            grouping("TRUE = (NOT (FALSE = FALSE))", op(equal, yes, op(logical_not, op(equal, no, no))));
+            grouping("TRUE OR FALSE OR TRUE AND NOT FALSE AND TRUE",
+                     op(logical_or, op(logical_or, yes, no), op(logical_and, op(logical_and, yes, op(logical_not,no)),yes)));
+            for (auto s : {"a < NOT b", "a < b < NOT c", "a IN NOT b", "a LIKE NOT b", "a + NOT b",
+                           "a || NOT b", "~NOT a", "-NOT a", "a & NOT b", "a * NOT b"})
+                EXPECT_THROW((void)parse_expression(s), SyntaxError) << s;
+        }
+
+        TEST(WeaveQLLanguage, W41_B_NullPredicates)
+        {
+            using enum Opcode;
+            const auto missing = op(is_null, Field::message);
+            const auto present = op(is_not_null, Field::message);
+            grouping("message IS NULL", missing);
+            grouping("message IS NOT NULL", present);
+            grouping("NOT message IS NULL", op(logical_not, missing));
+            grouping("(message IS NULL) = TRUE", op(equal, missing, Value{true}));
+            grouping("(message IS NOT NULL) = FALSE", op(equal, present, Value{false}));
+            grouping("(pid = 10) IS NOT NULL", op(is_not_null, op(equal, Field::pid, Value{10})));
+            grouping("message IS NULL IS NOT NULL IS NULL", op(is_null, op(is_not_null, missing)));
+            for (auto s : {"pid IS NULL + 1", "pid IS NOT NULL & 1", "pid IS NULL IN (TRUE)",
+                           "pid IS NULL IS NULL NOT IN (FALSE)", "pid IS NULL < TRUE"})
+                EXPECT_THROW((void)parse_expression(s), SyntaxError) << s;
+            EXPECT_NO_THROW((void)parse_expression("(pid IS NULL) + 1"));
+            EXPECT_THROW((void)analyze_navigation("time >= $NOW", "(pid IS NULL) + 1"), SemanticError);
+        }
+
+        TEST(WeaveQLLanguage, W41_C_Chains)
+        {
+            using enum Opcode;
+            grouping("1 < pid <= 3", ComparisonChain{{Value{1},Field::pid,Value{3}}, {less,less_equal}});
+            grouping("(pid = 1) = (tid > 2)", op(equal,op(equal,Field::pid,Value{1}),op(greater,Field::tid,Value{2})));
+            for (auto s : {"a = b = c", "a != b < c", "a < b = c", "a >= b <> c", "a IN (1) = TRUE"})
+                EXPECT_THROW((void)parse_expression(s), SyntaxError) << s;
+            const auto mixed = parse_expression("1 < pid > 3");
+            EXPECT_EQ(std::get<ComparisonChain>(mixed).operators, (std::vector<Opcode>{less,greater}));
+            try {
+                (void)SemanticAnalyzer::analyze_search(parse_program("time >= $NOW"), mixed);
+                FAIL();
+            } catch (const SemanticError& e) {
+                EXPECT_EQ(e.code, SemanticErrorCode::mixed_directions);
+            }
+        }
+
+        TEST(WeaveQLLanguage, W41_D_Arithmetic)
+        {
+            using enum Opcode;
+            const Value a{1}, b{2}, c{3};
+            struct Case { const char* text; Expression expected; ScalarType type{ScalarType::integer}; };
+            for (const auto& t : std::vector<Case>{
+                {"1 + 2 * 3", op(add,a,op(multiply,b,c))},
+                {"(1 + 2) * 3", op(multiply,op(add,a,b),c)},
+                {"10 - 3 - 2", op(subtract,op(subtract,Value{10},c),b)},
+                {"20 / 5 / 2", op(divide,op(divide,Value{20},Value{5}),b), ScalarType::real},
+                {"-2 * 3", op(multiply,op(negate,b),c)},
+                {"-(2 + 3)", op(negate,op(add,b,c))},
+                {"~1 & 255", op(bit_and,op(bit_not,a),Value{255})},
+                {"1 << 2 + 1", op(shift_left,a,op(add,b,a))},
+                {"+-~1 % 2", op(modulo,op(positive,op(negate,op(bit_not,a))),b)},
+                {"1 | 2 ^ 3 >> 1", op(shift_right,op(bit_xor,op(bit_or,a,b),c),a)}})
+                grouping(t.text,t.expected,t.type);
+
+            // Valid syntax alone, independently of incompatible operand types.
+            const auto tree = std::get<Operation>(parse_expression("1 * -2 || 3 || 4"));
+            ASSERT_EQ(tree.opcode, multiply);
+            const auto& rhs = std::get<Operation>(tree.operands.at(1));
+            ASSERT_EQ(rhs.opcode, concat);
+            const auto& nested = std::get<Operation>(rhs.operands.at(0));
+            ASSERT_EQ(nested.opcode, concat);
+            EXPECT_EQ(std::get<Operation>(nested.operands.at(0)).opcode, negate);
+        }
+
+        TEST(WeaveQLLanguage, W41_E_ModifierScope)
+        {
+            using enum Opcode;
+            const Expression match = Operation{contains,{Field::message,Value{"error"}},true};
+            grouping("message CONTAINS 'error' NOCASE",match);
+            for (auto s : {"message NOT CONTAINS 'error' NOCASE","NOT message CONTAINS 'error' NOCASE"})
+                grouping(s,op(logical_not,match));
+            grouping("message LIKE '%error%' NOCASE AND pid = 10",
+                     op(logical_and,Operation{like,{Field::message,Value{"%error%"}},true},op(equal,Field::pid,Value{10})));
+            grouping("hostname IN ('A', 'B') NOCASE",Operation{in,{Field::hostname,op(list,Value{"A"},Value{"B"})},true});
+            grouping("(hostname, pid) IN (('A', 1), ('B', 2)) NOCASE",
+                     Operation{in,{op(tuple,Field::hostname,Field::pid),
+                         op(list,op(tuple,Value{"A"},Value{1}),op(tuple,Value{"B"},Value{2}))},true});
+            for (auto s : {"message NOCASE", "a LIKE b NOCASE NOCASE", "a = b NOCASE + 1",
+                           "a IN (1) & 1", "a NOT IN (1) * 2", "a NOT = b", "a STARTS b"})
+                EXPECT_THROW((void)parse_expression(s), SyntaxError) << s;
+        }
+
+        TEST(WeaveQLLanguage, W41_F_TemporalGrouping)
+        {
+            using enum Opcode;
+            const Variable now{"NOW"};
+            const Value hour{Duration{3'600'000'000'000LL}}, half{Duration{1'800'000'000'000LL}};
+            const Date day{2026,12,1};
+            const auto at = TimeOfDay::hms(14,30);
+            grouping("$NOW - 1h",op(subtract,now,hour),ScalarType::timestamp);
+            grouping("$NOW - 1h30m",op(subtract,now,Value{Duration{5'400'000'000'000LL}}),ScalarType::timestamp);
+            grouping("$NOW - (1h + 30m)",op(subtract,now,op(add,hour,half)),ScalarType::timestamp);
+            grouping("@2026-12-01T14:30-1h",op(subtract,Value{LocalDateTime{day,at}},hour),ScalarType::timestamp);
+            grouping("@2026-12-01T14:30-01:00",Value{LocalDateTime{day,at,-60}},ScalarType::timestamp);
+            grouping("@2026-12-01 <= time < @2027-01-01",
+                     ComparisonChain{{Value{day},Field::time,Value{Date{2027,1,1}}},{less_equal,less}});
+            grouping("@18:00 > local_time >= @09:00",
+                     ComparisonChain{{Value{TimeOfDay::hms(18,0)},Field::local_time,Value{TimeOfDay::hms(9,0)}},
+                                     {greater,greater_equal}});
+        }
+
+        TEST(WeaveQLLanguage, W41_G_SourceSpans)
+        {
+            struct Case { const char* text; SourceSpan span; bool navigation{}; };
+            for (const auto& t : std::vector<Case>{
+                {"time >= @2026-01-01 AND TRUE = NOT FALSE",{31,34,1,32}},
+                {"time >= @2026-01-01 AND local_time IS NULL = TRUE",{43,44,1,44}},
+                {"time >= @2026-01-01 AND TRUE = NOT FALSE = FALSE",{31,34,1,32}},
+                {"time >= $NOW\r\nAND pid IS NULL >= 1",{30,32,2,17}},
+                {"'\xce\xb2' = '\xce\xb2' AND TRUE = NOT FALSE",{23,26,1,22}},
+                {"(TRUE = NOT FALSE)",{8,11,1,9}},
+                {"LET $x = TRUE = NOT FALSE; time >= $NOW",{16,19,1,17}},
+                {"EXISTS({pid IS NULL = TRUE})",{20,21,1,21}},
+                {"TRUE = NOT FALSE",{7,10,1,8},true},
+                {"pid IN (1, 2) * 3",{14,15,1,15},true},
+                {"message LIKE 'a' NOCASE || 'x'",{24,26,1,25},true}}) {
+                SCOPED_TRACE(t.text);
+                try {
+                    if (t.navigation) (void)analyze_navigation("time >= $NOW",t.text);
+                    else (void)parse_program(t.text);
+                    FAIL();
+                } catch (const SyntaxError& e) {
+                    EXPECT_EQ(e.code,SyntaxCode::unexpected_token);
+                    EXPECT_EQ(e.span,t.span);
+                }
+            }
+        }
+
+        TEST(WeaveQLLanguage, W41_H_ProductionBoundaries)
+        {
+            for (auto s : {"LET $p = 1; time >= $NOW AND pid = $p;", "time >= $NOW",
+                           "time >= $NOW AND LOWER(TRIM(FIRST({EXISTS({pid=1}) ORDER BY time DESC, pid ASC LIMIT 2}).hostname)) = 'a'",
+                           "time >= $NOW AND FIRST({LIMIT 1}).local_time.date = @2026-01-01"})
+                EXPECT_NO_THROW((void)analyze_text(s)) << s;
+            for (auto s : {"LET $p = 1 time >= $NOW", "LET $p = 1;", "TRUE;;", "TRUE;", "LET $p = 1; TRUE",
+                           "[1,]", "(1,2,)", "FIRST({}).(pid,)", "{ORDER BY pid,}", "{LIMIT 1 ORDER BY pid}",
+                           "{ORDER BY pid LIMIT -1}", "{LIMIT 1.5}", "{LIMIT 9223372036854775808}"})
+                EXPECT_THROW((void)parse_expression(s),SyntaxError) << s;
+            EXPECT_THROW((void)parse_program("LET $p = 1 time >= $NOW"),SyntaxError);
+            EXPECT_THROW((void)parse_program("LET $p = 1;"),SyntaxError);
+            EXPECT_NO_THROW((void)analyze_navigation("time >= $NOW","NOT (pid = 1 OR pid = 2)"));
+        }
+
     } // namespace
 
 } // namespace logweaver::impl::query

@@ -3,6 +3,7 @@
 - **Date** 2026-12-31
 - **Status** Accepted
 - **Superseded by** [ADR 0013](0013-pull-based-weaveql-execution.md) in part, for physical attachment delivery only.
+- **Superseded by** [ADR 0020](0020-identifier-only-query-results-and-on-demand-event-retrieval.md) in part, for the outer result layout.
 
 ## Context
 

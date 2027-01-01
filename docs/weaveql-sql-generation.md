@@ -2,7 +2,7 @@
 
 [ADR 0011](adr/0011-weaveql-sql-generation.md) defines the boundary. W2
 translates a resolved event selection into a single parameterized retrieval.
-The [W3 executor](weaveql-query-execution.md) runs the statement on a
+The [local executor](weaveql-query-execution.md) runs the statement on a
 read-only connection and owns no logical cursor between calls.
 The [text interface](weaveql-language.md) now produces this IR.
 
@@ -105,11 +105,31 @@ The [19 logical fields](../openspec/specs/weaveql-types/spec.md) append
 utc_offset and derived local_time to the original 17. Timestamp expressions
 carry an optional source minutes expression through reductions, lists,
 tuples and chains. Only calendar projections consume it. Sorting and instant
-comparisons use the unshifted value. The final row needs only the minutes.
-[ADR 0013](adr/0013-pull-based-weaveql-execution.md) updates the physical projection.
-The [shared layout](../src/query/sqlitelayout.hpp) substitutes the INTEGER
-byte length for blob. Predicates and nested queries
-can still use blob. Only a separate attachment range read delivers bytes.
+comparisons use the unshifted value. The physical result is one INTEGER column,
+`ingestion_id`, for both program and navigation execution. No other
+fields are selected for delivery. A predicate may still depend on text,
+binary content or source time. See [ADR 0020](adr/0020-identifier-only-query-results-and-on-demand-event-retrieval.md).
+
+### Ordered event lookup
+
+Only [get_events](weaveql-query-execution.md#lookups-and-ranges) uses
+the [event layout](../src/query/sqlitelayout.hpp) below. It binds distinct
+IDs to a bounded VALUES relation. For two distinct positions the SQL is
+
+```sql
+WITH requested(position,id) AS (VALUES (0, ?1), (1, ?2))
+SELECT m.storage_id, m.counter, m.record_crc, m.ring,
+       m.received_ns, m.time_base, m.monotonic_ns, m.utc_ns,
+       m.hostname, m.process, m.pid, m.tid, m.severity,
+       m.tag, m.message, m.format, length(m.blob) AS attachment_size,
+       m.utc_offset_minutes, m.ingestion_id, r.position
+FROM requested AS r LEFT JOIN events AS m ON m.ingestion_id = r.id
+```
+
+The ordinal is local to the group. Direct placement in C++ preserves
+the caller's order regardless of SQLite row order. A NULL joined ID
+denotes absence. Expand duplicate positions with shared immutable data.
+The join needs no payload sort. A separate range read delivers content.
 
 | Positions | Physical columns |
 | --- | --- |
@@ -118,7 +138,8 @@ can still use blob. Only a separate attachment range read delivers bytes.
 | 9–12 | hostname, process, pid, tid |
 | 13–17 | severity, tag, message, format, attachment_size |
 | 18 | utc_offset_minutes (nullable) |
-| 19 | ingestion_id, separate delivery metadata |
+| 19 | ingestion_id, nullable for an absent row |
+| 20 | position, zero-based group ordinal |
 
 `(storage_id, counter)` identifies the source event. Logical `time` means
 occurrence time in `utc_ns`. The [ingestion coordinate](adr/0007-database-local-event-ingestion-sequence.md)
@@ -131,10 +152,7 @@ with an absolute timestamp at the Unix epoch. The generated statement,
 reformatted for reading, is
 
 ```sql
-SELECT m.storage_id, m.counter, m.record_crc, m.ring,
-       m.received_ns, m.time_base, m.monotonic_ns, m.utc_ns,
-       m.hostname, m.process, m.pid, m.tid, m.severity,
-       m.tag, m.message, m.format, length(m.blob) AS attachment_size, m.utc_offset_minutes, m.ingestion_id
+SELECT m.ingestion_id
 FROM events AS m
 WHERE m.ingestion_id <= ?1 AND m.utc_ns >= ?2
   AND m.ingestion_id > ?3 AND ((m.utc_ns >= ?2))

@@ -144,8 +144,20 @@ and literal constructors are primary expressions.
 
 NOCASE terminates a level 5 comparison and applies to that comparison
 only. For an ordered chain every edge must have a comparable text leaf.
-Use parentheses to compare a Boolean result again. A minus immediately
-before an integer or duration magnitude of 2^63 constructs its signed
+Prefix NOT applies to the entire comparison and any following NULL
+tests. For example, `NOT pid IN (1, 2)` means `NOT (pid IN (1, 2))`.
+Repeated NULL tests apply from left to right. A completed comparison
+(including an IN candidate list or NOCASE) or NULL test can take further
+NULL tests, AND or OR. Group it before applying a tighter operator.
+
+Use `TRUE = (NOT FALSE)`, `(local_time IS NULL) = TRUE` and
+`TRUE = (NOT (FALSE = FALSE))` to compare Boolean results. Consecutive
+equality operators and mixed equality and ordering require grouping.
+An ordered chain parses as a single expression. Analysis then checks
+direction and operand types. These rules apply inside LET, selections
+and standalone navigation expressions as well.
+
+A minus immediately before an integer or duration magnitude of 2^63 constructs its signed
 minimum. Elsewhere signs are operators. Binary minus followed by a
 negative operand needs whitespace to avoid opening a line comment.
 
@@ -167,8 +179,9 @@ negative operand needs whitespace to avoid opening a line comment.
 | local_time | Nullable Timestamp with the source projection context |
 
 The first 18 fields describe stored data. The last is derived. Only the last
-two are nullable on a present event. Main results expose attachment size and
-format. Request contents separately. Physical utc_ns and database-local
+two are nullable on a present event. Programs and searches deliver only ingestion IDs.
+Load event text, attachment size and format with get_events. Request
+attachment contents separately. Physical utc_ns and database-local
 ingestion_id are outside the language.
 
 ## Evaluation
@@ -294,6 +307,7 @@ auto values = bind_parameters(plan, data);
 SQLiteQueryExecutor reader(database_path);
 InitialRequest request{100, Direction::ascending, 60, values};
 auto chunk = reader.execute(plan, request);
+auto visible = reader.get_events(chunk.ingestion_ids);
 auto search = analyze_navigation(source, "message CONTAINS 'retry' NOCASE", declarations);
 auto next = reader.execute(search, HistoryRequest{chunk.start.origin, 1, chunk.last_id()});
 ~~~

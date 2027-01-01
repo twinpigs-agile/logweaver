@@ -116,7 +116,7 @@ namespace logweaver::impl::query {
                 return term;
             }
             Term expression(int minimum = 1);
-            Term prefix();
+            Term prefix(int minimum);
             Term primary();
             Term projection(Term base);
             Term selection();
@@ -239,10 +239,14 @@ namespace logweaver::impl::query {
             return {std::move(fields), base.height + 2};
         }
 
-        Term Parser::prefix()
+        Term Parser::prefix(int minimum)
         {
-            if (take("not")) {
-                auto arg = expression(3);
+            constexpr int logical_not_precedence = 3;
+            if (key() == "not") {
+                if (minimum > logical_not_precedence)
+                    throw SyntaxError(Code::unexpected_token, token().span, "Parenthesize the NOT expression");
+                ++index_;
+                auto arg = expression(logical_not_precedence);
                 return {op(logical_not, std::move(arg.value)), arg.height + 1};
             }
             if (key() == "-" || key() == "+" || key() == "~") {
@@ -296,22 +300,25 @@ namespace logweaver::impl::query {
             const auto start = token().span;
             if (++depth_ > 32)
                 throw SyntaxError(Code::complexity_limit, start, "Expression nesting exceeds 32");
-            auto left = mark(start, prefix());
-            bool compared = false;
+            auto left = mark(start, prefix(minimum));
+            bool predicate_closed = false;
             while (const auto* item = binary()) {
                 if (item->precedence < minimum) break;
+                // A completed comparison or NULL test can only take further
+                // NULL tests or logical operators. Grouping starts a fresh expression.
+                if (predicate_closed && item->precedence >= 5)
+                    throw SyntaxError(Code::unexpected_token, token().span, "Parenthesize the preceding predicate");
                 const bool negative = take("not");
                 if (negative && item->precedence != 5)
                     throw SyntaxError(Code::unexpected_token, token().span, "Expected IN or text match");
                 ++index_;
                 if (item->code == is_null) {
+                    predicate_closed = true;
                     const bool invert = take("not");
                     expect("null");
                     left = {op(invert ? is_not_null : is_null, std::move(left.value)), left.height + 1};
                 } else if (item->precedence == 5) {
-                    if (compared)
-                        throw SyntaxError(Code::unexpected_token, tokens_[index_ - 1].span, "Expected one comparison");
-                    compared = true;
+                    predicate_closed = true;
                     left = comparison(std::move(left), item->code, negative);
                 } else {
                     auto right = expression(item->precedence + 1);

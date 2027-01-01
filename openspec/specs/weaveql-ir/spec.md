@@ -8,7 +8,7 @@ Define in-memory construction and traversal independently of semantic validity. 
 
 ### Requirement: Program and query structure
 
-A program SHALL preserve ordered named expression bindings and one main query containing only a required predicate. A nested event query carries an optional predicate, ordered sort keys with individual directions (ascending by default) and an optional unsigned 64-bit limit. All results are collections of complete events.
+A program SHALL preserve ordered named expression bindings and one main query containing only a required predicate. A nested event query carries an optional predicate, ordered sort keys with individual directions (ascending by default) and an optional unsigned 64-bit limit. All logical results are collections of complete events. Physical identifier delivery SHALL NOT introduce language projections or change the nested event type.
 
 #### Scenario: Default query
 

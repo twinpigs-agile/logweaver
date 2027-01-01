@@ -103,6 +103,6 @@ The collector never samples its own offset for an incoming record.
 
 The installed C and C++ logging interfaces have no public event reader.
 The internal Record accessor returns the wire code. RetrievedEvent carries
-optional signed minutes for both individual and chunk reads. No public API
+optional signed minutes for each available get_events position. No public API
 or ABI change is needed. See the [language reference](weaveql-language.md)
 and [verification report](weaveql-language-verification.md).

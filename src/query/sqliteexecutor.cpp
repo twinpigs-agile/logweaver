@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <chrono>
 #include <limits>
+#include <unordered_map>
 
 
 namespace logweaver::impl::query {
@@ -144,7 +145,7 @@ namespace logweaver::impl::query {
 
             // W2 checks P, direction and L <= C <= U. Keep room for one
             // lookahead even when both caller limits exceed SQLite INTEGER.
-            const auto count = std::min<std::uint64_t>({start.remaining, limits.max_events, max_id - 1});
+            const auto count = std::min<std::uint64_t>({start.remaining, limits.max_identifiers, max_id - 1});
             return {start.page, count + 1, start.origin.parameters};
         }
 
@@ -209,7 +210,7 @@ namespace logweaver::impl::query {
         void resume(QueryChunk& chunk)
         {
             auto& next = chunk.next.emplace(chunk.start);
-            next.remaining -= chunk.events.size();
+            next.remaining -= chunk.ingestion_ids.size();
             if (next.remaining) {
                 chunk.status = PageStatus::more_in_page;
             } else {
@@ -234,18 +235,15 @@ namespace logweaver::impl::query {
                 for (const auto& value : query.parameters)
                     check(db, bind_sqlite_value(stmt.get(), index++, value), Error::binding);
 
+                require(sqlite3_column_count(stmt.get()) == 1, "Expected identifier selection");
                 while (step(stmt.get())) {
-                    if (chunk.events.size() == page.limit - 1 || chunk.bytes >= limits.max_bytes) {
+                    if (chunk.ingestion_ids.size() == page.limit - 1) {
                         resume(chunk);
                         break;
                     }
-                    const auto bytes = event_bytes(stmt.get());
-                    if (!chunk.events.empty() && bytes > limits.max_bytes - chunk.bytes) {
-                        resume(chunk);
-                        break;
-                    }
-                    chunk.events.push_back(decode(stmt.get()));
-                    chunk.bytes += bytes;
+                    const auto id = integer(stmt.get(), 0);
+                    require(id > 0, "Invalid ingestion ID");
+                    chunk.ingestion_ids.push_back(id);
                 }
                 return chunk;
             });
@@ -272,7 +270,7 @@ namespace logweaver::impl::query {
     SQLiteQueryExecutor::SQLiteQueryExecutor(const std::filesystem::path& file, ChunkLimits limits, Clock clock)
         : db_(nullptr, sqlite3_close_v2), limits_(limits), clock_(std::move(clock))
     {
-        if (!limits.max_events || !limits.max_bytes || !limits.max_attachment_bytes)
+        if (!limits.max_identifiers || !limits.max_event_ids || !limits.max_event_bytes || !limits.max_attachment_bytes)
             throw ExecutionError(Error::invalid_limits, "Chunk limits must be positive");
 
         guarded([&] {
@@ -300,12 +298,71 @@ namespace logweaver::impl::query {
         return retrieve(db_.get(), search, request, clock_, limits_);
     }
 
-    RetrievedEvent SQLiteQueryExecutor::get_event(std::int64_t id)
+    EventBatch SQLiteQueryExecutor::get_events(std::span<const IngestionId> ids)
     {
-        return read(db_.get(), [&] {
-            const auto stmt = lookup(db_.get(), id, layout::event_lookup().c_str());
-            find(stmt.get());
-            return decode(stmt.get());
+        if (ids.empty())
+            return {};
+        if (ids.size() > limits_.max_event_ids)
+            throw ExecutionError(Error::request_limit, "Too many event positions. Request fewer identifiers");
+        for (const auto id : ids)
+            if (id <= 0)
+                throw ExecutionError(Error::invalid_request, "Expected a positive ingestion ID");
+
+        auto* db = db_.get();
+        return read(db, [&] {
+            const int variables = sqlite3_limit(db, SQLITE_LIMIT_VARIABLE_NUMBER, -1);
+            if (variables < 1)
+                throw ExecutionError(Error::preparation, "SQLite cannot bind an event identifier");
+            const auto group = std::min<std::size_t>(64, variables);
+
+            EventBatch batch;
+            batch.results.reserve(ids.size());
+            std::unordered_map<IngestionId, std::size_t> first;
+            std::vector<std::size_t> positions;
+            for (const auto id : ids) {
+                const auto index = batch.results.size();
+                if (first.emplace(id, index).second)
+                    positions.push_back(index);
+                batch.results.push_back({id, {}});
+            }
+
+            // Reuse the full group statement. A shorter tail has its own shape.
+            Statement stmt{nullptr, sqlite3_finalize};
+            std::size_t width{};
+            for (std::size_t base = 0; base < positions.size(); base += width) {
+                const auto count = std::min(group, positions.size() - base);
+                if (count != width) {
+                    width = count;
+                    stmt = prepare(db, layout::event_lookup(width).c_str());
+                } else {
+                    check(db, sqlite3_reset(stmt.get()), Error::preparation);
+                }
+                for (std::size_t i = 0; i < width; ++i)
+                    check(db, sqlite3_bind_int64(stmt.get(), static_cast<int>(i + 1),
+                                               ids[positions[base + i]]), Error::binding);
+
+                // Place rows by ordinal. No SQL sort of the message payload is needed.
+                std::size_t rows{};
+                while (step(stmt.get())) {
+                    ++rows;
+                    const auto ordinal = integer(stmt.get(), layout::position);
+                    require(ordinal >= 0 && static_cast<std::size_t>(ordinal) < width, "Invalid event position");
+                    auto& result = batch.results[positions[base + static_cast<std::size_t>(ordinal)]];
+                    if (sqlite3_column_type(stmt.get(), layout::ingestion) == SQLITE_NULL)
+                        continue;
+                    require(integer(stmt.get(), layout::ingestion) == result.ingestion_id, "Unexpected event ID");
+                    const auto bytes = event_bytes(stmt.get());
+                    if (ids.size() > 1 && bytes > limits_.max_event_bytes - batch.bytes)
+                        throw ExecutionError(Error::request_limit, "Event data exceeds budget. Request fewer identifiers");
+                    result.event = std::make_shared<const RetrievedEvent>(decode(stmt.get()));
+                    batch.bytes += bytes;
+                }
+                require(rows == width, "Incomplete event lookup");
+            }
+            if (positions.size() != ids.size())
+                for (auto& result : batch.results)
+                    result.event = batch.results[first.at(result.ingestion_id)].event;
+            return batch;
         });
     }
 

@@ -4,8 +4,13 @@
 
 #include "sql.hpp"
 
+#include <span>
+
 
 namespace logweaver::impl::query {
+
+    using IngestionId = std::int64_t;
+    static_assert(sizeof(IngestionId) == 8);
 
     struct AttachmentInfo {
         std::string format;
@@ -14,7 +19,7 @@ namespace logweaver::impl::query {
     };
 
     struct RetrievedEvent {
-        std::int64_t ingestion_id;
+        IngestionId ingestion_id;
         Uuid storage_id;
         std::int64_t counter;
         std::uint32_t record_crc;
@@ -35,8 +40,18 @@ namespace logweaver::impl::query {
         bool operator==(const RetrievedEvent&) const = default;
     };
 
+    struct EventResult {
+        IngestionId ingestion_id;
+        std::shared_ptr<const RetrievedEvent> event; // Empty for a missing row.
+    };
+
+    struct EventBatch {
+        std::vector<EventResult> results;
+        std::size_t bytes{}; // Distinct event objects and their owned text.
+    };
+
     struct AttachmentRequest {
-        std::int64_t ingestion_id;
+        IngestionId ingestion_id;
         std::uint64_t offset;
         std::uint64_t length;
     };
@@ -49,9 +64,10 @@ namespace logweaver::impl::query {
     };
 
     struct ChunkLimits {
-        std::size_t max_events{1000};
-        std::size_t max_bytes{1024 * 1024};
+        std::size_t max_identifiers{1000};
+        std::size_t max_event_bytes{1024 * 1024};
         std::size_t max_attachment_bytes{256 * 1024};
+        std::size_t max_event_ids{1000};
     };
 
     struct QueryOrigin {
@@ -93,23 +109,22 @@ namespace logweaver::impl::query {
 
     struct QueryChunk {
         Continuation start;
-        std::vector<RetrievedEvent> events{};
-        std::size_t bytes{};
+        std::vector<IngestionId> ingestion_ids{};
         PageStatus status{PageStatus::exhausted};
         std::optional<Continuation> next{};
 
         [[nodiscard]] std::optional<std::int64_t> first_id() const
         {
-            if (events.empty())
+            if (ingestion_ids.empty())
                 return {};
-            return events.front().ingestion_id;
+            return ingestion_ids.front();
         }
 
         [[nodiscard]] std::optional<std::int64_t> last_id() const
         {
-            if (events.empty())
+            if (ingestion_ids.empty())
                 return {};
-            return events.back().ingestion_id;
+            return ingestion_ids.back();
         }
 
         // A proposal only. The caller accepts this after processing the chunk.
@@ -123,7 +138,7 @@ namespace logweaver::impl::query {
     };
 
     enum class ExecutionErrorCode {
-        invalid_request, invalid_continuation, invalid_limits, invalid_range, not_found,
+        invalid_request, request_limit, invalid_continuation, invalid_limits, invalid_range, not_found,
         unavailable, incompatible_schema, contention, generation, preparation, binding,
         evaluation, representation, resource, transaction
     };
@@ -142,7 +157,7 @@ namespace logweaver::impl::query {
         virtual ~QueryExecutor() = default;
         [[nodiscard]] virtual QueryChunk execute(const AnalyzedProgram&, const QueryRequest&) = 0;
         [[nodiscard]] virtual QueryChunk execute(const AnalyzedSearch&, const QueryRequest&) = 0;
-        [[nodiscard]] virtual RetrievedEvent get_event(std::int64_t ingestion_id) = 0;
+        [[nodiscard]] virtual EventBatch get_events(std::span<const IngestionId> ids) = 0;
         [[nodiscard]] virtual AttachmentChunk read_attachment(const AttachmentRequest&) = 0;
     };
 

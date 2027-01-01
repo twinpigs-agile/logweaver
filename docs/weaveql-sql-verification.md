@@ -1,5 +1,8 @@
 # WeaveQL SQL verification
 
+Historical verification. For the current ID-only delivery contract see
+[W4.2 verification](weaveql-identifier-verification.md).
+
 See [W3.1 nested event fields](#w31-nested-event-fields) for the projection changes. [W3 verification](weaveql-execution-verification.md)
 covers the new physical attachment length and local executor.
 

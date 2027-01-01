@@ -1,5 +1,8 @@
 # W4 implementation and verification
 
+Historical verification. For the current ID-only delivery contract see
+[W4.2 verification](weaveql-identifier-verification.md).
+
 Review baseline d39b0df, 2027-01-01. Textual queries now use the same
 typed analysis, SQLite generation and pull execution as constructed IR.
 The additional approved source clock decision changes shared storage to
@@ -429,3 +432,65 @@ src/query/source.hpp
 src/query/text.hpp
 tests/query/test_language.cpp
 ~~~
+
+## W4.1 grammar conformance verification
+
+Baseline 327d5b8. A standalone C++ probe linked against the unchanged W4
+Debug libraries passed each filter through parse_program, analysis and
+SQLite generation. With the prefix `time >= @2026-01-01 AND `, the three
+unintended forms generated the same SQL grouping as their explicit variants.
+
+| Original suffix | Explicit grouping accepted | New unexpected_token byte span in full program |
+| --- | --- | --- |
+| TRUE = NOT FALSE | TRUE = (NOT FALSE) | NOT [31,34) |
+| local_time IS NULL = TRUE | (local_time IS NULL) = TRUE | = [43,44) |
+| TRUE = NOT FALSE = FALSE | TRUE = (NOT (FALSE = FALSE)) | NOT [31,34) |
+
+Prefix parsing previously entered level 3 regardless of the required
+minimum. An ungrouped NOT could therefore absorb another comparison in
+a level 6 operand. Also, the infix loop tracked prior comparisons only.
+A NULL test could take another comparison, and tighter operations could
+resume after a closed predicate. The baseline parsed `message IS NULL + 1`,
+`pid IN (1,2) * 3` and `pid = 1 NOCASE + 2`, leaving unrelated errors to
+analysis. Prefix parsing now honors the minimum. Completing a comparison
+or NULL test restricts the following operators to repeated NULL tests,
+AND and OR. Parentheses start fresh. The published EBNF is unchanged.
+
+### W41-H grammar coverage
+
+Each A through G row group has one C++ test, H has two. The typed tree
+checks compare analyzed operands against explicit IR, including types,
+edge order and modifier placement. The SQLite test checks eleven ordered
+selections. The tutorial test also executed all 38 W4 programs.
+
+| Production or level | Tests | Focus |
+| --- | --- | --- |
+| name, variable, constant, literal and lexical subrules | W4-A/B/C, W41-F | UTF-8, comments, escapes, bases, UUID, temporal precision, suffix versus subtraction |
+| program, standalone | W4-E/I, W41-G/H | LET termination, final semicolon, navigation and spans |
+| primary, arguments, call, selection, term | W4-D/F/G, W41-E/H | Lists, tuples, nested calls, order and limit boundaries |
+| 11 postfix | W41-H, W4-F/G | Fields, tuple projection and components |
+| 10 unary | W41-D | Right nesting and signs |
+| 9 concat | W41-D/G | Left nesting between unary and product |
+| 8 product, 7 sum, 6 bits | W41-D/H | Left grouping, modulo, shifts and parentheses |
+| 5 comparison, equality, order, candidates, match | W41-A/C/E/F/H | Chains, membership, negative text matches and NOCASE |
+| 4 test | W41-B/G | Repetition, comparison boundary and grouped results |
+| 3 negation | W41-A/G | Right nesting and forbidden operands |
+| 2 andExpr, 1 expr | W41-A/E/H | Left grouping and conjunction before disjunction |
+
+Direction changes in ordered chains remain semantic errors. Syntactically
+valid grouping does not guarantee compatible types. Coverage samples each
+production and does not exhaust arbitrary combinations or recursive depths.
+Existing parser limits, SQL semantics, public client ABI and storage v8
+and SQLite v4 layouts remain unchanged.
+
+Windows x64 Debug and Release and MSVC x86 with SQLite passed 517/517
+each. MSVC x86 without SQLite passed 310/310. Linux x64 under WSL passed
+522/522 each in Debug, Release, ASan and UBSan. No skips or sanitizer
+diagnostics. Initial sandboxed Windows runs could not access mutex markers.
+The complete reruns used the normal OS environment.
+
+W4.1 changed src/query/parser.cpp, tests/query/test_language.cpp,
+tests/query/test_sql.cpp, docs/weaveql-language.md, this report and
+openspec/specs/weaveql-language/spec.md. The enforce-weaveql-grammar
+archive contains .openspec.yaml, proposal.md, design.md, tasks.md and
+specs/weaveql-language/spec.md.

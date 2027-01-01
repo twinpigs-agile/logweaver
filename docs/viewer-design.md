@@ -4,7 +4,7 @@
 W1 provides the query representation and static analysis. W2 adds
 [SQL generation](weaveql-sql-generation.md) for explicit retrieval contexts.
 W3 provides [local execution](weaveql-query-execution.md).
-The desktop application, text grammar, network service and delivery
+The desktop application, network service and delivery
 protocol remain future work. The [textual language](weaveql-language.md) runs through the local C++ executor.
 
 ## Direction and technology choices
@@ -159,7 +159,23 @@ event counts and database ingestion positions.
 
 ## Ownership from delivery to display
 
-Each ordinary event carries its attachment format and length. Request
+Under [ADR 0020](adr/0020-identifier-only-query-results-and-on-demand-event-retrieval.md), each logical query
+owns an ordered local index of ingestion IDs. Populate the index from
+execute independently of display reads. Incremental arrivals can extend
+it. Keep arrivals separate while a historical gap remains. For each
+viewport request a small range including nearby rows through get_events.
+A successful call covers that entire range. On a request limit error
+choose a smaller range. Missing events can be removed from the index
+without rerunning the query or changing the watermark.
+
+Keep payloads in a separate bounded cache shared by tabs using the same
+database instance. Key entries by database instance and ingestion ID.
+Evicting a message leaves the ID index intact. Connection management
+must invalidate caches, indexes and continuations when a database is
+replaced or continuity cannot be established. A path alone cannot prove
+identity. This phase adds no persistent identifier.
+
+Each retrieved event carries its attachment format and length. Request
 content separately by ingestion ID and zero-based byte range. If retention
 has removed the event, report that the requested content is unavailable.
 The local executor finishes its read transaction before handing back data.
@@ -171,7 +187,8 @@ candidate. Neither serialization nor transport has been selected.
 | --- | --- |
 | Logical query result | All selected events under the query and execution context |
 | Logical page | The requested number of matches, possibly spanning several chunks |
-| Execution chunk | One owned pull result subject to event-count and byte targets |
+| Execution chunk | One owned ID sequence subject to a count limit |
+| Event batch | One complete response to an ordered list, subject to position and data limits |
 | Serialized response block | An independently serialized group of events |
 | Transport framing | How bytes are carried and delimited |
 | Display record | A viewer-owned C++ representation used for presentation |

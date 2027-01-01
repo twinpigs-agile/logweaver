@@ -3,6 +3,7 @@
 - **Date** 2026-12-31
 - **Status** Accepted
 - **Supersedes** [ADR 0011](0011-weaveql-sql-generation.md) in part, for physical attachment delivery only.
+- **Superseded by** [ADR 0020](0020-identifier-only-query-results-and-on-demand-event-retrieval.md) in part, for event delivery and chunk accounting.
 
 ## Context
 

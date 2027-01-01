@@ -544,7 +544,7 @@ namespace logweaver::impl::query {
             };
             collect(program_.time_scope.lower, ">");
             collect(program_.time_scope.upper, "<");
-            std::string sql = layout::select_events() + scope("m");
+            std::string sql = "SELECT m.ingestion_id FROM events AS m WHERE " + scope("m");
             if (position)
                 sql += std::string(" AND m.ingestion_id ") + (descending ? "< " : "> ") + parameter(*position);
             for (const auto* predicate : {program_.query.predicate.get(), navigation}) {

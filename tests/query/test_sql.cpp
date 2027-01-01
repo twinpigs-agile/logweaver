@@ -206,13 +206,13 @@ namespace logweaver::impl::query {
                 SCOPED_TRACE(query.sql);
                 auto statement = prepare(query);
                 auto* s = statement.get();
-                EXPECT_EQ(sqlite3_column_count(s), layout::count);
+                EXPECT_EQ(sqlite3_column_count(s), 1);
                 Ids result;
                 int rc;
                 while ((rc = sqlite3_step(s)) == SQLITE_ROW) {
-                    const auto id = sqlite3_column_int64(s, layout::ingestion);
-                    EXPECT_EQ(sqlite3_column_int64(s, 1), id <= 8 ? id + 100 : id);
-                    EXPECT_EQ(sqlite3_column_bytes(s, 0), 16);
+                    const auto id = sqlite3_column_int64(s, 0);
+                    EXPECT_EQ(sqlite3_column_type(s, 0), SQLITE_INTEGER);
+                    EXPECT_GT(id, 0);
                     result.push_back(id);
                 }
                 EXPECT_EQ(rc, SQLITE_DONE) << sqlite3_errmsg(db.get());
@@ -242,7 +242,7 @@ namespace logweaver::impl::query {
         };
 
 
-        TEST_F(WeaveQLSql, A_StableOwnedStatementAndCompleteEvent)
+        TEST_F(WeaveQLSql, W42_A_StableOwnedIdentifierStatement)
         {
             seed();
             const auto query = compile(since(), history(8, 1));
@@ -250,6 +250,16 @@ namespace logweaver::impl::query {
             EXPECT_EQ(query.parameters, (std::vector<Value>{Value{8}, time_at(0), Value{1}}));
             auto stmt = prepare(query);
             auto* s = stmt.get();
+            ASSERT_EQ(sqlite3_step(s), SQLITE_ROW);
+            ASSERT_EQ(sqlite3_column_count(s), 1);
+            EXPECT_STREQ(sqlite3_column_name(s, 0), "ingestion_id");
+            EXPECT_EQ(sqlite3_column_type(s, 0), SQLITE_INTEGER);
+            EXPECT_EQ(sqlite3_column_int64(s, 0), 1);
+            EXPECT_EQ(query.sql.find("blob"), query.sql.npos);
+            EXPECT_EQ(query.sql.find("message"), query.sql.npos);
+            EXPECT_EQ(sqlite3_step(s), SQLITE_DONE);
+            auto lookup = prepare({layout::event_lookup(1), {Value{1}}});
+            s = lookup.get();
             ASSERT_EQ(sqlite3_step(s), SQLITE_ROW);
             ASSERT_EQ(sqlite3_column_count(s), layout::count);
             for (int i = 0; i < layout::count; ++i)
@@ -1176,7 +1186,7 @@ namespace logweaver::impl::query {
             const auto query = compile_aliases();
             EXPECT_EQ(query, compile_aliases());
             EXPECT_EQ(run(query), Ids{1});
-            const auto nested = query.sql.substr(0, query.sql.find("SELECT m.storage_id"));
+            const auto nested = query.sql.substr(0, query.sql.find("SELECT m.ingestion_id"));
             EXPECT_EQ(nested.find("blob"), nested.npos);
             EXPECT_EQ(nested.find("message"), nested.npos);
             EXPECT_EQ(nested.find("SELECT *"), nested.npos);
@@ -1262,11 +1272,34 @@ namespace logweaver::impl::query {
             const auto nested = generate(op(logical_and, op(equal, op(extract_date, Field::time),
                 op(extract_date, Variable{"NOW"})), op(equal, op(extract_tod, stamp), Value{TimeOfDay{}})));
             inspect("nested", nested, {2,3,4}, false);
-            const auto prefix = nested.sql.substr(0, nested.sql.find("SELECT m.storage_id"));
+            const auto prefix = nested.sql.substr(0, nested.sql.find("SELECT m.ingestion_id"));
             EXPECT_NE(prefix.find("utc_ns"), prefix.npos);
             EXPECT_EQ(prefix.find("message"), prefix.npos);
             EXPECT_EQ(prefix.find("blob"), prefix.npos);
             EXPECT_EQ(nested.sql.find("lw_date"), nested.sql.npos);
+        }
+
+        TEST_F(WeaveQLSql, W41_H_GroupedSelections)
+        {
+            seed();
+            daemon::Sql(file).exec("UPDATE events SET utc_offset_minutes=600 WHERE pid=2");
+            const Ids all{1,2,3,4,5,6,7,8};
+            for (const auto& [filter,expected] : std::vector<std::pair<std::string,Ids>>{
+                {"TRUE = (NOT FALSE)",all},
+                {"(local_time IS NULL) = TRUE",{1,2,5,6,8}},
+                {"TRUE = (NOT (FALSE = FALSE))",{}},
+                {"NOT local_time IS NULL",{3,4,7}},
+                {"@18:00 > local_time >= @09:00",{3,4,7}},
+                {"NOT pid IN (1, 2)",{6}},
+                {"pid = 1 OR pid = 2 AND hostname = 'b'",{1,2,4,5,8}},
+                {"(hostname,pid) IN (('A',1),('B',2)) NOCASE",{1,4,5}},
+                {"hostname NOT LIKE 'A' NOCASE AND pid = 1",{2,8}},
+                {"1 << pid + 1 = 8",{3,4,7}},
+                {"pid = FIRST({ORDER BY time DESC LIMIT 1}).pid",{3,4,7}}}) {
+                SCOPED_TRACE(filter);
+                const auto plan = SemanticAnalyzer::analyze(parse_program("time >= $NOW - 1h AND (" + filter + ")"));
+                EXPECT_EQ(run(generator.generate(plan, QueryContext{Timestamp{50}}, history())),expected);
+            }
         }
 
         TEST_F(WeaveQLSql, W4_D_PrecedenceAndBitOperations)
@@ -1365,7 +1398,7 @@ namespace logweaver::impl::query {
             const auto nested = generator.generate(SemanticAnalyzer::analyze(parse_program(
                 "time >= $NOW - 1d AND FIRST({}).local_time.date = @2026-12-01")), QueryContext{Timestamp{50}}, history());
             EXPECT_TRUE(run(nested).empty());
-            const auto ctes = nested.sql.substr(0, nested.sql.find("SELECT m.storage_id"));
+            const auto ctes = nested.sql.substr(0, nested.sql.find("SELECT m.ingestion_id"));
             EXPECT_NE(ctes.find("utc_offset_minutes"), ctes.npos);
             EXPECT_EQ(ctes.find("blob"), ctes.npos);
             RecordProperty("nested",nested.sql);

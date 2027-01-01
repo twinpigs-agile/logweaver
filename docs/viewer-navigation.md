@@ -141,6 +141,14 @@ open. A different event must never silently assume the saved identity.
 
 ## Sliding cache and live arrivals
 
+Within a materialized ID array, map a relative displacement directly to
+an array position. Crossing the known region requires more identifier
+pages. Never add a displacement to an ingestion ID. Navigation filters
+return IDs in the original context. Resolve visible hits and neighboring
+positions with independent get_events calls. Ignore stale viewport replies
+after a move. A missing position can be pruned while preserving the anchor
+by identity. See [index ownership and invalidation](viewer-design.md#ownership-from-delivery-to-display).
+
 Keep a bounded window of viewer-owned records around the visible region.
 Limit both record count and memory use because two equally long pages
 can have very different payload sizes. Fetch earlier and later records
@@ -167,7 +175,8 @@ scrolling need not suspend receipt of new events.
 | Quantity | What it controls |
 | --- | --- |
 | Logical query page size | The number of matches requested before a continuation is needed |
-| Executor chunk limits | Count and byte targets for one local pull, independent of page and block sizes |
+| Identifier chunk | Count per execute call, independent of page and block sizes |
+| Event request | All ordered positions in one response, subject to count and data budgets |
 | Transport serialization block size | How much data is serialized and delivered together |
 | Viewer cache capacity | The number and memory footprint of display records retained locally |
 

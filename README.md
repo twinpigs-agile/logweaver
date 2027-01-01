@@ -288,6 +288,8 @@ configured directory. SQLite uses write-ahead logging (WAL) with
 while the daemon commits new events. SQLite manages the companion
 `-wal` and `-shm` files. Use the SQLite backup API for live backups.
 
+<a id="version-1-compatibility"></a>
+
 ### Pre-release format compatibility
 
 Development builds support **local storage v8 and SQLite schema 4** only.
@@ -485,8 +487,9 @@ The [SQL generator](docs/weaveql-sql-generation.md) compiles an analyzed
 program and caller-supplied coordinates into a parameterized SQLite SELECT.
 It supports historical pages, incremental intervals and navigation filters.
 The [local C++ executor](docs/weaveql-query-execution.md) returns owned
-chunks, looks up individual events and reads attachment ranges separately.
-Ordinary results include attachment format, size and the optional source offset.
+ID chunks. Use `get_events()` to load complete records in request order,
+including attachment format, size and optional source offset. Read binary
+content separately with `read_attachment()`. See [W4.2 verification](docs/weaveql-identifier-verification.md).
 Use `time.date` for the execution calendar and `local_time.date` for each
 event's original source calendar. See [worked examples](docs/weaveql-examples.md)
 and [W4 verification](docs/weaveql-language-verification.md).

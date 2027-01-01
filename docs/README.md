@@ -12,12 +12,13 @@
 
 - [Language reference](weaveql-language.md) includes grammar, types, operators and the C++ interface.
 - [Worked examples](weaveql-examples.md) contains 38 executable programs.
-- [W4 verification](weaveql-language-verification.md) records integration, regressions and measurements.
+- [W4 and W4.1 verification](weaveql-language-verification.md) records integration, regressions and measurements.
 
 - [Calendar semantics](weaveql-temporal-semantics.md) covers date ranges, recurring times, UTC arithmetic and fixed UTC offsets.
 - [W3.3 verification](weaveql-fixed-offset-verification.md) records conversion and continuation tests, SQLite plans and regression results.
 - [W3.2 verification](weaveql-temporal-verification.md) documents the earlier named-zone implementation and its platform limits.
-- [Query execution](weaveql-query-execution.md) covers local reads, caller-owned continuations and attachment ranges.
+- [Query execution](weaveql-query-execution.md) covers ID selection, ordered event loading and attachment ranges.
+- [W4.2 verification](weaveql-identifier-verification.md) covers delivery, query plans and measurements.
 - [W3 verification](weaveql-execution-verification.md) records transaction checks, limits, measurements and test results.
 - [SQL generation](weaveql-sql-generation.md) describes the C++ interface, parameters, result columns and SQLite semantics.
 - [W2 through W2.2 verification](weaveql-sql-verification.md) covers operations, numeric precision, query plans and limitations.

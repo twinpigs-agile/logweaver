@@ -1,5 +1,8 @@
 # W3 verification and implementation report
 
+Historical verification. For the current ID-only delivery contract see
+[W4.2 verification](weaveql-identifier-verification.md).
+
 The [execution guide](weaveql-query-execution.md) includes a complete C++20
 example covering eight operations. All W3 functional tests use temporary,
 local databases created by the existing daemon initializer. The fixtures

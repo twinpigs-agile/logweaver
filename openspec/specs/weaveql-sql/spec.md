@@ -8,7 +8,7 @@ Compile [analyzed event queries](../weaveql-analysis/spec.md) for retrieval with
 
 ### Requirement: Portable compilation
 
-A virtual generator SHALL accept either an analyzed program or a complete analyzed search plus execution time and delivery context without a connection. SQLite SHALL emit one deterministic read-only statement with owned typed parameters in contiguous numbered order starting at one, with every slot referenced and fixed schema identifiers. Preserve event order with utc_ns for time, length(blob) AS attachment_size in place of content and ingestion_id last. Report structured generation failures.
+A connection-free virtual generator SHALL accept an analyzed program or search with execution time and delivery context. SQLite SHALL emit one deterministic read-only statement with owned typed parameters in contiguous numbered order starting at one, with every slot referenced and fixed schema identifiers. Return only ingestion_id from the outer SELECT. Use utc_ns for time. Preserve required predicate and nested fields. Report structured generation failures.
 
 #### Scenario: Independent ownership
 
@@ -38,7 +38,7 @@ A virtual generator SHALL accept either an analyzed program or a complete analyz
 #### Scenario: Binary predicates
 
 - **WHEN** a predicate matches the original blob
-- **THEN** the main result delivers only its format and byte length
+- **THEN** the predicate uses the bytes and the main result delivers only matching identifiers
 
 ### Requirement: Main and nested visibility
 
