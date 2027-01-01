@@ -121,6 +121,13 @@ add_library(logweaver_query STATIC EXCLUDE_FROM_ALL
         src/query/sql.hpp src/query/executor.hpp src/query/sqlitelayout.hpp src/query/sqlitegenerator.hpp src/query/sqlitegenerator.cpp)
 target_compile_features(logweaver_query PUBLIC cxx_std_20)
 
+add_library(logweaver_viewer_index STATIC EXCLUDE_FROM_ALL
+        src/viewer/chronologicalindex.cpp src/viewer/chronologicalindex.hpp)
+target_compile_features(logweaver_viewer_index PUBLIC cxx_std_20)
+
+add_executable(logweaver-viewer-bench EXCLUDE_FROM_ALL tests/benchmarks/viewer.cpp)
+target_link_libraries(logweaver-viewer-bench PRIVATE logweaver_viewer_index)
+
 option(LOGWEAVER_BUILD_DAEMON "Build logweaverd and its tests" ON)
 option(LOGWEAVER_BUILD_SQLITE_QUERY "Build the SQLite query executor and connection helpers" ${LOGWEAVER_BUILD_DAEMON})
 if(LOGWEAVER_BUILD_DAEMON OR LOGWEAVER_BUILD_SQLITE_QUERY)
@@ -228,6 +235,10 @@ if(BUILD_TESTING)
     )
 
     gtest_discover_tests(logweaver_tests)
+
+    add_executable(logweaver_viewer_tests tests/viewer/chronologicalindex.cpp)
+    target_link_libraries(logweaver_viewer_tests PRIVATE logweaver_viewer_index GTest::gtest_main)
+    gtest_discover_tests(logweaver_viewer_tests)
 
     add_executable(logweaver_query_tests
             tests/query/test_language.cpp tests/query/test_ir.cpp tests/query/test_types.cpp tests/query/test_semantic.cpp)

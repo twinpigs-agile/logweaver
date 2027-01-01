@@ -1,6 +1,7 @@
 // File: tests/rpc/viewer.cpp
 // SPDX-License-Identifier: GPL-3.0-only
 #include "support.hpp"
+#include "../../src/viewer/chronologicalindex.hpp"
 #include "../../src/daemon/queryservice.hpp"
 #include <algorithm>
 #include <iostream>
@@ -53,6 +54,49 @@ namespace logweaver::impl::rpc
                 until(io, [&] { return tab.entries(r).size() > tab.committed(r); });
             }
         };
+
+        TEST(Viewer, PresentOnlyCommittedRanges)
+        {
+            View v(9);
+            v.sql("UPDATE events SET utc_ns=20-ingestion_id");
+            Tab t(all, 6);
+            t.reconnect(v.state);
+            viewer::ChronologicalIndex index(v.state.database_id);
+            size_t previousHistory{}, previousArrivals{};
+            auto deliver = [&](Range range) {
+                auto& previous = range == history ? previousHistory : previousArrivals;
+                const auto accepted = t.committed(range);
+                const auto page = std::span(t.entries(range)).subspan(previous, accepted - previous);
+                const auto added = index.insert_copy(page);
+                previous = accepted;
+                return added;
+            };
+
+            v.block(t, Mode::initial, history);
+            EXPECT_EQ(deliver(history), 0u);
+            v.add(2);
+            v.sql("UPDATE events SET utc_ns=CASE ingestion_id WHEN 10 THEN 15 ELSE 12 END WHERE ingestion_id>9");
+            v.page(t, Mode::increment);
+            EXPECT_EQ(deliver(arrivals), 2u);
+            EXPECT_TRUE(t.gap());
+            t.cancel(history);
+            EXPECT_EQ(deliver(history), 0u);
+            ASSERT_EQ(index.size(), 2u);
+            v.page(t, Mode::retry_history);
+            EXPECT_EQ(deliver(history), 6u);
+            EXPECT_EQ(deliver(history), 0u);
+            EXPECT_TRUE(t.gap());
+            v.page(t, Mode::history);
+            EXPECT_EQ(deliver(history), 3u);
+            EXPECT_FALSE(t.gap());
+            EXPECT_EQ(t.acknowledged(), 11);
+            EXPECT_EQ(identifiers(t.entries()), Ids({1, 2, 3, 4, 5, 6, 7, 8, 9}));
+            EXPECT_EQ(identifiers(t.entries(arrivals)), Ids({10, 11}));
+            std::vector<q::EventIndexEntry> rows(index.size());
+            index.copy(0, rows);
+            EXPECT_EQ(identifiers(rows), Ids({9, 8, 11, 7, 6, 5, 10, 4, 3, 2, 1}));
+            EXPECT_EQ(v.server.metrics.eventCalls, 0u);
+        }
 
         TEST(Viewer, OriginalTimestampsSurviveDeliveryAndRetention)
         {

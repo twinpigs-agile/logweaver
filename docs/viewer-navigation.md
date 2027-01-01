@@ -165,8 +165,8 @@ Closing an ascending retrieval gap requires no array merge.
 
 ## Sliding cache and live arrivals
 
-Within a materialized retrieval array, map a relative displacement directly to
-an array position. Crossing the known region requires more index
+Within the [V0 index](viewer-index.md), map relative movement to
+logical presentation rows. Retrieval array positions stay separate. Crossing the known region requires more index
 pages. Never add a displacement to an ingestion ID. Navigation filters
 return ID and UTC pairs in the original context. Resolve visible hits and neighboring
 positions with independent get_events calls. Ignore stale viewport replies
@@ -200,11 +200,10 @@ change the order of visible events.
    incremental starts. Include older events at the next update regardless
    of lateness, without waiting for manual refresh.
 3. **Find the same event.** Check database continuity before looking up
-   the ingestion ID. The stored composite key can locate the entry in a
-   chronological index. If that lookup is efficient, anchoring requires
-   no additional full map from ingestion IDs to row numbers. The index
-   structure remains open. Preserve selection by identity independently
-   of row numbers.
+   the event. V0 finds the complete key by binary search within one
+   partition under [ADR 0028](adr/0028-chronological-presentation-index.md).
+   It rejects anchors from other selections, including a reset with
+   the same UUID. Preserve selection by identity independently of rows.
 4. **Restore the view.** Scroll until the anchor returns to its saved
    vertical pixel coordinate. Rebuild the surrounding rows in their new
    chronological order. Resolve visible bodies lazily through the shared
@@ -221,8 +220,8 @@ three 20-pixel rows arrive before it, increasing the scroll offset by
   Insert late arrivals at their proper positions even when they are older
   than every visible row. Browsing history suspends following. A direct
   **Jump to latest** action returns to the newest edge.
-- **Anchor removal** after retention or another change requires the nearest
-  surviving chronological neighbor as the replacement anchor. Use the saved
+- **Anchor removal** after retention or another change uses the first
+  surviving chronological successor, or the predecessor at the end. Use the saved
   coordinate where possible. The replacement does not inherit the removed
   event's identity. An empty result has no anchor.
 - **Viewport boundaries** can prevent exact placement. Clamp the scroll
@@ -246,7 +245,7 @@ tests or viewport stabilization implementation.
 | Several events share a timestamp | Order ties by ingestion ID and restore the exact anchored ID. |
 | A historical gap fills around the anchor | Both sides show the new neighbors at the next update without moving the anchor. |
 | The selected event is off screen | The center event stays fixed and the selection remains off screen unless the new layout makes it visible. |
-| Retention removes the anchor | The nearest surviving chronological neighbor takes the anchor position where possible. |
+| Retention removes the anchor | The successor, or the predecessor at the end, takes the anchor position where possible. |
 | Follow Tail receives an older event | The event enters at its proper time and the newest edge remains at the bottom. |
 | Reconnect to a continuous database and resume interrupted pages | The same anchor and pixel offset survive the new rows. |
 | Replace the database with one reusing the ID | Discard the saved anchor before positioning the new result. |
@@ -275,7 +274,7 @@ One page may span multiple independently serialized blocks. The server
 sends each block as entries become available. The viewer owns the entries
 after decoding and can release each block. Retained strings and separately fetched attachment bytes must remain valid.
 Block boundaries affect neither pagination nor event identity. The display
-model is independent of the serialization library. The presentation structure remains open.
+model is independent of the serialization library. V0 supplies headless ordering and anchor lookup.
 
 ## WeaveQL integration
 

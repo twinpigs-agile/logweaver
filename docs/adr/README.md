@@ -38,8 +38,10 @@ research notes and carry no decision status.
 | 0025 | 2027-01-01 | [Single-process daemon with isolated ingestion and query execution responsibilities](0025-single-process-daemon.md) | Accepted |
 | 0026 | 2027-01-01 | [Independent viewer selections and shared event bodies](0026-viewer-selections-and-cache.md) | Accepted |
 | 0027 | 2027-01-01 | [Original timestamps in the event index](0027-event-index-timestamps.md) | Accepted |
+| 0028 | 2027-01-02 | [Bidirectional vector-based chronological presentation index](0028-chronological-presentation-index.md) | Accepted |
 
 [ADR 0027](0027-event-index-timestamps.md) revises the ID-only representation of ADRs 0020 and 0026 and separates retrieval from chronological presentation.
+[ADR 0028](0028-chronological-presentation-index.md) defines the headless chronological index for those entries.
 
 [ADR 0021](0021-sqlite-event-layout.md) replaces the separate ingestion index of ADR 0007 and the SQLite version of ADR 0019. [ADR 0022](0022-persistent-database-identity.md) extends the origins and cache identity of ADRs 0013 and 0020.
 

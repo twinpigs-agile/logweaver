@@ -32,8 +32,9 @@
 - [N2 verification](rpc-n2-verification.md) covers daemon integration, resource limits, Python and measurements.
 - [N1 verification](rpc-prototype-verification.md) includes the optional build, tests, measurements and integration assessment.
 
-## Future desktop viewer
+## Desktop viewer
 
+- [Chronological index](viewer-index.md) documents V0, its integration boundary and measured costs.
 - [Viewer design](viewer-design.md) describes event selection, delivery and ownership.
 - [Viewer navigation](viewer-navigation.md) covers relative scrolling, contextual search, history, bookmarks and live updates.
 

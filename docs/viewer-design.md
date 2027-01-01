@@ -182,8 +182,12 @@ only normal order is ascending `(utc_ns, ingestion_id)`. Other fields
 support filters and navigation. Order the entries currently available,
 even for a partial selection. Any subsequent historical or incremental
 page can insert events anywhere at the next update. There is no maximum
-lateness. Leave the presentation data structure, merge algorithm and
-chronological search strategy for viewer development.
+lateness. V0 implements [ADR 0028](adr/0028-chronological-presentation-index.md).
+The [presentation index](viewer-index.md) merges committed batches into
+two contiguous vectors around the first batch's fixed median. A tab's
+historical and incremental matches can both occur on either side.
+Finding the next chronological match across unmaterialized history
+remains open.
 
 ### Stable viewport anchoring
 
@@ -204,8 +208,9 @@ Keep selection by identity. Follow Tail instead keeps the newest
 chronological edge at the bottom. See the [restoration rules](viewer-navigation.md#restoring-the-viewport)
 and [future graphical checks](viewer-navigation.md#future-viewport-verification).
 
-N2.2 supplies the index metadata. The graphical viewer will implement
-chronological presentation and viewport restoration.
+N2.2 supplies the index metadata. V0 resolves an anchor to a new row
+and signed pixel offset, or returns a bottom alignment for Follow Tail.
+The graphical viewer will choose a visible anchor, clamp and render.
 
 ## Ownership from delivery to display
 
@@ -229,7 +234,10 @@ spaced at least 500 ms apart. Configure this interval on the tab.
 allows manual refresh, navigation and inspection immediately.
 
 Keep the [retrieval ranges](viewer-navigation.md#materialized-ranges)
-independent of table order. The future viewport can draw from both
+independent of table order. V0 demonstrates copying only newly committed
+entries into a separate per-selection index. Interrupted provisional
+data stays in the retrieval model. Retaining both copies costs 32 bytes
+per committed match before capacity slack and bodies. The future viewport can draw from both
 ranges by passing the visible IDs in presentation order to lookup.
 Do not treat a missing slot as the end of a range.
 

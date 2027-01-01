@@ -60,6 +60,8 @@ LogWeaver is under active development.
 The current implementation supports local event collection and persistent
 SQLite storage. Additional database backends, distributed logging, time
 synchronization and a [native desktop viewer](docs/viewer-design.md) are planned.
+[V0](docs/viewer-index.md) provides chronological ordering and headless
+viewport anchors for materialized results.
 The [viewer navigation design](docs/viewer-navigation.md) describes relative
 scrolling, search and live updates.
 
