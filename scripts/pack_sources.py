@@ -7,7 +7,7 @@ import subprocess
 from add_source_paths import EXCLUSIONS, ROOT, project_files, replace_bytes, source_paths
 
 
-SOURCE_PATHS = source_paths(("c", "h", "cc", "cpp", "cxx", "hh", "hpp", "hxx", "inl", "ipp", "tpp")) + (
+SOURCE_PATHS = source_paths(("c", "h", "cc", "cpp", "cxx", "hh", "hpp", "hxx", "inl", "ipp", "tpp", "capnp")) + (
     "CMakeLists.txt", ":(glob)cmake/**/*.cmake", ":(glob)cmake/**/*.in",
     "conanfile.txt", "profiles/mingw15", "src/platform/client.map",
     "examples/logweaver.conf", "examples/logweaverd.conf",

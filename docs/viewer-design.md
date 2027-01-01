@@ -4,8 +4,8 @@
 W1 provides the query representation and static analysis. W2 adds
 [SQL generation](weaveql-sql-generation.md) for explicit retrieval contexts.
 W3 provides [local execution](weaveql-query-execution.md).
-The desktop application, network service and delivery
-protocol remain future work. The [textual language](weaveql-language.md) runs through the local C++ executor.
+The desktop application and production service remain future work.
+[N1](rpc-protocol.md) exercises the delivery protocol on loopback. The [textual language](weaveql-language.md) runs through the local C++ executor.
 
 ## Direction and technology choices
 
@@ -183,8 +183,9 @@ content separately by ingestion ID and zero-based byte range. If retention
 has removed the event, report that the requested content is unavailable.
 The local executor finishes its read transaction before handing back data.
 
-A binary application protocol is preferred. Cap'n Proto is a serialization
-candidate. Neither serialization nor transport has been selected.
+[ADR 0023](adr/0023-local-capnp-rpc.md) selects Cap’n Proto RPC for native
+communication. [ADR 0024](adr/0024-client-owned-rpc-pages.md) defines
+client-owned pages and streaming ID delivery.
 
 | Concept | Responsibility |
 | --- | --- |
@@ -192,14 +193,13 @@ candidate. Neither serialization nor transport has been selected.
 | Logical page | The requested number of matches, possibly spanning several chunks |
 | Execution chunk | One owned ID sequence subject to a count limit |
 | Event batch | One complete response to an ordered list, subject to position and data limits |
-| Serialized response block | An independently serialized group of events |
+| Serialized response block | An independently serialized group of identifiers |
 | Transport framing | How bytes are carried and delimited |
 | Display record | A viewer-owned C++ representation used for presentation |
 
-A single response, even for one page, may contain multiple blocks. Process
-each block as it arrives. Read each serialized event normally once, convert
-it into application-owned C++ data, release the block when finished and
-continue with the next. Strings, separately fetched attachment bytes and other retained fields
+A query page may contain multiple identifier blocks. Accept each into
+owned storage as it arrives. Read each event from the separate complete
+batch once, convert it into application-owned data and release the response. Strings, separately fetched attachment bytes and other retained fields
 must remain valid after the receive buffer is released. Repeated random
 access to that buffer is unnecessary. No step requires serializing the
 entire result at once. Block boundaries cannot change event identity,

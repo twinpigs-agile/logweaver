@@ -3,7 +3,7 @@
 **Future design.** This document describes the agreed interaction model for
 the [desktop viewer](viewer-design.md). W1 provides static WeaveQL analysis.
 W2 adds [SQL generation](weaveql-sql-generation.md). The viewer, production
-network service and transport are still future work.
+network service and deployment remain future work. [N1](rpc-protocol.md) exercises local transport.
 W3 provides [local query execution](weaveql-query-execution.md). The curve
 parameters and horizontal control below are proposals for prototyping.
 See the [textual language](weaveql-language.md) for executable syntax.

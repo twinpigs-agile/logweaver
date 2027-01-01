@@ -506,6 +506,14 @@ event's original source calendar. See [worked examples](docs/weaveql-examples.md
 and [W4 verification](docs/weaveql-language-verification.md).
 Transport and the desktop viewer remain future work.
 
+## Local query RPC experiment
+
+The [N1 prototype](docs/rpc-protocol.md) runs two test processes on an
+OS-assigned loopback port with a fresh synthetic database. It is disabled
+by default. See the [build instructions and results](docs/rpc-prototype-verification.md)
+for the optional Cap’n Proto dependency. The installed client and normal
+daemon startup are unchanged.
+
 ## Build and install the client
 
 The client supports 32-bit and 64-bit applications with eight-bit bytes,
@@ -552,7 +560,7 @@ to compare all four UTF-8 bundles with the current checkout without writing file
 
 | Under `build/` | Contents |
 | --- | --- |
-| `logweaver-sources.txt` | C and C++ code, tests, examples, build inputs and preparation scripts |
+| `logweaver-sources.txt` | C and C++ code, authored Cap’n Proto schemas, tests, examples, build inputs and preparation scripts |
 | `logweaver-changes.txt` | Pending changes to those files |
 | `logweaver-openspec.txt` | Specifications, archived changes, ADRs, project guides and design documents |
 | `logweaver-openspec-changes.txt` | Pending changes to that documentation and OpenSpec tooling |
@@ -582,6 +590,7 @@ identifier in each source file specifies its license.
 | Client and shared implementation tests, shared CMake and Conan build files, profiles and client package configuration | [Apache-2.0](LICENSE-APACHE) |
 | LogWeaver Core including `logweaverd`, `src/daemon/`, collector, database backends, daemon tests and `examples/logweaverd.conf` | [GPL-3.0-only](LICENSE-GPL) |
 | WeaveQL query module in `src/query/` and its tests in `tests/query/` | [GPL-3.0-only](LICENSE-GPL) |
+| RPC prototype in `tests/rpc/`, `cmake/RpcTests.cmake` and `scripts/rpc_fixture.py` | [GPL-3.0-only](LICENSE-GPL) |
 | Repository maintenance scripts and other LogWeaver code without a more specific license | [GPL-3.0-only](LICENSE-GPL) |
 
 The Apache-2.0 client library may be **statically or dynamically linked

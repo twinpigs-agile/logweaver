@@ -24,6 +24,11 @@
 - [SQL generation](weaveql-sql-generation.md) describes the C++ interface, parameters, result columns and SQLite semantics.
 - [W2 through W2.2 verification](weaveql-sql-verification.md) covers operations, numeric precision, query plans and limitations.
 
+## Local query RPC
+
+- [Protocol](rpc-protocol.md) describes the native N1 interfaces, ownership and limits.
+- [Verification](rpc-prototype-verification.md) includes the optional build, tests, measurements and integration assessment.
+
 ## Future desktop viewer
 
 - [Viewer design](viewer-design.md) describes event selection, delivery and ownership.

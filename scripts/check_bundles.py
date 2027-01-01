@@ -37,7 +37,7 @@ def check(paths, render, full, pending, required):
 if __name__ == "__main__":
     check(SOURCE_PATHS, text_section, "sources", "changes", {
         "include/logweaver/logger.h", "include/logweaver/logger.hpp", "tests/client/c_client.c",
-        "src/query/semantic.cpp", "tests/query/test_semantic.cpp", "CMakeLists.txt", "prepare_texts.sh",
+        "tests/rpc/reader.capnp", "src/query/semantic.cpp", "tests/query/test_semantic.cpp", "CMakeLists.txt", "prepare_texts.sh",
     })
     check(OPENSPEC_PATHS, document_section, "openspec", "openspec-changes", {
         "docs/adr/README.md", "docs/viewer-design.md", "openspec/config.yaml",

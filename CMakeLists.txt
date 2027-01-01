@@ -302,3 +302,11 @@ if(BUILD_TESTING)
     gtest_discover_tests(logweaver_crash_tests)
 
 endif()
+
+option(LOGWEAVER_BUILD_RPC_TESTS "Build the isolated loopback RPC prototype" OFF)
+if(LOGWEAVER_BUILD_RPC_TESTS)
+    if(NOT BUILD_TESTING OR NOT LOGWEAVER_BUILD_SQLITE_QUERY)
+        message(FATAL_ERROR "RPC tests need BUILD_TESTING and LOGWEAVER_BUILD_SQLITE_QUERY")
+    endif()
+    include(cmake/RpcTests.cmake)
+endif()
