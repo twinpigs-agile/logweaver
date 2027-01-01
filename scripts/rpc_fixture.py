@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
 import argparse
+import random
 from pathlib import Path
 import subprocess
 import tempfile
@@ -32,8 +33,16 @@ if __name__ == "__main__":
     parser.add_argument("server")
     parser.add_argument("client")
     parser.add_argument("--measure", action="store_true")
+    parser.add_argument("--series", action="store_true")
     args = parser.parse_args()
-    if args.measure:
+    if args.series:
+        cases = [(n, size, "series-" + distribution) for n in (10000, 100000, 1000000)
+                 for size in (256, 1000, 4096, 16384, 65536) for distribution in ("short", "mixed")]
+        cases.append((100000, 4096, "series-mixed-2"))
+        random.Random(2027).shuffle(cases)
+        for n, size, mode in cases:
+            run(args.server, args.client, n, size, mode)
+    elif args.measure:
         for n in (10000, 100000, 1000000):
             for size in (256, 1000, 4096, 16384, 65536):
                 run(args.server, args.client, n, size, "measure")

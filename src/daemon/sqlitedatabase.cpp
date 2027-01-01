@@ -366,6 +366,8 @@ namespace logweaver::impl::daemon {
                 throw DatabaseError("SQLite checkpoint update failed");
         }
         transaction.commit();
+        if (latest != previous && impl_->settings.committed)
+            impl_->settings.committed(impl_->settings.context, latest);
         return result;
     }
 

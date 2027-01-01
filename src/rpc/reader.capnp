@@ -72,10 +72,12 @@ struct Attachment { total @0 :UInt64; offset @1 :UInt64; bytes @2 :Data; }
 struct AttachmentResult { union { chunk @0 :Attachment; error @1 :Error; } }
 interface DatabaseObserver { changed @0 (state :DatabaseState) -> (); }
 interface Subscription { unsubscribe @0 () -> (); }
+# Holds the server delivery reservation for the result lifetime.
+interface Delivery {}
 interface LogReader $Cxx.allowCancellation {
   query @0 (request :QueryRequest, receiver :QueryReceiver) -> (result :Outcome);
-  getEvents @1 (ids :List(Int64)) -> (result :EventsResult);
-  readAttachment @2 (request :Range) -> (result :AttachmentResult);
+  getEvents @1 (ids :List(Int64)) -> (result :EventsResult, delivery :Delivery);
+  readAttachment @2 (request :Range) -> (result :AttachmentResult, delivery :Delivery);
   validate @3 (request :Input) -> (result :Outcome);
   getState @4 () -> (state :DatabaseState, error :Error);
   observe @5 (observer :DatabaseObserver) -> (subscription :Subscription);

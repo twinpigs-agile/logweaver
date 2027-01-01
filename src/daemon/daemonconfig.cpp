@@ -18,7 +18,7 @@ namespace logweaver::impl::daemon {
             return config;
 
         IniReader ini(input, "logweaverd.conf");
-        enum class Section { none, database, collector };
+        enum class Section { none, database, collector, rpc };
         Section section = Section::none;
         std::set<std::string> seen;
         std::string_view text;
@@ -28,6 +28,8 @@ namespace logweaver::impl::daemon {
                     section = Section::database;
                 else if (text == "[collector]")
                     section = Section::collector;
+                else if (text == "[rpc]")
+                    section = Section::rpc;
                 else
                     ini.invalid("unknown section " + std::string(text));
                 if (!seen.emplace(text).second)
@@ -35,12 +37,16 @@ namespace logweaver::impl::daemon {
                 continue;
             }
             if (section == Section::none)
-                ini.invalid("expected [database] or [collector]");
+                ini.invalid("expected [database], [collector] or [rpc]");
             const auto [key, value] = ini.entry(text);
             if (!seen.emplace(key).second)
                 ini.invalid("duplicate setting " + std::string(key));
 
-            if (section == Section::collector) {
+            if (section == Section::rpc) {
+                if (key != "enabled" || (value != "0" && value != "1"))
+                    ini.invalid("expected enabled=0 or enabled=1 under [rpc]");
+                config.rpc_enabled = value == "1";
+            } else if (section == Section::collector) {
                 if (key != "interval_ms")
                     ini.invalid("unknown collector setting " + std::string(key));
                 const auto ms = ini.number(value);

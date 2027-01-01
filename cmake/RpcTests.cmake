@@ -1,21 +1,47 @@
 # SPDX-License-Identifier: GPL-3.0-only
 find_package(CapnProto 1.6.1 EXACT CONFIG REQUIRED)
-find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
 find_package(Threads REQUIRED)
-set(CAPNPC_SRC_PREFIX "${CMAKE_CURRENT_SOURCE_DIR}/tests/rpc")
-capnp_generate_cpp(rpc_sources rpc_headers tests/rpc/reader.capnp)
-add_library(logweaver_rpc_fixture STATIC ${rpc_sources} ${rpc_headers}
-    tests/rpc/convert.cpp tests/rpc/worker.cpp tests/rpc/service.cpp src/daemon/sqlitedatabase.cpp)
-target_include_directories(logweaver_rpc_fixture PUBLIC "${CMAKE_CURRENT_BINARY_DIR}")
-target_link_libraries(logweaver_rpc_fixture PUBLIC logweaver_query_sqlite logweaver_sqlite_schema
+set(CAPNPC_SRC_PREFIX "${CMAKE_CURRENT_SOURCE_DIR}/src/rpc")
+capnp_generate_cpp(rpc_sources rpc_headers src/rpc/reader.capnp)
+add_library(logweaver_rpc_common STATIC ${rpc_sources} ${rpc_headers}
+    src/rpc/convert.cpp src/rpc/session.cpp src/rpc/viewer.cpp)
+target_include_directories(logweaver_rpc_common PUBLIC "${CMAKE_CURRENT_BINARY_DIR}")
+target_link_libraries(logweaver_rpc_common PUBLIC logweaver_query_sqlite logweaver_sqlite_schema
     CapnProto::capnp-rpc Threads::Threads)
+set(rpc_server_sources src/rpc/worker.cpp src/rpc/service.cpp)
+add_library(logweaver_rpc STATIC ${rpc_server_sources})
+target_link_libraries(logweaver_rpc PUBLIC logweaver_rpc_common)
+
+if(LOGWEAVER_BUILD_RPC AND TARGET logweaverd)
+    target_sources(logweaverd PRIVATE src/daemon/queryservice.cpp)
+    target_compile_definitions(logweaverd PRIVATE LOGWEAVER_DAEMON_RPC)
+    target_link_libraries(logweaverd PRIVATE logweaver_rpc)
+endif()
+
+if(NOT LOGWEAVER_BUILD_RPC_TESTS)
+    return()
+endif()
+find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
+add_library(logweaver_rpc_fixture STATIC ${rpc_server_sources} src/daemon/sqlitedatabase.cpp)
+target_compile_definitions(logweaver_rpc_fixture PUBLIC LOGWEAVER_RPC_TESTING)
+target_link_libraries(logweaver_rpc_fixture PUBLIC logweaver_rpc_common)
 foreach(role server client)
     add_executable(logweaver-rpc-test-${role} tests/rpc/${role}.cpp)
     target_link_libraries(logweaver-rpc-test-${role} PRIVATE logweaver_rpc_fixture)
 endforeach()
-add_executable(logweaver_rpc_tests tests/rpc/unit.cpp)
+add_executable(logweaver_rpc_tests tests/rpc/unit.cpp tests/rpc/multi.cpp)
 target_link_libraries(logweaver_rpc_tests PRIVATE logweaver_rpc_fixture GTest::gtest_main)
 add_test(NAME Rpc.ConversionAndWorkers COMMAND logweaver_rpc_tests)
 add_test(NAME Rpc.Loopback COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/scripts/rpc_fixture.py"
     $<TARGET_FILE:logweaver-rpc-test-server> $<TARGET_FILE:logweaver-rpc-test-client>)
 set_tests_properties(Rpc.ConversionAndWorkers Rpc.Loopback PROPERTIES TIMEOUT 90)
+
+if(LOGWEAVER_BUILD_RPC AND TARGET logweaverd)
+    add_executable(logweaver-rpc-application tests/rpc/application.cpp)
+    target_link_libraries(logweaver-rpc-application PRIVATE logweaver::client)
+    add_executable(logweaver-rpc-viewer tests/rpc/daemonclient.cpp)
+    target_link_libraries(logweaver-rpc-viewer PRIVATE logweaver_rpc_common)
+    add_test(NAME Rpc.Daemon COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/scripts/rpc_daemon.py"
+        $<TARGET_FILE:logweaverd> $<TARGET_FILE:logweaver-rpc-application> $<TARGET_FILE:logweaver-rpc-viewer>)
+    set_tests_properties(Rpc.Daemon PROPERTIES TIMEOUT 120)
+endif()

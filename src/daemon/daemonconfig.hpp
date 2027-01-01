@@ -15,6 +15,7 @@ namespace logweaver::impl::daemon {
         std::string driver{"sqlite"};
         std::filesystem::path directory{"database"};
         SQLiteSettings sqlite;
+        bool rpc_enabled{};
         std::chrono::milliseconds maintenance_budget{50};
         std::chrono::milliseconds interval{1000};
 

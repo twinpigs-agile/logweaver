@@ -1,6 +1,6 @@
 // File: tests/rpc/client.cpp
 // SPDX-License-Identifier: GPL-3.0-only
-#include "convert.hpp"
+#include "../../src/rpc/convert.hpp"
 #include "../daemon/sql.hpp"
 #include <capnp/rpc-twoparty.h>
 #include <capnp/serialize-packed.h>
@@ -50,20 +50,16 @@ namespace logweaver::impl::rpc
     struct Gate {
         kj::PromiseFulfillerPair<void> reached = kj::newPromiseAndFulfiller<void>();
         kj::PromiseFulfillerPair<void> resume = kj::newPromiseAndFulfiller<void>();
-        void wait(Wait& w)
-        {
-            reached.promise.wait(w);
-        }
-        void open()
-        {
-            resume.fulfiller->fulfill();
-        }
+        void wait(Wait& w) { reached.promise.wait(w); }
+        void open() { resume.fulfiller->fulfill(); }
     };
     struct Page {
         Origin origin;
         Ids ids;
         unsigned calls{}, pushes{}, finished{}, delay{}, fail{}, largest{};
         Gate gate;
+        bool holdAccepted{};
+        double accepted{};
         wire::Status status{};
         Clock::time_point start = Clock::now();
         double first{}, copy{};
@@ -97,23 +93,22 @@ namespace logweaver::impl::rpc
                 return kj::mv(page.gate.resume.promise).then(kj::mv(append));
             }
             append();
+            if (page.holdAccepted && n == 1) {
+                page.accepted = elapsed(page.start);
+                page.gate.reached.fulfiller->fulfill();
+                return kj::mv(page.gate.resume.promise);
+            }
             return kj::READY_NOW;
         }
-        kj::Promise<void> push(PushContext c) override
-        {
-            return accept(c.getParams().getBlock(), false);
-        }
-        kj::Promise<void> drain(DrainContext) override
-        {
-            return kj::READY_NOW;
-        }
+        kj::Promise<void> push(PushContext c) override { return accept(c.getParams().getBlock(), false); }
+        kj::Promise<void> drain(DrainContext) override { return kj::READY_NOW; }
         kj::Promise<void> finish(FinishContext c) override
         {
             page.status = c.getParams().getStatus();
             return accept(c.getParams().getBlock(), true);
         }
 
-      public:
+    public:
         explicit Receiver(Page& p) : page(p) {}
     };
 
@@ -248,7 +243,7 @@ namespace logweaver::impl::rpc
             return kj::READY_NOW;
         }
 
-      public:
+    public:
         explicit Observer(Notifications& values) : n(values) {}
     };
     auto observe(Reader& db, Notifications& n, Wait& w)
@@ -351,9 +346,10 @@ namespace logweaver::impl::rpc
             KJ_REQUIRE(p.ids == Ids({1, 2, 4, 5, 6, 7, 8, 9, 10}) && p.finished == 1);
         }
         Page overflow;
-        auto failed = request(db, overflow, 40, "time >= @1970-01-01T00:00Z AND SUM([counter, 9223372036854775795]) > 0")
-                          .send()
-                          .wait(w);
+        auto failed =
+            request(db, overflow, 40, "time >= @1970-01-01T00:00Z AND SUM([counter, 9223372036854775795]) > 0")
+                .send()
+                .wait(w);
         KJ_REQUIRE(failed.getResult().isError() && !overflow.finished && !overflow.ids.empty());
         Page fail;
         fail.fail = 2;
@@ -481,7 +477,10 @@ namespace logweaver::impl::rpc
         unsigned length = sizeof(info);
         stream.getsockopt(IPPROTO_TCP, TCP_INFO, &info, &length);
         return [length]<class T>(const T& value) -> Traffic {
-            if constexpr (requires { value.tcpi_bytes_sent; value.tcpi_bytes_received; }) {
+            if constexpr (requires {
+                              value.tcpi_bytes_sent;
+                              value.tcpi_bytes_received;
+                          }) {
                 if (length >= offsetof(T, tcpi_bytes_sent) + sizeof(value.tcpi_bytes_sent))
                     return {value.tcpi_bytes_sent, value.tcpi_bytes_received};
             }
@@ -493,7 +492,7 @@ namespace logweaver::impl::rpc
 #endif
     }
     void measure(Reader& db, Wait& w, const std::filesystem::path& file, int rows, unsigned block, double connect,
-                 Page& canceled, kj::AsyncIoStream& stream)
+                 Page& canceled, kj::AsyncIoStream& stream, Reader& peer, bool remoteFirst)
     {
         q::ChunkLimits limits;
         limits.max_identifiers = 8192;
@@ -505,15 +504,20 @@ namespace logweaver::impl::rpc
         auto plan = q::analyze_text(all);
         Ids local;
         q::QueryRequest next = q::InitialRequest{uint64_t(rows)};
-        t = Clock::now();
-        for (;;) {
-            auto c = native.execute(plan, next);
-            local.insert(local.end(), c.ingestion_ids.begin(), c.ingestion_ids.end());
-            if (!c.next)
-                break;
-            next = *c.next;
-        }
-        auto nativeUs = elapsed(t);
+        auto compare = [&] {
+            auto start = Clock::now();
+            for (;;) {
+                auto c = native.execute(plan, next);
+                local.insert(local.end(), c.ingestion_ids.begin(), c.ingestion_ids.end());
+                if (!c.next)
+                    break;
+                next = *c.next;
+            }
+            return elapsed(start);
+        };
+        double nativeUs = 0;
+        if (!remoteFirst)
+            nativeUs = compare();
         auto before = traffic(stream);
         Page p;
         p.start = Clock::now();
@@ -523,6 +527,8 @@ namespace logweaver::impl::rpc
         if (after.received)
             std::cout << "tcp " << rows << " " << block << " " << after.sent - before.sent << " "
                       << after.received - before.received << std::endl;
+        if (remoteFirst)
+            nativeUs = compare();
         KJ_REQUIRE(p.ids == local && p.ids.size() == unsigned(rows) && p.largest <= block);
         std::cout << "select " << rows << " " << block << " " << connect << " " << round << " " << nativeUs << " "
                   << p.first << " " << total << " " << p.copy << " " << p.calls << " " << p.ids.capacity() * 8
@@ -595,24 +601,53 @@ namespace logweaver::impl::rpc
             success(r1.wait(w));
             success(r2.wait(w));
             std::cout << "concurrent " << rows << " " << elapsed(t) << std::endl;
-            Page view;
-            view.delay = 1;
-            view.start = Clock::now();
-            auto running = request(db, view, rows).send();
-            view.gate.wait(w);
-            auto visible = events(db, Ids(local.begin(), local.begin() + 100));
-            view.gate.open();
-            auto resp = visible.wait(w);
-            for (auto slot : resp.getResult().getEvents())
-                (void)decode(slot.getEvent());
-            auto first = elapsed(view.start);
-            (void)events(db, Ids(local.begin() + 500, local.begin() + 600)).wait(w);
-            (void)range(db, 1, 0, 262144).wait(w);
-            success(running.wait(w));
-            std::cout << "viewer " << rows << " " << first << " " << elapsed(view.start) << std::endl;
         }
+        Page left, right;
+        t = Clock::now();
+        auto a = request(db, left, rows).send();
+        auto bPeer = request(peer, right, rows).send();
+        success(a.wait(w));
+        success(bPeer.wait(w));
+        std::cout << "multi " << rows << " " << block << " " << elapsed(t) << std::endl;
+        KJ_REQUIRE(left.ids == local && right.ids == local);
+        Page view;
+        view.holdAccepted = true;
+        view.start = Clock::now();
+        double completion{};
+        auto running = request(db, view, rows)
+                           .send()
+                           .then([&](auto response) {
+                               success(kj::mv(response));
+                               completion = elapsed(view.start);
+                           })
+                           .eagerlyEvaluate(nullptr);
+        view.gate.wait(w);
+        KJ_REQUIRE(view.ids.size() >= 200);
+        auto visible = events(db, Ids(view.ids.begin(), view.ids.begin() + 100));
+        std::vector<q::RetrievedEvent> retained;
+        auto keep = [&](auto response) {
+            auto slots = response.getResult().getEvents();
+            KJ_REQUIRE(slots.size() == 100);
+            for (auto slot : slots) {
+                auto event = decode(slot.getEvent());
+                KJ_REQUIRE(event.ingestion_id == view.ids[retained.size()]);
+                retained.push_back(std::move(event));
+            }
+        };
+        keep(visible.wait(w));
+        auto first = elapsed(view.start);
+        auto secondStart = Clock::now();
+        auto second = events(db, Ids(view.ids.begin() + 100, view.ids.begin() + 200));
+        view.gate.open();
+        keep(second.wait(w));
+        auto additional = elapsed(secondStart);
+        KJ_REQUIRE(range(db, retained.front().ingestion_id, 0, 262144).wait(w).getResult().isChunk());
+        running.wait(w);
+        std::cout << "viewer " << rows << " " << block << " " << view.first << " " << view.accepted << " " << first
+                  << " " << additional << " " << completion << std::endl;
+        KJ_REQUIRE(view.ids == local && retained.size() == 200);
         Page held;
-        held.delay = 1;
+        held.holdAccepted = true;
         auto live = request(db, held, rows).send();
         held.gate.wait(w);
         canceled.delay = 1;
@@ -621,7 +656,7 @@ namespace logweaver::impl::rpc
             canceled.gate.wait(w);
             auto delay = Clock::now();
             (void)state(db, w);
-            auto visible = events(db, Ids(local.begin(), local.begin() + 100)).wait(w);
+            auto visible = events(db, Ids(held.ids.begin(), held.ids.begin() + 100)).wait(w);
             KJ_REQUIRE(visible.getResult().isEvents());
             std::cout << "slow " << rows << " " << block << " " << elapsed(delay) << std::endl;
             t = Clock::now();
@@ -646,17 +681,34 @@ try {
     bool test = std::string_view(argv[5]) == "test";
     Origin saved;
     for (int i = 0; i < (test ? 3 : 1); ++i) {
+        std::vector<std::unique_ptr<Page>> pages;
         Page canceled, early, dropped;
         Notifications disconnected;
         auto io = kj::setupAsyncIo();
         auto& w = io.waitScope;
         auto t = Clock::now();
+        if (i == 2) {
+            std::ifstream endpoint(file.parent_path().parent_path() / "second.port");
+            endpoint >> port;
+            KJ_REQUIRE(port > 0 && port < 65536);
+        }
         auto addr = io.provider->getNetwork().parseAddress("127.0.0.1", port).wait(w);
         auto stream = addr->connect().wait(w);
         capnp::TwoPartyClient client(*stream);
         auto db = client.bootstrap().castAs<wire::LogReader>();
         if (!test) {
-            measure(db, w, file, std::stoi(argv[3]), std::stoul(argv[4]), elapsed(t), canceled, *stream);
+            auto connect = elapsed(t);
+            auto another = addr->connect().wait(w);
+            capnp::TwoPartyClient second(*another);
+            auto peer = second.bootstrap().castAs<wire::LogReader>();
+            auto count = std::string_view(argv[5]).starts_with("series") ? 6 : 1;
+            // Cancelled streaming callbacks can still arrive until the connection closes.
+            for (int trial = 0; trial < count; ++trial) {
+                std::cout << "trial " << argv[5] << " " << trial << std::endl;
+                pages.push_back(std::make_unique<Page>());
+                measure(db, w, file, std::stoi(argv[3]), std::stoul(argv[4]), connect, *pages.back(), *stream, peer,
+                        trial % 2);
+            }
             continue;
         }
         if (i == 0) {

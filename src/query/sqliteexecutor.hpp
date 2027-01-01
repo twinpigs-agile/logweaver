@@ -20,6 +20,12 @@ namespace logweaver::impl::query {
         explicit SQLiteQueryExecutor(const std::filesystem::path& file, ChunkLimits limits = {}, Clock clock = {});
         ~SQLiteQueryExecutor() override;
 
+        // Installed and removed on the owning thread, once per cancellable operation.
+        using CancelCheck = bool (*)(void*) noexcept;
+        void cancellation(CancelCheck check = nullptr, void* context = nullptr) noexcept;
+        [[nodiscard]] bool idle() const noexcept;
+        [[nodiscard]] EventBatch bounded_events(std::span<const IngestionId> ids, std::size_t single_bytes);
+
         [[nodiscard]] DatabaseState database_state() override;
 
         [[nodiscard]] QueryChunk execute(const AnalyzedProgram&, const QueryRequest&) override;
@@ -32,6 +38,8 @@ namespace logweaver::impl::query {
         std::unique_ptr<sqlite3, int(*)(sqlite3*)> db_;
         ChunkLimits limits_;
         Clock clock_;
+        CancelCheck cancelled_{};
+        void* cancellation_context_{};
         Uuid database_id_; // Immutable for this validated connection.
     };
 

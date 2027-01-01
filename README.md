@@ -508,11 +508,25 @@ Transport and the desktop viewer remain future work.
 
 ## Local query RPC experiment
 
-The [N1 prototype](docs/rpc-protocol.md) runs two test processes on an
-OS-assigned loopback port with a fresh synthetic database. It is disabled
-by default. See the [build instructions and results](docs/rpc-prototype-verification.md)
-for the optional Cap’n Proto dependency. The installed client and normal
-daemon startup are unchanged.
+The [single-process daemon](docs/adr/0025-single-process-daemon.md) can
+host [query RPC](docs/rpc-protocol.md) on **127.0.0.1 only**. This is
+experimental and unauthenticated. Anyone able to reach that local port
+could read events and attachments. Use isolated test homes and synthetic
+data only. The logging library remains independent of the RPC build.
+
+Both switches default off. Configure CMake with
+`-DLOGWEAVER_BUILD_RPC=ON` and a matching Cap’n Proto 1.6.1 package.
+In `logweaverd.conf` opt in explicitly.
+
+```ini
+[rpc]
+enabled = 1
+```
+
+The operating system assigns a port. The foreground daemon reports it
+on standard error. Startup readiness still describes collection and
+control. See [N2 verification and build options](docs/rpc-n2-verification.md)
+for the separate tests, Python probe and measured limitations.
 
 ## Build and install the client
 
@@ -586,11 +600,11 @@ identifier in each source file specifies its license.
 | Scope | License |
 | --- | --- |
 | Client library (`logweaver::client`), public C and C++ headers, client examples and `examples/logweaver.conf` | [Apache-2.0](LICENSE-APACHE) |
-| Shared implementation in `src/` outside `src/daemon/` and `src/query/`, including serialization, ring buffers, storage, INI parsing and platform support | [Apache-2.0](LICENSE-APACHE) |
+| Shared implementation in `src/` outside `src/daemon/`, `src/query/` and `src/rpc/`, including serialization, ring buffers, storage, INI parsing and platform support | [Apache-2.0](LICENSE-APACHE) |
 | Client and shared implementation tests, shared CMake and Conan build files, profiles and client package configuration | [Apache-2.0](LICENSE-APACHE) |
 | LogWeaver Core including `logweaverd`, `src/daemon/`, collector, database backends, daemon tests and `examples/logweaverd.conf` | [GPL-3.0-only](LICENSE-GPL) |
 | WeaveQL query module in `src/query/` and its tests in `tests/query/` | [GPL-3.0-only](LICENSE-GPL) |
-| RPC prototype in `tests/rpc/`, `cmake/RpcTests.cmake` and `scripts/rpc_fixture.py` | [GPL-3.0-only](LICENSE-GPL) |
+| Native query RPC in `src/rpc/`, `tests/rpc/`, `cmake/RpcTests.cmake` and `scripts/rpc_*.py` | [GPL-3.0-only](LICENSE-GPL) |
 | Repository maintenance scripts and other LogWeaver code without a more specific license | [GPL-3.0-only](LICENSE-GPL) |
 
 The Apache-2.0 client library may be **statically or dynamically linked

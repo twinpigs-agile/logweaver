@@ -1,9 +1,9 @@
-// File: tests/rpc/convert.hpp
+// File: src/rpc/convert.hpp
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 #include "reader.capnp.h"
-#include "../../src/query/text.hpp"
-#include "../../src/query/sqliteexecutor.hpp"
+#include "../query/text.hpp"
+#include "../query/sqliteexecutor.hpp"
 
 namespace logweaver::impl::rpc
 {
@@ -17,6 +17,8 @@ namespace logweaver::impl::rpc
         bool navigation{};
         std::string expected{};
     };
+    using Result =
+        std::variant<Failure, std::monostate, DatabaseState, q::QueryChunk, q::EventBatch, q::AttachmentChunk>;
     struct Input {
         std::string program;
         std::optional<std::string> navigation;

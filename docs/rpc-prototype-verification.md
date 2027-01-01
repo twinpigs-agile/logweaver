@@ -16,6 +16,12 @@ The experiment covers two cooperating processes using fresh data on
 explicit IPv4 loopback. It gives no assurance about external deployment,
 untrusted peers, mixed-version clients or production load.
 
+**Historical scope.** This report describes the N1 checkout. N2 moved
+the schema and adapters to src/rpc, embedded the optional server and
+[remeasured the viewer path](rpc-n2-verification.md). The N1 visible
+request used an existing native comparison vector. Its first-visible
+number did not measure acceptance of the corresponding RPC IDs.
+
 ## Reproducing the build
 
 The [official distribution](https://capnproto.org/install) supplies
@@ -52,7 +58,7 @@ matching package paths, `python` and executable suffixes. The
 (KJ declares C++17), Threads and Python 3.9+ for the fixture. It imports
 CapnProto::capnp-rpc with capnp, kj-async and kj. The native schema
 compiler and C++ plugin generate reader.capnp.h and reader.capnp.c++
-in the binary directory. Ninja lists [reader.capnp](../tests/rpc/reader.capnp)
+in the binary directory. Ninja lists [reader.capnp](../src/rpc/reader.capnp)
 as the custom command input for both outputs. Keep the standard imports
 including stream.capnp and c++.capnp available. Cross-builds would need
 runnable host tools and matching target libraries.

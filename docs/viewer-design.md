@@ -4,8 +4,9 @@
 W1 provides the query representation and static analysis. W2 adds
 [SQL generation](weaveql-sql-generation.md) for explicit retrieval contexts.
 W3 provides [local execution](weaveql-query-execution.md).
-The desktop application and production service remain future work.
-[N1](rpc-protocol.md) exercises the delivery protocol on loopback. The [textual language](weaveql-language.md) runs through the local C++ executor.
+[N2](rpc-protocol.md) implements a headless tab model and an optional
+loopback service within the [daemon](adr/0025-single-process-daemon.md).
+The graphical application and external deployment remain future work. The [textual language](weaveql-language.md) runs through the local C++ executor.
 
 ## Direction and technology choices
 

@@ -12,6 +12,9 @@ namespace logweaver::impl::daemon {
 
     struct SQLiteSettings {
         std::uint64_t retention_days{};
+        // Optional synchronous notification after a watermark commit.
+        void* context{};
+        void (*committed)(void*, std::int64_t) noexcept = nullptr;
     };
 
 

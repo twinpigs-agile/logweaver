@@ -1,6 +1,6 @@
 // File: tests/rpc/unit.cpp
 // SPDX-License-Identifier: GPL-3.0-only
-#include "worker.hpp"
+#include "../../src/rpc/worker.hpp"
 #include "../../src/daemon/sqlitedatabase.hpp"
 #include "../../src/platform/clock.hpp"
 #include "../daemon/sql.hpp"
@@ -93,12 +93,13 @@ namespace logweaver::impl::rpc
         l.queue = 1;
         std::latch entered(1), release(1);
         std::atomic<bool> first = true;
-        Pool pool(file, l, [&] {
+        l.progressProbe = [&] {
             if (first.exchange(false)) {
                 entered.count_down();
                 release.wait();
             }
-        });
+        };
+        Pool pool(file, l);
         auto plan = q::analyze_text("time >= @1970-01-01T00:00Z AND message CONTAINS 'absent'");
         auto state = [](auto& db) -> Result { return db.database_state(); };
         auto active = pool.submit([&](auto& db) -> Result { return db.execute(plan, q::InitialRequest{10}); });

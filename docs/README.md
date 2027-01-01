@@ -26,8 +26,9 @@
 
 ## Local query RPC
 
-- [Protocol](rpc-protocol.md) describes the native N1 interfaces, ownership and limits.
-- [Verification](rpc-prototype-verification.md) includes the optional build, tests, measurements and integration assessment.
+- [Protocol](rpc-protocol.md) describes the native N2 interfaces, ownership and limits.
+- [N2 verification](rpc-n2-verification.md) covers daemon integration, resource limits, Python and measurements.
+- [N1 verification](rpc-prototype-verification.md) includes the optional build, tests, measurements and integration assessment.
 
 ## Future desktop viewer
 

@@ -285,6 +285,25 @@ namespace logweaver::impl::query {
 
     SQLiteQueryExecutor::~SQLiteQueryExecutor() = default;
 
+    void SQLiteQueryExecutor::cancellation(CancelCheck check, void* context) noexcept
+    {
+        cancelled_ = check;
+        cancellation_context_ = context;
+        if (!check) {
+            sqlite3_progress_handler(db_.get(), 0, nullptr, nullptr);
+            return;
+        }
+        sqlite3_progress_handler(db_.get(), 1000, [](void* ptr) -> int {
+            const auto& self = *static_cast<SQLiteQueryExecutor*>(ptr);
+            return self.cancelled_(self.cancellation_context_);
+        }, this);
+    }
+
+    bool SQLiteQueryExecutor::idle() const noexcept
+    {
+        return sqlite3_get_autocommit(db_.get()) && !sqlite3_next_stmt(db_.get(), nullptr);
+    }
+
     DatabaseState SQLiteQueryExecutor::database_state()
     {
         return read(db_.get(), [&] { return state(db_.get()); });
@@ -301,6 +320,11 @@ namespace logweaver::impl::query {
     }
 
     EventBatch SQLiteQueryExecutor::get_events(std::span<const IngestionId> ids)
+    {
+        return bounded_events(ids, std::numeric_limits<std::size_t>::max());
+    }
+
+    EventBatch SQLiteQueryExecutor::bounded_events(std::span<const IngestionId> ids, std::size_t single_bytes)
     {
         if (ids.empty())
             return {};
@@ -354,7 +378,7 @@ namespace logweaver::impl::query {
                         continue;
                     require(integer(stmt.get(), layout::ingestion) == result.ingestion_id, "Unexpected event ID");
                     const auto bytes = event_bytes(stmt.get());
-                    if (ids.size() > 1 && bytes > limits_.max_event_bytes - batch.bytes)
+                    if (bytes > (ids.size() == 1 ? single_bytes : limits_.max_event_bytes) - batch.bytes)
                         throw ExecutionError(Error::request_limit, "Event data exceeds budget. Request fewer identifiers");
                     result.event = std::make_shared<const RetrievedEvent>(decode(stmt.get()));
                     batch.bytes += bytes;

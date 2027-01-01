@@ -234,6 +234,7 @@ namespace logweaver::impl {
                 EXPECT_EQ(settings.interval, 1000ms);
                 EXPECT_EQ(settings.sqlite.retention_days, 0u);
                 EXPECT_EQ(settings.maintenance_budget, 50ms);
+                EXPECT_FALSE(settings.rpc_enabled);
             }
             ASSERT_EQ(Process(home, "", client).wait(), 0);
             Process server(home, "--foreground");
@@ -249,9 +250,10 @@ namespace logweaver::impl {
             std::ofstream(config, std::ios::binary) <<
                 "\xEF\xBB\xBF[collector]\r\n interval_ms = 42 ; ms\r\n[database]\r\n"
                 "driver = sqlite # comment\r\ndirectory = nested dir/logs\r\n"
-                "retention_days = 2\r\nmaintenance_budget_ms = 20\r\n";
+                "retention_days = 2\r\nmaintenance_budget_ms = 20\r\n[rpc]\r\nenabled = 1\r\n";
             const auto settings = DaemonConfig::load({home, home / "data"});
             EXPECT_EQ(settings.interval, 42ms);
+            EXPECT_TRUE(settings.rpc_enabled);
             EXPECT_EQ(settings.directory, home / "data/nested dir/logs");
             EXPECT_EQ(settings.sqlite.retention_days, 2u);
             EXPECT_EQ(settings.maintenance_budget, 20ms);
@@ -269,6 +271,8 @@ namespace logweaver::impl {
                     "[collector]\ninterval_ms=5ms", "[database]\ndirectory=",
                     "[database]\nmaintenance_budget_ms=0", "[database]\nretention_days=-1",
                     "[database]\nretention_days=18446744073709551616", "[database]\nmaintenance_budget_ms=2147483648",
+                    "[rpc]\nenabled=2", "[rpc]\nenabled=true", "[rpc]\nenabled=0\nenabled=1",
+                    "[rpc]\naddress=127.0.0.1", "[rpc]\nport=1234",
                     "[database]\nunknown=1", "[database]\n[database]",
                     "[database]\ndirectory=a\ndirectory=b"}) {
                 SCOPED_TRACE(invalid);

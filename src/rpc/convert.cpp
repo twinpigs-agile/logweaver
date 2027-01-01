@@ -1,4 +1,4 @@
-// File: tests/rpc/convert.cpp
+// File: src/rpc/convert.cpp
 // SPDX-License-Identifier: GPL-3.0-only
 #include "convert.hpp"
 #include <type_traits>
@@ -284,14 +284,14 @@ namespace logweaver::impl::rpc
     void encode(wire::EventsResult::Builder b, const q::EventBatch& batch, size_t budget)
     {
         // Charge inline-composite tag, every slot and every repeated payload before building.
-        size_t words =
-            capnp::sizeInWords<wire::EventsResult>() + 1 + capnp::sizeInWords<wire::Slot>() * batch.results.size();
+        uint64_t words = capnp::sizeInWords<wire::EventsResult>() + 1 +
+                         uint64_t(capnp::sizeInWords<wire::Slot>()) * batch.results.size();
         for (auto& r : batch.results)
             if (auto& e = r.event) {
                 words += capnp::sizeInWords<wire::Event>() + capnp::sizeInWords<wire::Uuid>() +
                          capnp::sizeInWords<wire::Offset>();
                 for (auto s : {&e->hostname, &e->process, &e->tag, &e->message, &e->attachment.format})
-                    words += (s->size() + 7) / 8;
+                    words += (uint64_t(s->size()) + 7) / 8;
             }
         if (words > budget / 8) {
             encode(b.initError(), {Kind::LIMIT, "Event response too large. Request fewer positions."});

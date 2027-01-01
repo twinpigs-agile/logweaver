@@ -1,6 +1,9 @@
 // File: src/daemon/application.cpp
 // SPDX-License-Identifier: GPL-3.0-only
 #include "host.hpp"
+#ifdef LOGWEAVER_DAEMON_RPC
+#include "queryservice.hpp"
+#endif
 #include "collector.hpp"
 #include "offsets.hpp"
 
@@ -95,6 +98,9 @@ namespace logweaver::impl::daemon {
             Destination destination;
             Diagnostics log{storage, destination};
             DaemonConfig config;
+#ifdef LOGWEAVER_DAEMON_RPC
+            std::optional<QueryService> queries;
+#endif
             std::unique_ptr<Database> database;
             std::optional<Collector> collector;
             bool unavailable{};
@@ -124,6 +130,19 @@ namespace logweaver::impl::daemon {
             {
                 maintain_offsets();
                 config = DaemonConfig::load(platform::resolve_paths());
+                if (config.rpc_enabled) {
+#ifdef LOGWEAVER_DAEMON_RPC
+                    try {
+                        queries.emplace(config.directory, destination);
+                        config.sqlite.context = &*queries;
+                        config.sqlite.committed = QueryService::publish;
+                    } catch (...) {
+                        log.failure_message("query RPC initialization failed, continuing collection");
+                    }
+#else
+                    log.failure_message("query RPC unavailable in this build, continuing collection");
+#endif
+                }
                 try {
                     // Establish the persisted counter floor before allocating
                     // an identity for the daemon's own startup event.
@@ -140,11 +159,24 @@ namespace logweaver::impl::daemon {
             {
                 database = open_database(config);
                 collector.emplace(storage, *database, destination);
+#ifdef LOGWEAVER_DAEMON_RPC
+                if (queries) {
+                    try {
+                        queries->online(database->database_state());
+                    } catch (...) {
+                        log.failure_message("query RPC state unavailable, continuing collection");
+                    }
+                }
+#endif
             }
 
             void disconnect(const DatabaseError& error)
             {
                 // A commit may have succeeded even if acknowledgement failed.
+#ifdef LOGWEAVER_DAEMON_RPC
+                if (queries)
+                    queries->offline();
+#endif
                 collector.reset();
                 database.reset();
                 if (!unavailable) {
@@ -184,6 +216,10 @@ namespace logweaver::impl::daemon {
 
             void shutdown() noexcept
             {
+#ifdef LOGWEAVER_DAEMON_RPC
+                if (queries)
+                    queries->offline();
+#endif
                 log.write("stopped", false);
             }
         };
