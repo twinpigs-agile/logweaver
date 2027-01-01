@@ -36,6 +36,7 @@ namespace logweaver::impl::daemon::sqlite {
             message TEXT NOT NULL,
             format TEXT NOT NULL,
             blob BLOB NOT NULL,
+            utc_offset_minutes INTEGER CHECK (utc_offset_minutes BETWEEN -1439 AND 1439),
             ingestion_id INTEGER NOT NULL CHECK (ingestion_id >= 1),
             PRIMARY KEY (storage_id, counter)
         ) STRICT, WITHOUT ROWID)";
@@ -156,8 +157,8 @@ namespace logweaver::impl::daemon::sqlite {
             execute(db, "CREATE UNIQUE INDEX events_ingestion_id ON events(ingestion_id)");
             execute(db, create_state);
             execute(db, "INSERT INTO database_state(id,last_ingestion_id) VALUES(1,0)");
-            execute(db, "PRAGMA user_version=3");
-        } else if (version != 3) {
+            execute(db, "PRAGMA user_version=4");
+        } else if (version != 4) {
             throw DatabaseError("Unsupported SQLite schema version " + std::to_string(version));
         }
         validate_ingestion_schema(db);

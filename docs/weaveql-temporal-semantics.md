@@ -3,12 +3,23 @@
 [ADR 0015](adr/0015-fixed-utc-offsets-for-weaveql-calendar-operations.md) replaces the regional rules in
 [ADR 0014](adr/0014-calendar-types-and-timezone-aware-temporal-comparisons.md).
 W3.3 implements C++ expressions, SQL generation and local execution.
-The literal and query examples below illustrate intended W4 syntax.
-Text parsing and viewer integration remain future work.
+The [W4 parser](weaveql-language.md) accepts these literals. The viewer remains future work.
 
-## Values and intended literals
+## Original event calendar
 
-| Future input | C++ meaning |
+Under [ADR 0019](adr/0019-preservation-of-original-event-utc-offsets.md), `utc_offset` exposes signed
+source minutes. `local_time` retains the absolute UTC instant with its source
+calendar context. If the source minutes are unavailable, both fields yield
+NULL. The original `time` remains available. Extracting a calendar value or
+comparing with Date or TimeOfDay uses the associated offset exactly once.
+Timestamp comparisons and subtraction use absolute values. Arithmetic that
+returns a timestamp keeps the operand's projection offset, without trying
+to predict a later seasonal change. Source predicates alone cannot establish
+the required time scope. See [capture and examples](source-offsets.md).
+
+## Values and literals
+
+| Text input | C++ meaning |
 | --- | --- |
 | `@2026-12-01` | `Date{2026,12,1}`, a Gregorian day with no time or zone |
 | `@14:30` | `TimeOfDay::hms(14,30)`, exactly 14:30:00.000000000 |
@@ -35,20 +46,20 @@ minutes (−1439 through +1439). Its logical type is Timestamp. An absent
 offset defers resolution to the execution context. A present offset,
 including zero, fixes the instant. Both offsets use the same range.
 
-## One offset for the logical query
+## One execution offset for the logical query
 
 Use signed minutes east of UTC. The default is zero. UTC−05:00 is −300,
 UTC+05:30 is +330 and UTC+05:45 is +345. With instant T, fixed execution
 offset O, local timestamp L and optional explicit offset E, apply these rules.
 
-- Project T to local calendar components using T + O.
+- Project T from time or an ordinary timestamp to calendar components using T + O. For local_time use its stored minutes instead of O.
 - Resolve L without an offset using L − O.
 - Resolve L with E using L − E. Project that result using O.
 
 For example, the same date and clock fields give the following results
 with O = +60.
 
-| Intended W4 literal | Instant on 1 December 2026 | Projected time |
+| W4 literal | Instant on 1 December 2026 | Projected time |
 | --- | --- | --- |
 | `@2026-12-01T14:30` | 13:30 UTC | 14:30 |
 | `@2026-12-01T14:30Z` | 14:30 UTC | 15:30 |

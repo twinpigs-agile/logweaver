@@ -1,6 +1,10 @@
 // File: src/platform/clock_posix.cpp
 // SPDX-License-Identifier: Apache-2.0
 #include "clock.hpp"
+#include "offset.hpp"
+
+#include <cstdlib>
+#include <utility>
 
 #include <cerrno>
 #include <charconv>
@@ -71,6 +75,24 @@ namespace logweaver::impl::platform {
         }
 
     } // namespace
+
+    static std::int16_t platform_offset(std::int64_t seconds) noexcept
+    {
+        if (!std::in_range<time_t>(seconds))
+            return unknown_offset;
+        const auto instant = static_cast<time_t>(seconds);
+        tm local{};
+        return localtime_r(&instant, &local) ? offset_from_seconds(local.tm_gmtoff) : unknown_offset;
+    }
+
+    OffsetProvider system_provider() noexcept
+    {
+        // Never change the host application's process-wide timezone.
+        if (std::getenv("TZ") || access("/etc/localtime", R_OK) != 0)
+            return nullptr;
+        tzset();
+        return platform_offset;
+    }
 
     Uuid new_uuid()
     {

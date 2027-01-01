@@ -4,12 +4,14 @@ skillsScope: project
 context: |
   Write English artifacts and code comments. Follow existing C++20 conventions,
   logweaver for public C++ APIs and logweaver::impl for internals. Preserve SPDX boundaries.
-  LogWeaver records local events in shared memory-mapped v7 rings, ordered by one counter.
+  LogWeaver records local events in shared memory-mapped v8 rings, ordered by one counter.
+  Initialization and daemon maintenance prepare shared source UTC offset schedules.
   Before the first stable release, support only current persistent formats (ADR 0010).
   Windows, Linux and macOS use native primitives in src/platform and native daemon hosts.
   The C ABI and C++ client use no database or third-party runtime. Keep normal writes and
-  ring operations allocation-free. The daemon collects snapshots into SQLite. WeaveQL
-  provides IR, static analysis, connection-free SQL generation and local SQLite retrieval.
+  ring operations allocation-free. The daemon collects snapshots into SQLite v4. WeaveQL
+  provides textual queries, typed parameters, IR, static analysis, connection-free SQL
+  generation and local SQLite retrieval.
   Build with CMake, Conan and Ninja. Use GoogleTest via CTest, including fault injection
   and real multiprocess tests where relevant. OpenSpec is development tooling only.
   Consult docs/adr/README.md for architectural decisions and their lifecycle.

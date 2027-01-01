@@ -346,6 +346,10 @@ namespace logweaver::impl {
         [[nodiscard]]
         std::optional<StorageMetadata> metadata() const noexcept;
 
+        // Optional metadata has an independent CRC and no role in repair.
+        [[nodiscard]] platform::OffsetSchedule offsets() const noexcept;
+        void publish_offsets(const platform::OffsetSchedule&) noexcept;
+
         // Publish a new clock generation without changing the UUID or counter.
         [[nodiscard]]
         RingError update_clock(ClockMetadata clock) noexcept;
@@ -371,7 +375,7 @@ namespace logweaver::impl {
         [[nodiscard]]
         WriteResult write(const LogEntry& entry) noexcept;
 
-        // Fill entry.time_base from the same checked metadata used to
+        // Fill entry.time_base and source offset from the same checked metadata used to
         // route the write. The caller supplies the monotonic sample.
         [[nodiscard]]
         WriteResult write_current(LogEntry& entry) noexcept;
@@ -407,8 +411,9 @@ namespace logweaver::impl {
 
         MutableBlob buffer_;
 
+        std::int16_t offset_at(const LogEntry&) const noexcept;
         WriteResult write_impl(std::optional<std::size_t> index, const LogEntry& entry,
-                               timestamp_t* current_base = nullptr, bool allow_eviction = true) noexcept;
+                               LogEntry* current_entry = nullptr, bool allow_eviction = true) noexcept;
         static void reserve(MutableBlob memory, counter_t counter) noexcept;
     };
 

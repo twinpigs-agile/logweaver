@@ -36,7 +36,7 @@ namespace logweaver::impl {
         constexpr auto covered_offset =
             Layout::offset<&Header::counter>();
 
-        static_assert(header_size * CHAR_BIT == 808);
+        static_assert(header_size * CHAR_BIT == 824);
 
         static_assert(signature_offset == 0);
 
@@ -47,6 +47,11 @@ namespace logweaver::impl {
         static_assert(crc_offset < covered_offset);
         static_assert(Layout::offset<&Header::severity>() >= covered_offset);
 
+        constexpr bool valid_source_offset(std::int16_t minutes) noexcept
+        {
+            return minutes == platform::unknown_offset || platform::valid_offset(minutes);
+        }
+
     } // namespace
 
 
@@ -54,7 +59,7 @@ namespace logweaver::impl {
         const LogEntry& entry
     ) noexcept
     {
-        if (!valid_severity(entry.severity) ||
+        if (!valid_severity(entry.severity) || !valid_source_offset(entry.utc_offset_minutes) ||
             entry.hostname.size() >
                 std::numeric_limits<string_size_t>::max() ||
             entry.process.size() >
@@ -91,7 +96,7 @@ namespace logweaver::impl {
         return read_at<std::uint64_t>(
             source,
             signature_offset
-        ) == Header::signature_v7;
+        ) == Header::signature_v8;
     }
 
 
@@ -118,7 +123,7 @@ namespace logweaver::impl {
         // The length fields (two u32 and four u16) fit in a u64 sum,
         // including on platforms where size_t is narrower.
         const Record record{source};
-        if (!valid_severity(record.severity()))
+        if (!valid_severity(record.severity()) || !valid_source_offset(record.utc_offset_minutes()))
             return std::nullopt;
 
         const std::uint64_t length = std::uint64_t{header_size} +
@@ -227,7 +232,8 @@ namespace logweaver::impl {
                 static_cast<string_size_t>(entry.tag.size()),
             .format_size =
                 static_cast<string_size_t>(entry.format.size()),
-            .severity = static_cast<std::uint8_t>(entry.severity)
+            .severity = static_cast<std::uint8_t>(entry.severity),
+            .utc_offset_minutes = entry.utc_offset_minutes
         };
 
         write_header(record, header);
@@ -254,7 +260,7 @@ namespace logweaver::impl {
         write_at(
             record,
             signature_offset,
-            Header::signature_v7
+            Header::signature_v8
         );
 
         return true;
@@ -303,8 +309,8 @@ namespace logweaver::impl {
 
     bool check_payload(const Record& record) noexcept
     {
-        return record.signature() == Header::signature_v7 &&
-               valid_severity(record.severity()) &&
+        return record.signature() == Header::signature_v8 &&
+               valid_severity(record.severity()) && valid_source_offset(record.utc_offset_minutes()) &&
                record.crc() == crc32(record.raw().subspan(covered_offset));
     }
 

@@ -160,6 +160,18 @@ namespace logweaver::impl::query {
             sqlite3_result_text64(ctx, result.data(), result.size(), SQLITE_TRANSIENT, SQLITE_UTF8);
         }
 
+        void bit_xor(sqlite3_context* ctx, int, sqlite3_value** args)
+        {
+            sqlite3_result_int64(ctx, sqlite3_value_int64(args[0]) ^ sqlite3_value_int64(args[1]));
+        }
+
+        void shift_count(sqlite3_context* ctx, int, sqlite3_value** args)
+        {
+            const auto count = sqlite3_value_int64(args[0]);
+            if (count >= 0 && count <= 63)
+                sqlite3_result_int64(ctx, count);
+        }
+
         void like(sqlite3_context* ctx, int, sqlite3_value** args)
         {
             sqlite3_result_int(ctx, matches(text(args[0]), text(args[1])));
@@ -176,6 +188,7 @@ namespace logweaver::impl::query {
             void (*call)(sqlite3_context*, int, sqlite3_value**);
         };
         constexpr Function functions[]{
+            {"lw_xor", 2, invoke<bit_xor>}, {"lw_shift_count", 1, invoke<shift_count>},
             {"lw_integer", 1, invoke<exact_integer>}, {"lw_real", 1, invoke<real_result>},
             {"lw_sqrt", 1, invoke<root>}, {"lw_power", 2, invoke<power>},
             {"lw_floor", 1, invoke<floor_value>}, {"lw_ceil", 1, invoke<ceil_value>},

@@ -1,6 +1,7 @@
 // File: tests/daemon/test_collector.cpp
 // SPDX-License-Identifier: GPL-3.0-only
 #include "../../src/daemon/collector.hpp"
+#include "../../src/daemon/offsets.hpp"
 #include "../../src/daemon/diagnostics.hpp"
 #include "../../src/platform/clock.hpp"
 #include "../ringbuffer/storage_fixture.hpp"
@@ -255,6 +256,46 @@ namespace logweaver::impl::daemon {
         };
 
     } // namespace
+
+
+    TEST_F(CollectorTest, CACHE_J_K_L_M_Q_OFFSET_C_DaemonRefreshOutsideLock)
+    {
+        Storage storage(path,sizes);
+        Capture capture(path);
+        static thread_local Capture* observed;
+        static thread_local int calls;
+        static thread_local std::int16_t minutes;
+        observed = &capture;
+        calls = 0;
+        minutes = -300;
+        const auto sample = [](std::int64_t) noexcept {
+            if (!calls++)
+                observed->destination().write(Level::info,"calendar probe");
+            return minutes;
+        };
+        DiagnosticStorage target{storage, capture.destination()};
+        OffsetMaintenance daemon;
+        storage.lock()->publish_offsets({});
+        daemon.refresh(target,10000,sample);
+        EXPECT_TRUE(capture.released);
+        ASSERT_GT(calls,100);
+        const auto schedule = storage.lock()->offsets();
+        EXPECT_EQ(schedule.at(10000 * platform::second_ns),-300);
+        const auto before = calls;
+        daemon.refresh(target,10060,sample);
+        EXPECT_LT(calls-before, 10);
+        minutes = -270;
+        daemon.refresh(target,10120,sample);
+        EXPECT_EQ(storage.lock()->offsets().at(10120 * platform::second_ns),-270);
+        daemon.refresh(target,1000000,sample);
+        EXPECT_EQ(storage.lock()->offsets().at(1000000 * platform::second_ns),-270);
+        daemon.refresh(target,10000,nullptr);
+        EXPECT_FALSE(storage.lock()->offsets().valid());
+        OffsetMaintenance restart;
+        restart.refresh(target,10000,sample);
+        EXPECT_EQ(storage.lock()->offsets().at(10000 * platform::second_ns),-270);
+        observed = nullptr;
+    }
 
 
     TEST_F(CollectorTest, CapacityOrderEmptyPassAndOneReusableBuffer)

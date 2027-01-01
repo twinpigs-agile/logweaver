@@ -290,7 +290,7 @@ while the daemon commits new events. SQLite manages the companion
 
 ### Pre-release format compatibility
 
-Development builds support **local storage v7 and SQLite schema 3** only.
+Development builds support **local storage v8 and SQLite schema 4** only.
 [ADR 0010](docs/adr/0010-pre-release-persistent-format-compatibility-policy.md)
 requires explicit versioning. Backward compatibility and migrations become
 requirements with the first stable public release.
@@ -305,14 +305,14 @@ Keep incompatible files separately and start with a fresh directory.
 Use matching old binaries to read historical data. LogWeaver leaves
 incompatible files in place without conversion or deletion. An unsupported
 ring version returns `unsupported_version`. Normal interrupted-write recovery
-still applies to v7. An unsupported or inconsistent database returns a
+still applies to v8. An unsupported or inconsistent database returns a
 database error, including a nonempty unversioned database.
 
 The daemon initializes an empty database (user_version 0, no schema objects)
 directly with the event and checkpoint tables, both event indexes, a zero
-`last_ingestion_id` watermark and `PRAGMA user_version=3` in one transaction.
+`last_ingestion_id` watermark and `PRAGMA user_version=4` in one transaction.
 
-Reopening version 3 validates the committed schema in a read transaction
+Reopening version 4 validates the committed schema in a read transaction
 without trial writes. SQLite [metadata](https://www.sqlite.org/pragma.html#pragma_table_xinfo)
 and [stored definitions](https://www.sqlite.org/schematab.html) establish
 the required columns, keys, indexes and constraints. The non-unique
@@ -342,6 +342,12 @@ conflicting input and continues with later events in the same transaction.
 Neither the timestamp nor the ring changes the identity. After commit,
 the collector reports collisions in a bounded SYSTEM diagnostic per
 affected ring, with a representative counter, both CRCs and a count.
+
+The [source offset schedule](docs/source-offsets.md) supplies signed minutes
+at event creation. Explicit or lazy client initialization can seed the
+schedule. The daemon maintains it. Normal writes only consult mapped bytes.
+The 103-byte record header includes the offset under the payload CRC.
+Missing coverage is allowed and yields SQL NULL in `utc_offset_minutes`.
 
 The `utc_ns` index orders events by `time_base + monotonic_ns`, in
 nanoseconds since the Unix epoch. The `ring` column
@@ -452,7 +458,7 @@ its own database event, still stop synchronization.
 
 The collector checks snapshots outside the lock. If it detects corruption,
 it immediately validates the live mapping, repairs it if necessary and
-retries with a fresh copy. The retry uses the current v7 format.
+retries with a fresh copy. The retry uses the current v8 format.
 
 After an actual repair, the recovering process tries to record a SYSTEM
 event with the reason, affected rings, counts and counter changes. Reports
@@ -463,10 +469,10 @@ Check the returned status. A failed repair leaves recovery pending. See
 
 ## WeaveQL analysis, SQL generation and execution
 
-The [internal C++ module](src/query/) analyzes in-memory programs. A main
+The [internal C++ module](src/query/) accepts [textual WeaveQL](docs/weaveql-language.md) and programmatic IR. A main
 predicate selects complete events and must supply a lower bound on `time`
 (the stored `utc_ns`). For example, `$NOW - 5m <= time AND severity >= @error`
-illustrates future syntax. The analyzer keeps the time expression symbolic.
+selects recent errors. The analyzer keeps the time expression symbolic.
 Nested selections inherit that scope and can filter, sort and limit events
 locally. Aggregates take explicit sequences. See the [event model](docs/adr/0008-event-oriented-weaveql-query-model.md).
 
@@ -480,8 +486,11 @@ program and caller-supplied coordinates into a parameterized SQLite SELECT.
 It supports historical pages, incremental intervals and navigation filters.
 The [local C++ executor](docs/weaveql-query-execution.md) returns owned
 chunks, looks up individual events and reads attachment ranges separately.
-Ordinary results include attachment format and size. Text parsing, transport
-and the desktop viewer remain future work.
+Ordinary results include attachment format, size and the optional source offset.
+Use `time.date` for the execution calendar and `local_time.date` for each
+event's original source calendar. See [worked examples](docs/weaveql-examples.md)
+and [W4 verification](docs/weaveql-language-verification.md).
+Transport and the desktop viewer remain future work.
 
 ## Build and install the client
 

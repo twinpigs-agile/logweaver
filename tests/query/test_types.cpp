@@ -23,11 +23,11 @@ namespace logweaver::impl::query {
             const auto& columns = std::get<RecordType>(event.shape).fields;
             constexpr std::array expected{
                 uuid, integer, integer, integer, timestamp, timestamp, duration, timestamp, text,
-                text, integer, integer, severity, text, text, text, binary
+                text, integer, integer, severity, text, text, text, binary, integer, timestamp
             };
             ASSERT_EQ(columns.size(), expected.size());
             for (std::size_t i = 0; i < expected.size(); ++i)
-                EXPECT_EQ(columns[i].type, ResultType{expected[i]});
+                EXPECT_EQ(columns[i].type, (ResultType{expected[i], i >= static_cast<std::size_t>(Field::utc_offset)}));
 
             const auto events = collection_of(event);
             const auto& collection = std::get<SequenceType>(events.shape);

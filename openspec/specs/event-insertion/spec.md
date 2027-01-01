@@ -71,3 +71,12 @@ Collection writes SHALL reserve the next counter above the shared watermark, ini
 
 - **WHEN** a process dies after the counter is reserved but before a complete event survives
 - **THEN** a retained reservation is never assigned to a later event
+
+### Requirement: Source offset framing
+
+Insertion SHALL preserve the source minutes in the CRC-covered header for values -1439 through 1439 or -32768. Reject other codes during structural decoding.
+
+#### Scenario: Known UTC
+
+- **WHEN** the source offset is zero
+- **THEN** the reader distinguishes it from unavailable metadata

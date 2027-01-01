@@ -18,8 +18,8 @@
 
 static_assert(CHAR_BIT == 8, "LogWeaver requires eight-bit bytes");
 #if !defined(UINT8_MAX) || !defined(UINT16_MAX) || !defined(UINT32_MAX) || !defined(UINT64_MAX) || \
-    !defined(INT32_MAX) || !defined(INT64_MAX)
-#error "LogWeaver requires uint8_t, uint16_t, uint32_t, uint64_t, int32_t and int64_t"
+    !defined(INT16_MAX) || !defined(INT32_MAX) || !defined(INT64_MAX)
+#error "LogWeaver requires uint8_t, uint16_t, uint32_t, uint64_t, int16_t, int32_t and int64_t"
 #endif
 
 namespace logweaver::impl {
@@ -34,6 +34,10 @@ namespace logweaver::impl {
     concept strict_uint =
         std::unsigned_integral<T> &&
         !std::same_as<std::remove_cv_t<T>, bool>;
+
+
+    template<typename T>
+    concept wire_integer = strict_uint<T> || std::same_as<T, std::int16_t>;
 
 
     template<class Header, auto... Members>
@@ -130,7 +134,7 @@ namespace logweaver::impl {
     // Integer serialization
     // ------------------------------------------------------------
 
-    template<strict_uint T>
+    template<wire_integer T>
     inline void write_integer(MutableBlob& out, T value) noexcept
     {
         if constexpr (std::endian::native == std::endian::little) {
@@ -140,7 +144,7 @@ namespace logweaver::impl {
 
             for (std::size_t i = 0; i < sizeof(T); ++i)
                 bytes[i] = static_cast<std::byte>(
-                    value >> (CHAR_BIT * i)
+                    static_cast<std::make_unsigned_t<T>>(value) >> (CHAR_BIT * i)
                 );
 
             store_bytes(out.data(), bytes.data(), bytes.size());
@@ -150,7 +154,7 @@ namespace logweaver::impl {
     }
 
 
-    template<strict_uint T>
+    template<wire_integer T>
     inline void read_integer(Blob& in, T& value) noexcept
     {
         if constexpr (std::endian::native == std::endian::little) {
@@ -180,7 +184,7 @@ namespace logweaver::impl {
     ) noexcept
     {
         Header::Layout::visit(header, [&](const auto& value) noexcept {
-            if constexpr (strict_uint<std::remove_cvref_t<decltype(value)>>)
+            if constexpr (wire_integer<std::remove_cvref_t<decltype(value)>>)
                 write_integer(destination, value);
             else
                 for (auto element : value)
@@ -196,7 +200,7 @@ namespace logweaver::impl {
     ) noexcept
     {
         Header::Layout::visit(header, [&](auto& value) noexcept {
-            if constexpr (strict_uint<std::remove_cvref_t<decltype(value)>>)
+            if constexpr (wire_integer<std::remove_cvref_t<decltype(value)>>)
                 read_integer(source, value);
             else
                 for (auto& element : value)
@@ -205,7 +209,7 @@ namespace logweaver::impl {
     }
 
 
-    template<strict_uint T>
+    template<wire_integer T>
     [[nodiscard]]
     inline T read_at(Blob source, std::size_t offset) noexcept
     {
@@ -219,7 +223,7 @@ namespace logweaver::impl {
     }
 
 
-    template<strict_uint T>
+    template<wire_integer T>
     inline void write_at(
         MutableBlob destination,
         std::size_t offset,

@@ -1,6 +1,7 @@
 // File: src/query/semantic.cpp
 // SPDX-License-Identifier: GPL-3.0-only
 #include "semantic.hpp"
+#include "names.hpp"
 
 #include <algorithm>
 #include <array>
@@ -20,7 +21,7 @@ namespace logweaver::impl::query {
             constexpr std::array names{
                 "storage_id", "counter", "record_crc", "ring", "received_ns", "time_base",
                 "monotonic_ns", "time", "hostname", "process", "pid", "tid", "severity",
-                "tag", "message", "format", "blob"
+                "tag", "message", "format", "blob", "utc_offset", "local_time"
             };
             const auto index = static_cast<std::size_t>(std::get<Field>(ref));
             if (index >= names.size())
@@ -30,8 +31,9 @@ namespace logweaver::impl::query {
 
         std::optional<std::size_t> find_field(const RecordType& schema, const std::string& name)
         {
+            const auto key = folded(name);
             for (std::size_t i = 0; i < schema.fields.size(); ++i)
-                if (field_name(schema.fields[i].name) == name)
+                if (field_name(schema.fields[i].name) == key)
                     return i;
             return {};
         }
@@ -58,7 +60,7 @@ namespace logweaver::impl::query {
             if (!scalar || *scalar != ScalarType::boolean)
                 throw SemanticError(main ? Error::invalid_main_predicate : Error::invalid_subquery_predicate,
                     std::string(main ? "Main query" : "Subquery") +
-                    " requires a scalar boolean predicate, got " + type_name(expression.type));
+                    " requires a scalar boolean predicate, got " + type_name(expression.type), {}, {}, expression.span);
         }
 
         void validate(Date d)
@@ -75,6 +77,23 @@ namespace logweaver::impl::query {
                 throw SemanticError(Error::invalid_time_of_day, "Expected a time from midnight up to but excluding 24:00");
         }
 
+        bool parameter_shape(const ResultType& type, unsigned depth = 0)
+        {
+            if (depth > 32)
+                return false;
+            if (const auto* scalar = std::get_if<ScalarType>(&type.shape))
+                return *scalar > ScalarType::null && *scalar <= ScalarType::time_of_day;
+            if (type.nullable)
+                return false;
+            if (const auto* tuple = std::get_if<TupleType>(&type.shape))
+                return std::ranges::all_of(tuple->elements, [depth](const auto& item) {
+                    return parameter_shape(item, depth + 1);
+                });
+            const auto* list = std::get_if<SequenceType>(&type.shape);
+            return !depth && list && list->kind == SequenceType::Kind::list && list->element &&
+                   parameter_shape(*list->element, 1);
+        }
+
         bool current_time(const AnalyzedExpression& expression)
         {
             const auto* field = std::get_if<ResolvedField>(&expression.node);
@@ -85,8 +104,8 @@ namespace logweaver::impl::query {
 
 
     SemanticError::SemanticError(SemanticErrorCode code, std::string message,
-                                 std::optional<Opcode> opcode, std::string name)
-        : std::runtime_error(std::move(message)), code(code), opcode(opcode), name(std::move(name))
+                                 std::optional<Opcode> opcode, std::string name, SourceSpan span)
+        : std::runtime_error(std::move(message)), code(code), opcode(opcode), name(std::move(name)), span(span)
     {}
 
 
@@ -97,37 +116,53 @@ namespace logweaver::impl::query {
     }
 
 
-    SemanticAnalyzer::SemanticAnalyzer(const Program& program)
-        : input_(program), bindings_(program.bindings.size()), states_(program.bindings.size(), State::unresolved)
+    SemanticAnalyzer::SemanticAnalyzer(const Program& program, const ParameterDeclarations& parameters)
+        : input_(program), parameters_(parameters), bindings_(program.bindings.size()), states_(program.bindings.size(), State::unresolved),
+          binding_costs_(program.bindings.size())
     {
         for (std::size_t i = 0; i < bindings_.size(); ++i) {
             const auto& name = input_.bindings[i].name;
-            if (name == "NOW")
-                throw SemanticError(Error::reserved_binding, "Cannot redefine $NOW", {}, name);
-            if (!names_.emplace(name, i).second)
-                throw SemanticError(Error::duplicate_binding, "Duplicate binding $" + name, {}, name);
+            if (folded(name) == "now")
+                throw SemanticError(Error::reserved_binding, "Cannot redefine $NOW", {}, name, input_.bindings[i].span);
+            if (!names_.emplace(folded(name), i).second)
+                throw SemanticError(Error::duplicate_binding, "Duplicate binding $" + name, {}, name, input_.bindings[i].span);
             bindings_[i].name = name;
+        }
+        for (std::size_t i = 0; i < parameters.size(); ++i) {
+            const auto& p = parameters[i];
+            const auto key = folded(p.name);
+            if (key == "now")
+                throw SemanticError(Error::reserved_binding, "Cannot redefine $NOW", {}, p.name);
+            if (key.empty() || !identifier_start(key.front()) || !std::ranges::all_of(key, identifier_part) ||
+                !parameter_shape(p.type))
+                throw SemanticError(Error::invalid_parameter, "Invalid parameter $" + p.name, {}, p.name);
+            const auto [it, inserted] = names_.emplace(key, bindings_.size() + i);
+            if (!inserted)
+                throw SemanticError(it->second < bindings_.size() ? Error::parameter_conflict : Error::duplicate_parameter,
+                                    "Conflicting parameter $" + p.name, {}, p.name,
+                                    it->second < bindings_.size() ? input_.bindings[it->second].span : SourceSpan{});
         }
     }
 
 
-    AnalyzedProgram SemanticAnalyzer::analyze(const Program& program)
+    AnalyzedProgram SemanticAnalyzer::analyze(const Program& program, const ParameterDeclarations& parameters)
     {
-        SemanticAnalyzer pass(program);
+        SemanticAnalyzer pass(program, parameters);
         auto main = pass.analyze_main();
         auto scope = pass.time_scope(main.predicate);
-        return {std::move(pass.bindings_), std::move(scope), std::move(main)};
+        return {std::move(pass.bindings_), std::move(scope), std::move(main), std::move(pass.parameters_)};
     }
 
 
-    AnalyzedSearch SemanticAnalyzer::analyze_search(const Program& program, const Expression& navigation)
+    AnalyzedSearch SemanticAnalyzer::analyze_search(const Program& program, const Expression& navigation,
+                                                     const ParameterDeclarations& parameters)
     {
-        SemanticAnalyzer pass(program);
+        SemanticAnalyzer pass(program, parameters);
         auto main = pass.analyze_main();
         auto scope = pass.time_scope(main.predicate);
         auto filter = pass.expression(navigation, &event_schema());
         require_predicate(filter, true);
-        return {{std::move(pass.bindings_), std::move(scope), std::move(main)}, std::move(filter)};
+        return {{std::move(pass.bindings_), std::move(scope), std::move(main), std::move(pass.parameters_)}, std::move(filter)};
     }
 
 
@@ -150,7 +185,12 @@ namespace logweaver::impl::query {
         if (states_[index] == State::unresolved) {
             states_[index] = State::evaluating;
             try {
+                costs_.emplace_back();
                 binding.expression = expression(input_.bindings[index].expression, nullptr);
+                binding_costs_[index] = costs_.back();
+                --binding_costs_[index].depth;
+                --binding_costs_[index].nodes;
+                costs_.pop_back();
             } catch (SemanticError& error) {
                 if (error.binding.empty())
                     error.binding = binding.name;
@@ -167,13 +207,48 @@ namespace logweaver::impl::query {
     {
         if (input.valueless_by_exception() || !active_.insert(&input).second)
             throw SemanticError(Error::invalid_node, "Invalid or cyclic expression");
-        auto result = std::visit([&](const auto& node) { return visit(node, source); }, input);
-        active_.erase(&input);
-        return result;
+        if (input.span.line && active_.size() > 64)
+            throw SemanticError(Error::complexity_limit, "Expression dependency depth exceeds 64", {}, {}, input.span);
+        costs_.emplace_back();
+        try {
+            auto result = std::visit([&](const auto& node) { return visit(node, source); }, input);
+            // Include references to bindings already analyzed in declaration
+            // order as well as forward references. Bound repeated expansion
+            // before a tuple or generated statement can grow exponentially.
+            auto cost = costs_.back();
+            costs_.pop_back();
+            if (const auto* ref = std::get_if<BindingRef>(&result.node); ref && ref->index < bindings_.size()) {
+                cost = binding_costs_[ref->index];
+                ++cost.depth;
+                ++cost.nodes;
+            }
+            if (input.span.line && (cost.depth > 64 || cost.nodes > 65536))
+                throw SemanticError(Error::complexity_limit, "Expanded expression exceeds complexity limit", {}, {}, input.span);
+            if (!costs_.empty()) {
+                auto& parent = costs_.back();
+                parent.depth = std::max(parent.depth, cost.depth + 1);
+                parent.nodes += cost.nodes;
+            }
+            active_.erase(&input);
+            result.span = input.span;
+            if (const auto* ref = std::get_if<BindingRef>(&result.node); ref && ref->index >= bindings_.size()) {
+                auto& first = parameters_[ref->index - bindings_.size()].first_use;
+                if (!first.line) first = input.span;
+            }
+            return result;
+        } catch (SemanticError& error) {
+            if (!error.span.line) error.span = input.span;
+            throw;
+        }
     }
 
 
     AnalyzedExpression SemanticAnalyzer::visit(const Value& value, Source)
+    {
+        return literal(value);
+    }
+
+    AnalyzedExpression SemanticAnalyzer::literal(const Value& value)
     {
         using enum ScalarType;
         constexpr std::array types{null, boolean, integer, real, text, uuid, binary, timestamp, duration, severity,
@@ -200,11 +275,14 @@ namespace logweaver::impl::query {
 
     AnalyzedExpression SemanticAnalyzer::visit(const Variable& variable, Source)
     {
-        if (variable.name == "NOW")
+        const auto key = folded(variable.name);
+        if (key == "now")
             return {Builtin::now, {ScalarType::timestamp}};
-        const auto found = names_.find(variable.name);
+        const auto found = names_.find(key);
         if (found == names_.end())
             throw SemanticError(Error::undefined_variable, "Undefined variable $" + variable.name, {}, variable.name);
+        if (found->second >= bindings_.size())
+            return {BindingRef{found->second}, parameters_[found->second - bindings_.size()].type};
         const auto& target = resolve(found->second);
         return {BindingRef{found->second}, target.type, target.source_id};
     }
@@ -228,14 +306,18 @@ namespace logweaver::impl::query {
         if (!record)
             throw SemanticError(Error::type_mismatch, "Field '" + field_name(access.field) +
                 "' requires a record, got " + type_name(base->type), {}, field_name(access.field));
-        const auto index = lookup(record, access.field);
-        auto result = record->fields[index].type;
+        const auto index = find_field(*record, field_name(access.field));
+        if (!index) {
+            const auto name = field_name(access.field);
+            throw SemanticError(Error::unknown_field, "Unknown field '" + name + "'", {}, name, access.name_span);
+        }
+        auto result = record->fields[*index].type;
         result.nullable |= type.nullable;
         if (element) {
             result = collection_of(std::move(result));
             result.nullable = base->type.nullable;
         }
-        return {ResolvedField{index, base}, std::move(result), base->source_id};
+        return {ResolvedField{*index, base}, std::move(result), base->source_id};
     }
 
 
@@ -257,7 +339,7 @@ namespace logweaver::impl::query {
 
     AnalyzedExpression SemanticAnalyzer::visit(const Operation& input, Source source)
     {
-        AnalyzedOperation op{input.opcode, {}};
+        AnalyzedOperation op{input.opcode, {}, input.nocase};
         op.operands.reserve(input.operands.size());
         for (const auto& child : input.operands)
             op.operands.push_back(expression(child, source));
@@ -267,7 +349,7 @@ namespace logweaver::impl::query {
 
     AnalyzedExpression SemanticAnalyzer::visit(const NamedConstant& constant, Source)
     {
-        if (const auto level = severity_named(constant.name))
+        if (const auto level = severity_named(folded(constant.name)))
             return {Value{*level}, {ScalarType::severity}};
         throw SemanticError(Error::unknown_constant, "Unknown constant @" + constant.name, {}, constant.name);
     }
@@ -288,7 +370,7 @@ namespace logweaver::impl::query {
                 throw SemanticError(Error::invalid_ordering, "Invalid ORDER BY direction");
             if (!comparable(value.type))
                 throw SemanticError(Error::invalid_ordering, "ORDER BY requires a comparable value, got " +
-                                    type_name(value.type));
+                                    type_name(value.type), {}, {}, value.span);
             result.order_by.push_back({std::move(value), key.direction});
         }
         return result;
@@ -300,7 +382,7 @@ namespace logweaver::impl::query {
         // Resolution has already classified every referenced binding. A scalar
         // aggregate still depends on its input, even after losing source_id.
         if (const auto* ref = std::get_if<BindingRef>(&value.node))
-            return bindings_[ref->index].depends_on_events;
+            return ref->index < bindings_.size() && bindings_[ref->index].depends_on_events;
         const auto dependent = [this](const auto& arg) { return depends_on_events(arg); };
         if (const auto* op = std::get_if<AnalyzedOperation>(&value.node))
             return std::ranges::any_of(op->operands, dependent);
@@ -359,7 +441,7 @@ namespace logweaver::impl::query {
         collect(collect, *predicate);
         if (scope.lower.empty())
             throw SemanticError(Error::missing_time_lower_bound,
-                                "Main predicate requires a mandatory lower bound on time", {}, "time");
+                                "Main predicate requires a mandatory lower bound on time", {}, "time", predicate->span);
         return scope;
     }
 

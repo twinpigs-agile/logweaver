@@ -45,8 +45,9 @@ namespace logweaver::impl::daemon {
 
         constexpr auto insert_event = R"(
             INSERT INTO events (storage_id, counter, ring, received_ns, time_base, monotonic_ns, utc_ns,
-                                hostname, process, pid, tid, severity, tag, message, format, blob, record_crc, ingestion_id)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                hostname, process, pid, tid, severity, tag, message, format, blob, record_crc,
+                                ingestion_id, utc_offset_minutes)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT (storage_id, counter) DO NOTHING
         )";
 
@@ -220,6 +221,10 @@ namespace logweaver::impl::daemon {
             row.blob(16, record.blob());
             row.number(17, record.crc());
             row.number(18, ingestion_id);
+            if (record.utc_offset_minutes() == platform::unknown_offset)
+                row.null(19);
+            else
+                row.number(19, record.utc_offset_minutes());
             row.run();
             return sqlite3_changes(db.get()) != 0;
         }

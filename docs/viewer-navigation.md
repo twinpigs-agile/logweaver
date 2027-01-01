@@ -6,7 +6,7 @@ W2 adds [SQL generation](weaveql-sql-generation.md). The viewer, production
 network service and transport are still future work.
 W3 provides [local query execution](weaveql-query-execution.md). The curve
 parameters and horizontal control below are proposals for prototyping.
-All textual queries illustrate intended semantics.
+See the [textual language](weaveql-language.md) for executable syntax.
 
 ## Moving through a history of unknown size
 
@@ -128,7 +128,7 @@ For example, after jumping from a failure to a different process, Back
 should put the original failure at its former on-screen position. The
 client keeps enough state to restore the view even after cache eviction.
 
-- The database history, primary query, original `$NOW` and fixed UTC offset in minutes.
+- The database history, primary query, original `$NOW`, bound inputs and fixed UTC offset in minutes.
 - The original historical ingestion watermark and relevant retrieval position.
 - The selected event's original identity and its offset within the viewport.
 - The relevant navigation filter state, including the condition used for the jump.

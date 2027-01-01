@@ -1,5 +1,6 @@
 // File: tests/query/test_execution.cpp
 // SPDX-License-Identifier: GPL-3.0-only
+#include "../../src/query/text.hpp"
 #include "../../src/query/sqliteexecutor.hpp"
 #include "../../src/query/sqlitelayout.hpp"
 #include "../../src/daemon/sqlitedatabase.hpp"
@@ -109,7 +110,7 @@ namespace logweaver::impl::query {
                 const auto key = std::to_string(id);
                 write("BEGIN IMMEDIATE; INSERT INTO events VALUES (X'01020304050607081112131415161718'," +
                       key + ",4294967295,3,47,38,2," + std::to_string(occurrence) +
-                      ",'host','app',23,42," + std::to_string(severity) + ",'tag','msg','raw',X'0001FF'," +
+                      ",'host','app',23,42," + std::to_string(severity) + ",'tag','msg','raw',X'0001FF',NULL," +
                       key + "); UPDATE database_state SET last_ingestion_id=" + key + "; COMMIT;");
             }
 
@@ -575,7 +576,7 @@ namespace logweaver::impl::query {
             ASSERT_FALSE(original.empty());
             expect_error(Error::incompatible_schema, [&] { (void)reader(); });
             EXPECT_EQ(bytes(), original);
-            write("PRAGMA user_version=3; DROP INDEX events_ingestion_id");
+            write("PRAGMA user_version=4; DROP INDEX events_ingestion_id");
             expect_error(Error::incompatible_schema, [&] { (void)reader(); });
         }
 
@@ -1248,6 +1249,337 @@ namespace logweaver::impl::query {
             reject(Code::timestamp_out_of_range, {{32767,12,31}, t});
             reject(Code::timestamp_out_of_range, {{1677,9,21}, TimeOfDay::hms(0,12,43,145224191), 0});
             reject(Code::timestamp_out_of_range, {{2262,4,11}, TimeOfDay::hms(23,47,16,854775808)}, 0);
+        }
+
+        TEST_F(WeaveQLExecution, W4_E_ImmutableParameters)
+        {
+            using enum ScalarType;
+            using Code = SemanticErrorCode;
+            const Program input{.query = {op(logical_and,
+                op(greater_equal, NamedField{"TiMe"}, op(subtract, Variable{"nOw"}, Variable{"period"})),
+                op(equal, Field::hostname, Variable{"host"}),
+                op(greater_equal, Field::severity, NamedConstant{"InFO"}),
+                op(is_null, Variable{"optional"}),
+                op(in, op(tuple, Field::counter, Field::pid), Variable{"keys"}))}};
+            const ParameterDeclarations declarations{{"Period",{duration}}, {"HOST",{text}},
+                {"optional",{integer,true}}, {"keys",list_of({TupleType{{{integer},{integer}}}})}};
+            const auto plan = SemanticAnalyzer::analyze(input, declarations);
+            ParameterValues data{{"period",Value{Duration{day_ns}}}, {"Host",Value{"host"}}, {"optional",Value{nullptr}},
+                {"keys",op(list, op(tuple,Value{1},Value{23}), op(tuple,Value{2},Value{23}))}};
+            const auto values = bind_parameters(plan, data);
+            EXPECT_EQ(values->at(2).type, (ResultType{integer,true}));
+            append(1);
+            append(2);
+            auto db = reader({1});
+            auto chunk = pull(db, plan, InitialRequest{2, Direction::ascending, 60, values});
+            EXPECT_EQ(ids(chunk), Ids{1});
+            data[1].expression = Value{"host' OR 1=1 --"};
+            EXPECT_TRUE(pull(db, plan, InitialRequest{2, Direction::ascending, 60, bind_parameters(plan,data)}).events.empty());
+            EXPECT_EQ(ids(pull(db, plan, chunk.next.value())), Ids{2});
+            EXPECT_EQ(chunk.next->origin.parameters, values);
+            expect_error(Error::generation, [&] { (void)db.execute(plan, InitialRequest{2}); });
+            idle(db);
+            const auto reject = [&](Code expected, auto action) {
+                try {
+                    action();
+                    FAIL() << "Expected parameter error";
+                } catch (const SemanticError& e) {
+                    EXPECT_EQ(e.code, expected) << e.what();
+                }
+            };
+            reject(Code::reserved_binding, [&] { (void)SemanticAnalyzer::analyze(input, {{"now",{text}}}); });
+            reject(Code::duplicate_parameter, [&] { (void)SemanticAnalyzer::analyze(input, {{"a",{text}},{"A",{text}}}); });
+            reject(Code::parameter_conflict, [&] {
+                (void)SemanticAnalyzer::analyze({.bindings={{"a",Value{0}}},.query={since()}}, {{"A",{text}}});
+            });
+            reject(Code::missing_parameter, [&] { (void)bind_parameters(plan, {}); });
+            data.push_back({"extra",Value{1}});
+            reject(Code::unexpected_parameter, [&] { (void)bind_parameters(plan, data); });
+            data.back().name = "HOST";
+            reject(Code::duplicate_parameter, [&] { (void)bind_parameters(plan, data); });
+            data.pop_back();
+            data[1].expression = Value{nullptr};
+            reject(Code::invalid_null, [&] { (void)bind_parameters(plan, data); });
+            data[1].expression = Field::hostname;
+            reject(Code::parameter_type, [&] { (void)bind_parameters(plan, data); });
+        }
+
+        TEST_F(WeaveQLExecution, W4_I_TextEntryPoints)
+        {
+            append(1);
+            auto db = reader();
+            EXPECT_EQ(ids(execute_text(db, "time >= $now - 1d AND pid = $p", {4},
+                                       {{"p",{ScalarType::integer}}}, {{"P",Value{23}}})), Ids{1});
+            const auto search = analyze_navigation("time >= $now - 1d", "pid = 23");
+            EXPECT_EQ(ids(pull(db, search, InitialRequest{4})), Ids{1});
+            try {
+                (void)execute_text(db, "time >= $now AND pid IN FIRST([{}.pid])", {4});
+                FAIL();
+            } catch (const ExecutionError& e) {
+                EXPECT_GT(e.span.begin, 0u);
+                EXPECT_EQ(e.span.line, 1u);
+            }
+        }
+
+        TEST_F(CalendarExecution, OFFSET_E_F_I_AbsoluteAndSourceCalendars)
+        {
+            const auto instant = utc(2026,12,31,23,30) + 987654321;
+            time = {instant};
+            for (int i = 1; i <= 5; ++i)
+                append(i, instant);
+            write("UPDATE events SET utc_offset_minutes = CASE counter WHEN 1 THEN 120 WHEN 2 THEN -300 "
+                  "WHEN 3 THEN 0 WHEN 4 THEN 345 END");
+            auto db = reader();
+            auto match = [&](std::string fragment, int offset = 60) {
+                return ids(execute_text(db, "time >= $now - 1d AND " + fragment,
+                                        {20, Direction::ascending, offset}));
+            };
+            const Ids all_ids{1,2,3,4,5};
+            for (int minutes : {60,-120}) {
+                EXPECT_EQ(match("time = $now", minutes), all_ids);
+                EXPECT_EQ(match("local_time = time AND local_time - time = 0ns", minutes), (Ids{1,2,3,4}));
+                EXPECT_EQ(match("local_time.date = @2027-01-01", minutes), (Ids{1,4}));
+                EXPECT_EQ(match("@2026-12-31 = local_time", minutes), (Ids{2,3}));
+                EXPECT_EQ(match("@2026-12-31 <= local_time < @2027-01-01", minutes), (Ids{2,3}));
+                EXPECT_EQ(match("local_time.tod = @05:15:00.987654321", minutes), Ids{4});
+                EXPECT_EQ(match("@01:30 <= local_time < @02:00", minutes), Ids{1});
+                EXPECT_EQ(match("@06:00 > local_time >= @00:00", minutes), (Ids{1,4}));
+                EXPECT_EQ(match("local_time IN [@01:30:00.987654321]", minutes), Ids{1});
+                EXPECT_EQ(match("(local_time + 1h).date = @2027-01-01", minutes), (Ids{1,3,4}));
+                EXPECT_EQ(match("utc_offset = 120", minutes), Ids{1});
+                EXPECT_EQ(match("utc_offset IS NULL AND local_time IS NULL AND local_time.date IS NULL", minutes), Ids{5});
+                EXPECT_EQ(match("utc_offset = 0", minutes), Ids{3});
+                EXPECT_EQ(match("time.date = @2027-01-01", minutes), minutes == 60 ? all_ids : Ids{});
+                EXPECT_EQ(match("time.tod = @21:30:00.987654321", minutes), minutes == 60 ? Ids{} : all_ids);
+            }
+            EXPECT_THROW((void)analyze_text("local_time.date = @2027-01-01"), SemanticError);
+            EXPECT_THROW((void)analyze_text("local_time >= $now - 1d"), SemanticError);
+            EXPECT_THROW((void)analyze_text("time >= local_time"), SemanticError);
+            EXPECT_EQ(db.get_event(1).utc_offset_minutes, 120);
+            EXPECT_EQ(db.get_event(2).utc_offset_minutes, -300);
+            EXPECT_EQ(db.get_event(3).utc_offset_minutes, 0);
+            EXPECT_FALSE(db.get_event(5).utc_offset_minutes);
+            EXPECT_EQ(db.get_event(5).time, Timestamp{instant});
+        }
+
+        TEST_F(CalendarExecution, OFFSET_E_G_LeapDayAndRepeatedHour)
+        {
+            append(1, utc(2024,3,1) - 1);
+            append(2, utc(2024,2,29,23,30));
+            append(3, utc(2026,11,1,5,30));
+            append(4, utc(2026,11,1,6,30));
+            write("UPDATE events SET utc_offset_minutes=CASE counter WHEN 1 THEN 0 WHEN 2 THEN 30 "
+                  "WHEN 3 THEN -240 ELSE -300 END");
+            auto db = reader();
+            auto match = [&](std::string fragment) {
+                return ids(execute_text(db, "time >= @2024-01-01 AND " + fragment, {10}));
+            };
+            EXPECT_EQ(match("local_time = @2024-02-29 AND local_time.tod = @23:59:59.999999999"), Ids{1});
+            EXPECT_EQ(match("local_time.date = @2024-03-01 AND local_time = @00:00"), Ids{2});
+            EXPECT_EQ(match("local_time.tod = @01:30"), (Ids{3,4}));
+            EXPECT_EQ(match("time = @05:30"), Ids{3});
+            EXPECT_EQ(match("time = @06:30"), Ids{4});
+            EXPECT_EQ(match("local_time - FIRST({counter = 3}).local_time = 1h"), Ids{4});
+        }
+
+        TEST_F(CalendarExecution, OFFSET_H_NestedSourceContexts)
+        {
+            time = {utc(2026,12,1,23,30)};
+            for (int i = 1; i <= 3; ++i)
+                append(i, utc(2026,12,1,23,30));
+            write("UPDATE events SET utc_offset_minutes = CASE counter WHEN 1 THEN 120 WHEN 2 THEN -300 END");
+            auto db = reader();
+            auto match = [&](std::string fragment) {
+                return ids(execute_text(db, "LET $e = {utc_offset IS NOT NULL ORDER BY counter}; "
+                                        "time >= $now - 7d AND " + fragment, {10,Direction::ascending,-420}));
+            };
+            const Ids both{1,2,3};
+            EXPECT_EQ(match("FIRST($e).local_time.date = @2026-12-02"), both);
+            EXPECT_EQ(match("LAST($e.local_time).date = @2026-12-01"), both);
+            EXPECT_EQ(match("FIRST($e.local_time) = @01:30"), both);
+            EXPECT_EQ(match("FIRST($e.local_time.date) = @2026-12-02"), both);
+            EXPECT_EQ(match("LAST($e).local_time.tod = @18:30"), both);
+            EXPECT_EQ(match("SINGLE({counter=1}.local_time).tod = @01:30"), both);
+            EXPECT_EQ(match("FIRST([local_time, time]).date = @2026-12-02"), Ids{1});
+            EXPECT_EQ(match("MIN([local_time]).date = @2026-12-02"), Ids{1});
+            EXPECT_EQ(match("@01:30 IN $e.local_time"), both);
+            EXPECT_EQ(match("(counter, local_time) IN $e.(counter, local_time)"), (Ids{1,2}));
+            EXPECT_EQ(match("counter IN {local_time.date = @2026-12-02}.counter"), Ids{1});
+            EXPECT_EQ(match("@01:00 <= FIRST($e).local_time < @02:00"), both);
+            EXPECT_EQ(ids(execute_text(db, "LET $stamp = FIRST({}).local_time; "
+                                        "time >= $now - 1d AND $stamp.tod = @01:30", {10})), both);
+        }
+
+        TEST_F(CalendarExecution, W4_J_OFFSET_H_StableTextRequests)
+        {
+            const auto base = utc(2026,12,1,23,15);
+            time = {base + hour};
+            using enum ScalarType;
+            const auto search = analyze_navigation(
+                "time >= $NOW - $period AND time < $NOW AND hostname = $host AND time.date = @2026-12-02",
+                "local_time < @02:00 AND utc_offset = $zone",
+                {{"period",{duration}}, {"host",{text}}, {"zone",{integer}}});
+            const auto& plan = search.program();
+            ParameterValues inputs{{"period",Value{Duration{hour}}},{"host",Value{"host"}},{"zone",Value{120}}};
+            const auto add_event = [&](int id) {
+                append(id, base + id);
+                write("UPDATE events SET utc_offset_minutes=CASE WHEN counter=2 THEN 0 ELSE 120 END");
+            };
+            for (int i = 1; i <= 4; ++i)
+                add_event(i);
+            write("UPDATE events SET message=printf('%04096d',1) WHERE counter=1");
+            auto db = reader({1,512,2});
+            const auto head = pull(db, plan, InitialRequest{2,Direction::ascending,60,bind_parameters(plan,inputs)});
+            const auto origin = head.start.origin;
+            ASSERT_EQ(ids(head), Ids{1});
+            EXPECT_GT(head.bytes, 512u);
+            EXPECT_EQ(head.events[0].utc_offset_minutes, 120);
+            EXPECT_EQ(head.events[0].attachment.size, 3u);
+            EXPECT_EQ(db.get_event(1), head.events[0]);
+            EXPECT_EQ(db.read_attachment({1,0,3}).data, (Binary{std::byte{0}, std::byte{1}}));
+            EXPECT_EQ(head.status, more_in_page);
+            inputs.clear();
+            time = {base + 3 * day_ns};
+            const auto second = pull(db, plan, head.next.value());
+            EXPECT_EQ(ids(second), Ids{2});
+            EXPECT_EQ(second.status, more_pages);
+            EXPECT_EQ(ids(pull(db, plan, head.next.value())), Ids{2});
+            EXPECT_EQ(ids(pull(db, plan, second.next.value())), Ids{3});
+            EXPECT_EQ(ids(pull(db, search, HistoryRequest{origin,1,1})), Ids{3});
+            EXPECT_EQ(ids(pull(db, search, HistoryRequest{origin,1,3,desc})), Ids{1});
+            write("DELETE FROM events WHERE ingestion_id=3");
+            EXPECT_EQ(ids(pull(db, plan, second.next.value())), Ids{4});
+            add_event(5);
+            add_event(6);
+            const auto next = pull(db, search, IncrementRequest{origin,2,4});
+            EXPECT_EQ(ids(next), Ids{5});
+            EXPECT_FALSE(next.completed_through());
+            add_event(7);
+            const auto tail = pull(db, search, next.next.value());
+            EXPECT_EQ(ids(tail), Ids{6});
+            EXPECT_EQ(tail.completed_through(), 6);
+            EXPECT_EQ(tail.start.origin.clock.utc_offset_minutes, 60);
+            EXPECT_EQ(tail.start.origin.clock.now, Timestamp{base+hour});
+            EXPECT_EQ(tail.start.origin.parameters, origin.parameters);
+            EXPECT_EQ(ids(pull(db, search, IncrementRequest{origin,2,6})), Ids{7});
+            EXPECT_TRUE(pull(db, search, IncrementRequest{origin,2,7}).events.empty());
+            EXPECT_EQ(samples, 1);
+        }
+
+        TEST_F(CalendarExecution, W4_J_AllTutorialPrograms)
+        {
+            time = {utc(2026,12,1,10)};
+            append(1, utc(2026,12,1,9), 4);
+            append(2, utc(2026,12,1,9,30), 2);
+            append(3, utc(2026,12,1,10), 6);
+            append(4, utc(2026,11,30,23,30), 3);
+            append(5, utc(2026,12,1,0,15)+1, 1);
+            write(R"(UPDATE events SET
+                hostname=CASE counter WHEN 5 THEN 'server03' WHEN 1 THEN 'server01' WHEN 3 THEN 'server01' ELSE 'server02' END,
+                pid=CASE counter WHEN 5 THEN 25 WHEN 1 THEN 23 WHEN 3 THEN 23 ELSE 24 END,
+                process=CASE counter WHEN 4 THEN 'Collector' ELSE 'app' END,
+                message=CASE counter WHEN 1 THEN 'Timeout connecting' WHEN 2 THEN 'Retry'
+                         WHEN 3 THEN 'Disk failure' WHEN 4 THEN 'OK' ELSE 'ok' END,
+                utc_offset_minutes=CASE counter WHEN 1 THEN 120 WHEN 2 THEN -300 WHEN 3 THEN 0 WHEN 4 THEN 120 END)");
+            auto db = reader();
+            const std::vector<Ids> expected{
+                {1,3}, // 1
+                {1,2,3}, // 2
+                {1,3}, // 3
+                {1}, // 4
+                {1,3}, // 5
+                {5}, // 6
+                {1,3}, // 7
+                {1,3}, // 8
+                {1,2,3,4}, // 9
+                {1,4}, // 10
+                {5}, // 11
+                {3}, // 12
+                {1,2,3,4}, // 13
+                {1,2}, // 14
+                {5}, // 15
+                {2,4}, // 16
+                {}, // 17
+                {2}, // 18
+                {1,2,3}, // 19
+                {3}, // 20
+                {3,4}, // 21
+                {1,3,5}, // 22
+                {2,4}, // 23
+                {1,2,3,4,5}, // 24
+                {1,2,3,4,5}, // 25
+                {1,2,3,4,5}, // 26
+                {1,3}, // 27
+                {4}, // 28
+                {5}, // 29
+                {3}, // 30
+                {1,2,3,4,5}, // 31
+                {1,2,3,4,5}, // 32
+                {3}, // 33
+                {1,3}, // 34
+                {2,3}, // 35
+                {1,2,3,4,5}, // 36
+                {1,2,3,4}, // 37
+                {3}, // 38
+            };
+            std::ifstream file_in(fs::path(__FILE__).parent_path().parent_path().parent_path() /
+                                  "docs" / "weaveql-examples.md");
+            ASSERT_TRUE(file_in);
+            std::size_t number{};
+            for (std::string line; std::getline(file_in,line);) {
+                if (line != "```weaveql")
+                    continue;
+                std::string query;
+                while (std::getline(file_in,line) && line != "```")
+                    query += line + "\n";
+                ASSERT_EQ(line, "```");
+                ASSERT_LT(number, expected.size());
+                SCOPED_TRACE(query);
+                ParameterDeclarations types;
+                ParameterValues values;
+                if (number == 4) {
+                    types = {{"period",{ScalarType::duration}},{"host",{ScalarType::text}},{"level",{ScalarType::severity}}};
+                    values = {{"period",Value{Duration{day_ns}}},{"host",Value{"server01"}},{"level",Value{Severity::error}}};
+                }
+                const auto result = execute_text(db, query, {20}, types, values);
+                EXPECT_EQ(ids(result), expected[number]);
+                EXPECT_EQ(result.status, exhausted);
+                if (number == 0) {
+                    const auto plan = SemanticAnalyzer::analyze({.query = {op(logical_and,
+                        op(greater_equal, Field::time, op(subtract, Variable{"NOW"}, Value{Duration{hour}})),
+                        op(greater_equal, Field::severity, Value{Severity::error}))}});
+                    EXPECT_EQ(pull(db,plan,InitialRequest{20}).events, result.events);
+                }
+                ++number;
+            }
+            EXPECT_EQ(number, expected.size());
+        }
+
+        TEST_F(CalendarExecution, W4_E_AllScalarBindings)
+        {
+            using enum ScalarType;
+            const ParameterDeclarations types{
+                {"active",{boolean}}, {"n",{integer}}, {"ratio",{real}}, {"name",{text}},
+                {"data",{binary}}, {"id",{uuid}}, {"start",{timestamp}}, {"span",{duration}},
+                {"day",{date}}, {"clock",{time_of_day}}, {"level",{severity}}, {"optional",{integer,true}}};
+            const auto plan = analyze_text(
+                "time >= $start AND $active AND pid = $n AND $ratio > 0.1 AND hostname = $name "
+                "AND blob = $data AND storage_id = $id AND time - $start < $span AND time.date = $day "
+                "AND time = $clock AND severity >= $level AND ($optional = pid) IS NULL", types);
+            append(1, utc(2026,12,1,10));
+            ParameterValues values{
+                {"active",Value{true}}, {"n",Value{23}}, {"ratio",Value{0.5}}, {"name",Value{"host"}},
+                {"data",Value{Binary{std::byte{0},std::byte{1},std::byte{255}}}},
+                {"id",Value{Uuid{0x0102030405060708,0x1112131415161718}}},
+                {"start",Value{Timestamp{utc(2026,12,1)}}}, {"span",Value{Duration{day_ns}}},
+                {"day",Value{Date{2026,12,1}}}, {"clock",Value{TimeOfDay::hms(10,0)}},
+                {"level",Value{Severity::info}}, {"optional",Value{nullptr}}};
+            auto db = reader();
+            InitialRequest request{10};
+            request.parameters = bind_parameters(plan, values);
+            EXPECT_EQ(ids(pull(db, plan, request)), Ids{1});
+            values[8].expression = Value{Date{2026,2,29}};
+            EXPECT_THROW((void)bind_parameters(plan,values), SemanticError);
         }
 
     } // namespace

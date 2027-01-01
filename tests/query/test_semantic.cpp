@@ -483,8 +483,8 @@ namespace logweaver::impl::query {
                 {"end", op(add, Variable{"latest"}, Value{Duration{1}})},
                 {"latest", op(max, field_of(Variable{"q"}, Field::time))},
                 {"q", subquery({})},
-                {"start", op(subtract, Variable{"now"}, Value{Duration{10}})},
-                {"now", Variable{"NOW"}}
+                {"start", op(subtract, Variable{"sample"}, Value{Duration{10}})},
+                {"sample", Variable{"NOW"}}
             }, .query = {ComparisonChain{{Variable{"start"}, Field::time, Variable{"end"}}, {less_equal, less}}}};
             const auto result = SemanticAnalyzer::analyze(input);
             for (std::size_t i = 0; i < 5; ++i)

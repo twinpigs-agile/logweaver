@@ -126,8 +126,8 @@ namespace logweaver::impl {
 
         bool fits(std::size_t size, std::uint64_t count) noexcept
         {
-            return count && size >= 2 * fixed_size &&
-                   count <= (size - 2 * fixed_size) /
+            return count && size >= overhead(0) &&
+                   count <= (size - overhead(0)) /
                        (2 * descriptor_size + RingBuffer::minimum_size);
         }
 
@@ -226,7 +226,7 @@ namespace logweaver::impl {
 
                 if (!decode(bytes.subspan(index * descriptor_size), item) ||
                     item.offset != offset || item.size < RingBuffer::minimum_size ||
-                    item.size > memory.size() - data_offset(config.count) - offset)
+                    item.size > memory.size() - trailer_size(config.count) - offset)
                     return false;
 
                 offset += item.size;
@@ -252,8 +252,8 @@ namespace logweaver::impl {
             if (!decode(table(memory, config.count, 0).subspan(start), first) ||
                 !decode(table(memory, config.count, 1).subspan(start), second) ||
                 first != second || first.offset < data_offset(config.count) ||
-                first.offset > memory.size() - data_offset(config.count) || first.size < RingBuffer::minimum_size ||
-                first.size > memory.size() - data_offset(config.count) - first.offset)
+                first.offset > memory.size() - trailer_size(config.count) || first.size < RingBuffer::minimum_size ||
+                first.size > memory.size() - trailer_size(config.count) - first.offset)
                 return {};
 
             return memory.subspan(first.offset, first.size);
@@ -369,7 +369,7 @@ namespace logweaver::impl {
         if (!fits(limit, sizes.size()))
             return std::nullopt;
 
-        auto total = 2 * data_offset(sizes.size());
+        auto total = overhead(sizes.size());
 
         for (auto size : sizes) {
             if (size < RingBuffer::minimum_size || size > limit - total)
@@ -412,6 +412,7 @@ namespace logweaver::impl {
         const auto config = make_config(buffer_.size(), sizes, generation + 1, mapping);
         configure(buffer_, sizes, config);
         reserve(buffer_, 0);
+        publish(schedule_bytes(buffer_), ScheduleFrame{});
 
         auto offset = data_offset(sizes.size());
 
@@ -431,6 +432,21 @@ namespace logweaver::impl {
         return RingError::none;
     }
 
+
+    platform::OffsetSchedule RingBuffers::offsets() const noexcept
+    {
+        ScheduleFrame frame;
+        if (buffer_.size() < overhead(0) || !decode(schedule_bytes(buffer_), frame) || !frame.valid())
+            return {};
+        return frame;
+    }
+
+    void RingBuffers::publish_offsets(const platform::OffsetSchedule& schedule) noexcept
+    {
+        Config config;
+        if (configuration(buffer_, config) == RingError::none)
+            publish(schedule_bytes(buffer_), ScheduleFrame{schedule});
+    }
 
     std::optional<SeverityMapping> RingBuffers::severity_mapping() const noexcept
     {
@@ -570,13 +586,22 @@ namespace logweaver::impl {
     {
         if (entry.severity == Severity::system)
             return {.error = RingError::invalid_entry};
-        return write_impl(std::nullopt, entry, &entry.time_base);
+        return write_impl(std::nullopt, entry, &entry);
     }
 
+
+    std::int16_t RingBuffers::offset_at(const LogEntry& entry) const noexcept
+    {
+        if (entry.monotonic_ns > maximum - entry.time_base)
+            return platform::unknown_offset;
+        return offsets().at(entry.time_base + entry.monotonic_ns);
+    }
 
     WriteResult RingBuffers::write_system(LogEntry entry, bool allow_eviction) noexcept
     {
         entry.severity = Severity::system;
+        if (entry.utc_offset_minutes == platform::unknown_offset)
+            entry.utc_offset_minutes = offset_at(entry);
         return write_impl(std::nullopt, entry, nullptr, allow_eviction);
     }
 
@@ -588,7 +613,7 @@ namespace logweaver::impl {
 
 
     WriteResult RingBuffers::write_impl(std::optional<std::size_t> requested, const LogEntry& entry,
-                                        timestamp_t* current_base, bool allow_eviction) noexcept
+                                        LogEntry* current_entry, bool allow_eviction) noexcept
     {
         if (!valid_severity(entry.severity))
             return {.error = RingError::invalid_entry};
@@ -618,11 +643,13 @@ namespace logweaver::impl {
             return {.error = RingError::counter_overflow};
 
         for (auto field : entry.fields())
-            if (overlaps(buffer_.first(fixed_size), field) || overlaps(buffer_.last(fixed_size), field))
+            if (overlaps(buffer_.first(fixed_size + schedule_size), field) || overlaps(buffer_.last(fixed_size), field))
                 return {.error = RingError::overlapping_source};
 
-        if (current_base)
-            *current_base = info.time_base;
+        if (current_entry) {
+            current_entry->time_base = info.time_base;
+            current_entry->utc_offset_minutes = offset_at(entry);
+        }
         return RingBuffer{memory}.write_impl(entry, *current + 1, buffer_, allow_eviction);
     }
 

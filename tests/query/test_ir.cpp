@@ -62,7 +62,8 @@ namespace logweaver::impl::query {
             constexpr std::array fields{
                 Field::storage_id, Field::counter, Field::record_crc, Field::ring, Field::received_ns,
                 Field::time_base, Field::monotonic_ns, Field::time, Field::hostname, Field::process,
-                Field::pid, Field::tid, Field::severity, Field::tag, Field::message, Field::format, Field::blob
+                Field::pid, Field::tid, Field::severity, Field::tag, Field::message, Field::format, Field::blob,
+                Field::utc_offset, Field::local_time
             };
             std::set<Field> seen;
             for (const auto field : fields) {

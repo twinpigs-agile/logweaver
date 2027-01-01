@@ -1,5 +1,6 @@
 // File: tests/query/test_sql.cpp
 // SPDX-License-Identifier: GPL-3.0-only
+#include "../../src/query/parser.hpp"
 #include "../../src/query/sqlitegenerator.hpp"
 #include "../../src/query/sqlitefunctions.hpp"
 #include "../../src/query/sqlitelayout.hpp"
@@ -85,7 +86,7 @@ namespace logweaver::impl::query {
                            h, 'app', p, i+10, i-1, CASE WHEN i%2=1 THEN 'odd' ELSE 'even' END,
                            CASE WHEN i=1 THEN CAST(X'4100CEB25F25' AS TEXT)
                                 WHEN i=2 THEN 'it''s (fine)?' ELSE '' END,
-                           'raw', CASE WHEN i=1 THEN X'0001FF' ELSE X'' END, i
+                           'raw', CASE WHEN i=1 THEN X'0001FF' ELSE X'' END, NULL, i
                     FROM samples;
                     UPDATE database_state SET last_ingestion_id=8;
                 )");
@@ -97,7 +98,7 @@ namespace logweaver::impl::query {
                 const auto t = std::to_string(time);
                 daemon::Sql(file).exec(("INSERT INTO events SELECT storage_id, " + i + ", record_crc, ring, " +
                     t + ", " + t + ", 0, " + t + ", hostname, process, pid, tid, severity, tag, message,"
-                    " format, blob, " + i + " FROM events WHERE ingestion_id=1;"
+                    " format, blob, utc_offset_minutes, " + i + " FROM events WHERE ingestion_id=1;"
                     " UPDATE database_state SET last_ingestion_id=" + i).c_str());
             }
 
@@ -1266,6 +1267,108 @@ namespace logweaver::impl::query {
             EXPECT_EQ(prefix.find("message"), prefix.npos);
             EXPECT_EQ(prefix.find("blob"), prefix.npos);
             EXPECT_EQ(nested.sql.find("lw_date"), nested.sql.npos);
+        }
+
+        TEST_F(WeaveQLSql, W4_D_PrecedenceAndBitOperations)
+        {
+            seed();
+            // Truth and its negation must examine the same event.
+            daemon::Sql(file).exec("DELETE FROM events WHERE ingestion_id > 1");
+            for (auto text : {"NOT false AND true OR false", "true OR false AND false",
+                "+2 + 3 * 4 = 14", "-(3+4) = -7", "17 % 5 = 2", "3 / 2 = 1.5",
+                "1 << 2 + 1 = 8", "(-1 << 63) = -9223372036854775808", "-4 >> 1 = -2",
+                "0b101 ^ 3 = 6", "~0 = -1", "1 | 2 & 2 = 2", "(record_crc & 0xFF) = 201",
+                "('ab' || 'cd') <> 'ad'", "1 != 2", "1 < pid+1 <= 2", "3 > pid >= 1",
+                "9007199254740993 > 9007199254740992.0", "0x7FFF_FFFF_FFFF_FFFF > 0",
+                "NOT (1 = 2)", "NULL IS NULL", "1 IS NOT NULL"})
+                truth(parse_expression(text),true);
+            for (auto text : {"(1 << -1) = 0","(1 >> 64) = 0","(1 ^ NULL) = 0","~NULL = 0",
+                              "(9223372036854775807 + 1) = 0"})
+                truth(parse_expression(text),{});
+        }
+
+        TEST_F(WeaveQLSql, W4_F_TuplesAndCandidateLists)
+        {
+            seed();
+            // Truth and its negation must examine the same event.
+            daemon::Sql(file).exec("DELETE FROM events WHERE ingestion_id > 1");
+            for (auto text : {"() = ()", "(pid,) IN ((1,), (2,))", "pid IN (1)", "pid IN [1, 2]",
+                "(hostname,pid) IN (('a',1),('b',2))", "(pid,(tid,hostname)) IN [(1,(11,'a'))]",
+                "(hostname,pid) IN {pid=1}.(hostname,pid)", "pid IN {hostname='a'}.pid",
+                "pid NOT IN []"})
+                truth(parse_expression(text), true);
+            truth(parse_expression("pid IN (2,NULL)"), {});
+            truth(parse_expression("(pid,tid) IN [(1,NULL)]"), {});
+            truth(parse_expression("(pid,tid) IN [(2,NULL)]"), false);
+        }
+
+        TEST_F(WeaveQLSql, W4_G_SubqueryAndReductions)
+        {
+            seed();
+            for (auto text : {"COUNT({}) = 8", "EXISTS({LIMIT 1})", "COUNT({ORDER BY pid LIMIT 3}) = 3",
+                "FIRST({ORDER BY hostname ASC, time DESC}).counter = 107",
+                "LAST({LIMIT 3}).message = ''", "SINGLE({pid=3}).counter=106",
+                "COUNT({pid IN {pid=1}.pid}) = 4", "MIN({}.time) = @1970-01-01T00:00:00.000000010Z",
+                "MAX({}.pid)=3", "SUM([1,2,3])=6", "AVG([1,2])=1.5", "LENGTH([1,2])=2",
+                "FIRST({}).time.date = @1970-01-01", "FIRST({}.time.tod) = @00:00:00.000000040"})
+                truth(parse_expression(text), true);
+            EXPECT_THROW((void)SemanticAnalyzer::analyze(parse_program(
+                "time >= $NOW AND (hostname,pid) IN ({}.hostname,{}.pid)")), SemanticError);
+        }
+
+        TEST_F(WeaveQLSql, W4_H_LocalNoCase)
+        {
+            seed();
+            for (auto s : {"'Server' = 'SERVER' NOCASE", "'Server' != 'SERVER'",
+                "'a' < 'B' < 'c' NOCASE", "'TIMEout' LIKE '%time_ut' NOCASE",
+                "'TIMEout' NOT LIKE '%time_ut'", "'Connection' CONTAINS 'nNE' NOCASE",
+                "'Error:disk' STARTS WITH 'ERROR' NOCASE", "'x.CPP' ENDS WITH '.cpp' NOCASE",
+                "'a' NOT CONTAINS 'B' NOCASE", "'a' NOT STARTS WITH 'z' NOCASE",
+                "'a' NOT ENDS WITH 'b' NOCASE", "'a' IN ('B','A') nocase",
+                "'a' NOT IN ['B','C'] NOCASE", "'A' = 'a' NOCASE AND 'A' <> 'a'",
+                "('A',(1, 'B')) IN [('a',(1,'b'))] NOCASE", "('A',1) IN {}.(hostname,pid) NOCASE",
+                "('A',9007199254740993) <> ('a',9007199254740992.0) NOCASE",
+                "E'A\\u0000B' = E'a\\u0000b' NOCASE", "E'A\\u0000B' <> E'a\\u0000c' NOCASE",
+                "E'\\u00C9' <> E'\\u00E9' NOCASE", "E'\\u03B2' LIKE '_'",
+                "SUBSTRING(E'a\\u03B2c',2,1) = E'\\u03B2'"}) {
+                SCOPED_TRACE(s);
+                truth(parse_expression(s),true);
+            }
+            for (auto s : {"'abc' NOT LIKE 'A%' NOCASE","'a' NOT CONTAINS 'A' NOCASE",
+                           "'a' NOT STARTS WITH 'A' NOCASE","'a' NOT ENDS WITH 'A' NOCASE"})
+                truth(parse_expression(s), false);
+            for (auto s : {"NULL = 'a' NOCASE","NULL NOT LIKE 's' NOCASE",
+                           "'abc' IN ('ABCX', NULL) NOCASE", "('a',1) IN (('A',NULL)) NOCASE"})
+                truth(parse_expression(s),{});
+            for (auto s : {"pid=3 NOCASE","severity IN [@INFO] NOCASE","1 < 2 < 3 NOCASE"})
+                EXPECT_THROW((void)SemanticAnalyzer::analyze(parse_program(std::string("time >= $NOW AND ") + s)),
+                             SemanticError);
+        }
+
+        TEST_F(WeaveQLSql, W4_K_ElapsedAndSourceSql)
+        {
+            seed();
+            const auto plan = SemanticAnalyzer::analyze(parse_program(
+                "time >= $NOW - 1h AND severity >= @error"));
+            const auto query = generator.generate(plan, QueryContext{Timestamp{50}}, history());
+            EXPECT_EQ(run(query), (Ids{5,6,7,8}));
+            EXPECT_EQ(query, compile(op(logical_and, op(greater_equal, Field::time,
+                op(subtract, Variable{"NOW"}, span_of(3600000000000LL))), op(greater_equal, Field::severity,
+                Value{Severity::error}))));
+            RecordProperty("elapsed",query.sql);
+            const auto local = generator.generate(SemanticAnalyzer::analyze(parse_program(
+                "time >= $NOW - 1d AND @09:00 <= local_time < @18:00")), QueryContext{Timestamp{50}, 60}, history());
+            EXPECT_TRUE(run(local).empty());
+            EXPECT_NE(local.sql.find("lw_tod("), local.sql.npos);
+            EXPECT_NE(local.sql.find("m.utc_offset_minutes"), local.sql.npos);
+            RecordProperty("source",local.sql);
+            const auto nested = generator.generate(SemanticAnalyzer::analyze(parse_program(
+                "time >= $NOW - 1d AND FIRST({}).local_time.date = @2026-12-01")), QueryContext{Timestamp{50}}, history());
+            EXPECT_TRUE(run(nested).empty());
+            const auto ctes = nested.sql.substr(0, nested.sql.find("SELECT m.storage_id"));
+            EXPECT_NE(ctes.find("utc_offset_minutes"), ctes.npos);
+            EXPECT_EQ(ctes.find("blob"), ctes.npos);
+            RecordProperty("nested",nested.sql);
         }
 
     } // namespace

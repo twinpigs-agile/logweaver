@@ -3,6 +3,7 @@
 #pragma once
 
 #include "types.hpp"
+#include "source.hpp"
 #include "../clockmetadata.hpp"
 #include "../severity.hpp"
 
@@ -32,7 +33,8 @@ namespace logweaver::impl::query {
         contains, starts_with, ends_with, like, concat, substring, length, lower, upper, trim,
         abs, round, floor, ceil, sqrt, power,
         count, sum, min, max, avg,
-        first, last, single, extract_date, extract_tod
+        first, last, single, extract_date, extract_tod,
+        positive, bit_and, bit_or, bit_xor, bit_not, shift_left, shift_right
     };
 
     struct Variable {
@@ -51,22 +53,32 @@ namespace logweaver::impl::query {
     // A bare FieldRef refers to the current event. Copies share immutable
     // subqueries and field sources. Operations own their operands by value.
     using Subquery = std::shared_ptr<const Query>;
-    using Expression = std::variant<Value, FieldRef, Variable, NamedConstant, Operation,
-                                    ComparisonChain, Subquery, FieldAccess>;
+    struct Expression;
 
     struct Operation {
         Opcode opcode;
         std::vector<Expression> operands;
+        bool nocase{};
     };
 
     struct FieldAccess {
         std::shared_ptr<const Expression> source;
         FieldRef field;
+        SourceSpan name_span{};
     };
 
     struct ComparisonChain {
         std::vector<Expression> operands;
         std::vector<Opcode> operators; // Ordered comparisons only, checked by analysis.
+        bool nocase{};
+    };
+
+    using ExpressionNode = std::variant<Value, FieldRef, Variable, NamedConstant, Operation,
+                                        ComparisonChain, Subquery, FieldAccess>;
+
+    struct Expression : ExpressionNode {
+        using ExpressionNode::ExpressionNode;
+        SourceSpan span{};
     };
 
     enum class Direction { ascending, descending };
@@ -89,6 +101,7 @@ namespace logweaver::impl::query {
     struct Binding {
         std::string name;
         Expression expression;
+        SourceSpan span{};
     };
 
     struct Program {

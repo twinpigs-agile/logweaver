@@ -10,16 +10,19 @@
 
 namespace logweaver::impl::query::layout {
 
-    // The logical field slots are also the physical positions. Only the
-    // main result substitutes length for content and appends a coordinate.
+    // Stored fields match the first logical slots. The derived local_time
+    // uses time and utc_offset. Delivery substitutes size for content and
+    // appends a private ingestion coordinate after the stored fields.
     inline constexpr std::array columns{
         "storage_id", "counter", "record_crc", "ring", "received_ns", "time_base", "monotonic_ns",
-        "utc_ns", "hostname", "process", "pid", "tid", "severity", "tag", "message", "format", "blob"
+        "utc_ns", "hostname", "process", "pid", "tid", "severity", "tag", "message", "format", "blob",
+        "utc_offset_minutes"
     };
     constexpr int slot(Field field) { return static_cast<int>(field); }
     inline constexpr int ingestion = static_cast<int>(columns.size());
     inline constexpr int count = ingestion + 1;
-    static_assert(slot(Field::blob) + 1 == ingestion);
+    static_assert(slot(Field::utc_offset) + 1 == ingestion);
+    static_assert(slot(Field::local_time) == ingestion);
 
     constexpr const char* name(int index)
     {

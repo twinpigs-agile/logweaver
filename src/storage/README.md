@@ -1,6 +1,6 @@
 # Shared local storage
 
-`Storage(path, sizes)` opens or creates a v7 file. Sizes include both ring
+`Storage(path, sizes)` opens or creates a v8 file. Sizes include both ring
 headers. `Storage(path)` only opens an existing file. Opening always validates
 the collection and attempts recovery if needed. A missing or conflicting UUID
 prevents access. A changed OS boot ID updates the clock generation and clears
@@ -46,9 +46,12 @@ Do not reinitialize a live collection through the guard.
 
 The [memory model](../../docs/adr/0003-supported-memory-model.md) applies to
 both 32-bit and 64-bit applications. For n rings, count both copies of the
-fixed headers and n descriptors, plus the sum of all configured ring sizes.
+fixed headers and n descriptors, one 44-byte [offset schedule](../../docs/source-offsets.md)
+and the sum of all configured ring sizes. The schedule follows the leading
+metadata, before its descriptors. A 103-byte record has its source offset
+at byte 101. Minimum ring size is 223 bytes.
 Any slack also counts toward the mapped extent. The full contiguous window
-must fit the v7 unsigned 64-bit size, SIZE_MAX, PTRDIFF_MAX, INT64_MAX and
+must fit the v8 unsigned 64-bit size, SIZE_MAX, PTRDIFF_MAX, INT64_MAX and
 the native file length (POSIX off_t or Windows signed 64-bit). Conventional
 32-bit applications have a ceiling of 2,147,483,647 bytes. Actual allocation
 or mapping can fail sooner. An excessive configuration fails before creation.
@@ -82,11 +85,11 @@ and destination ranges disjoint for non-overlapping copies.
   uses separate vectors for sizes and results. The collector owns its copy
   buffer. Header encoding uses local arrays.
 
-Version 7 uses ascending severity bytes. A version 6 file is rejected without
+Version 8 retains ascending severity bytes and adds signed source minutes. A version 7 file is rejected without
 repair. Drain it with the matching release, stop writers and archive it before
 creating a fresh file. Do not relabel the file. Original checksums cover severity.
 
-## Record links in v7
+## Record links in v8
 
 `RingState::first`, `RingState::last` and `ReadCursor::offset` are absolute byte
 offsets from the start of the ring's data area. A record's `next()` and its
@@ -262,7 +265,7 @@ constructor always uses the supplied path.
 
 ## Deployment
 
-V7 stores fixed-width fields, including 64-bit offsets and counters, on
+V8 stores fixed-width fields, including 64-bit offsets and counters, on
 both application widths. Every participant needs a representable file and
 compatible synchronization. Windows uses a common file-derived mutex name
 and LONG marker. Linux embeds a native pthread mutex, so different ABIs
@@ -280,7 +283,7 @@ establish simultaneous mixed-width coordination.
   directory. Protect the directory from replacement by untrusted accounts.
 - Use one stable filename. Hard links are rejected. Never remove, truncate,
   resize or replace either live file. The lock file is native coordination
-  state and is separate from the portable v7 bytes.
+  state and is separate from the portable v8 bytes.
 - On Linux the volume must support open-file-description locks and shared
   futexes. All clients need a compatible pthread ABI and a consistent boot ID.
   A shared `/dev/shm` or identical absolute mount path is unnecessary.

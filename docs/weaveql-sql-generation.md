@@ -4,7 +4,7 @@
 translates a resolved event selection into a single parameterized retrieval.
 The [W3 executor](weaveql-query-execution.md) runs the statement on a
 read-only connection and owns no logical cursor between calls.
-Textual WeaveQL examples below illustrate future syntax.
+The [text interface](weaveql-language.md) now produces this IR.
 
 ## Compile a page
 
@@ -101,10 +101,14 @@ Check all return codes and keep the statement alive while reading its rows.
 ### Result layout
 
 Positions below are one-based. SQLite column APIs use zero-based indexes.
-The [17 public fields](../openspec/specs/weaveql-types/spec.md) retain W1 order.
+The [19 logical fields](../openspec/specs/weaveql-types/spec.md) append
+utc_offset and derived local_time to the original 17. Timestamp expressions
+carry an optional source minutes expression through reductions, lists,
+tuples and chains. Only calendar projections consume it. Sorting and instant
+comparisons use the unshifted value. The final row needs only the minutes.
 [ADR 0013](adr/0013-pull-based-weaveql-execution.md) updates the physical projection.
 The [shared layout](../src/query/sqlitelayout.hpp) substitutes the INTEGER
-byte length for the last logical field. Predicates and nested queries
+byte length for blob. Predicates and nested queries
 can still use blob. Only a separate attachment range read delivers bytes.
 
 | Positions | Physical columns |
@@ -113,7 +117,8 @@ can still use blob. Only a separate attachment range read delivers bytes.
 | 5–8 | received_ns, time_base, monotonic_ns, utc_ns |
 | 9–12 | hostname, process, pid, tid |
 | 13–17 | severity, tag, message, format, attachment_size |
-| 18 | ingestion_id, separate delivery metadata |
+| 18 | utc_offset_minutes (nullable) |
+| 19 | ingestion_id, separate delivery metadata |
 
 `(storage_id, counter)` identifies the source event. Logical `time` means
 occurrence time in `utc_ns`. The [ingestion coordinate](adr/0007-database-local-event-ingestion-sequence.md)
@@ -129,7 +134,7 @@ reformatted for reading, is
 SELECT m.storage_id, m.counter, m.record_crc, m.ring,
        m.received_ns, m.time_base, m.monotonic_ns, m.utc_ns,
        m.hostname, m.process, m.pid, m.tid, m.severity,
-       m.tag, m.message, m.format, length(m.blob) AS attachment_size, m.ingestion_id
+       m.tag, m.message, m.format, length(m.blob) AS attachment_size, m.utc_offset_minutes, m.ingestion_id
 FROM events AS m
 WHERE m.ingestion_id <= ?1 AND m.utc_ns >= ?2
   AND m.ingestion_id > ?3 AND ((m.utc_ns >= ?2))
@@ -206,10 +211,11 @@ describes how a future caller might use these operations.
   length gives empty text. Omitted length takes the suffix. Blob length
   counts bytes. Use core SQLite ASCII lower/upper and space-only trim.
   No Unicode normalization, localized folding or grapheme processing.
-- Contains, prefix and suffix tests are literal and case-sensitive.
-  Empty needles match non-NULL text. LIKE is case-sensitive, with `%`
+- Contains, prefix and suffix tests are literal and case-sensitive by default.
+  Empty needles match non-NULL text. LIKE defaults to case-sensitive matching, with `%`
   for zero or more characters and `_` for one. There is no escape syntax.
-  Concatenation and text functions propagate NULL.
+  Concatenation and text functions propagate NULL. Postfix NOCASE folds only
+  the participating text leaves through SQLite lower(), including membership.
 
 ### Exact numeric comparisons
 
@@ -256,7 +262,7 @@ column. An absent pair in a pair-valued position occupies three NULLs.
 A present pair of NULLs occupies `(1, NULL, NULL)`. Thus FIRST of
 `[NULL, (NULL, NULL)]` is absent and LAST is present. A containing tuple
 can be present even when one of its own tuple components is absent.
-Events use their 17 non-null schema fields for presence and field access.
+Events use non-null storage_id for presence. The last two logical fields may be NULL.
 
 SQL row equality can still establish a mismatch from a known component.
 For example, `((1, 2), 3) = (NULL, 3)` is unknown and
@@ -319,7 +325,7 @@ properties even when SQLite inlines a CTE or prunes unused columns.
 
 ## SQLite capabilities and errors
 
-Use the project's schema 3 SQLite configuration with STRICT tables
+Use the project's schema 4 SQLite configuration with STRICT tables
 (SQLite 3.37 or later), CTEs, row values and core text functions. No
 optional SQLite math extension is required. The helpers in
 [sqlitefunctions.cpp](../src/query/sqlitefunctions.cpp) propagate NULL.
@@ -335,6 +341,7 @@ and returns TEXT. LIKE takes two TEXT values and returns INTEGER 0 or 1.
 | lw_date, lw_tod | Map a signed UTC nanosecond and a numeric offset to a day number or wall-clock nanoseconds. |
 | lw_integer, lw_real | Inspect an integer result once without lossy conversion, or keep a finite real. Invalid results give NULL. |
 | lw_floor, lw_ceil, lw_sqrt, lw_power | Supply portable real math on builds without optional functions. Invalid domains give NULL. |
+| lw_xor, lw_shift_count | Integer XOR and validation of shift counts 0 through 63. |
 | lw_length, lw_substring, lw_like | Preserve text after embedded NUL and consistent UTF-8 positions and pattern semantics. Return integer, text and Boolean respectively. |
 
 Semantic errors stay in the W1 analyzer. `GenerationError` distinguishes

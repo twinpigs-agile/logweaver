@@ -116,7 +116,8 @@ namespace logweaver::impl {
                 .pid = 300 + counter,
                 .tid = 400 + counter,
                 .hostname = counter % 2 ? "pc1" : "pc2",
-                .process = counter % 2 ? "app" : "svc"
+                .process = counter % 2 ? "app" : "svc",
+                .utc_offset_minutes = static_cast<std::int16_t>(counter % 2 ? 345 : -300)
             };
         };
 
@@ -141,6 +142,7 @@ namespace logweaver::impl {
                     EXPECT_EQ(position->record.counter(), counter);
                     EXPECT_EQ(entry.time_base(), expected.time_base);
                     EXPECT_EQ(entry.monotonic_ns(), expected.monotonic_ns);
+                    EXPECT_EQ(entry.utc_offset_minutes(), expected.utc_offset_minutes);
                     EXPECT_EQ(entry.pid(), expected.pid);
                     EXPECT_EQ(entry.tid(), expected.tid);
                     EXPECT_EQ(entry.hostname(), expected.hostname);

@@ -47,7 +47,7 @@ namespace logweaver::impl::daemon::ddl {
             }
         } else if (sql.starts_with("<=") || sql.starts_with(">=")) {
             size = 2;
-        } else if (std::string_view("(),.=;").find(sql.front()) == sql.npos) {
+        } else if (std::string_view("(),.=;-").find(sql.front()) == sql.npos) {
             return std::nullopt;
         }
 

@@ -16,7 +16,8 @@ namespace logweaver::impl::query {
         undefined_variable, cyclic_binding, invalid_node, invalid_arity, type_mismatch,
         unrelated_collections, invalid_main_predicate, invalid_subquery_predicate,
         invalid_ordering, invalid_aggregate, invalid_chain, mixed_directions, missing_time_lower_bound,
-        invalid_date, invalid_time_of_day, invalid_offset
+        invalid_date, invalid_time_of_day, invalid_offset, duplicate_parameter, parameter_conflict,
+        invalid_parameter, missing_parameter, unexpected_parameter, parameter_type, invalid_null, complexity_limit
     };
 
     struct SemanticError : std::runtime_error {
@@ -25,8 +26,10 @@ namespace logweaver::impl::query {
         std::string name; // Offending field or variable, where applicable.
         std::string binding; // Enclosing binding, if any.
 
+        SourceSpan span{};
+
         SemanticError(SemanticErrorCode code, std::string message,
-                      std::optional<Opcode> opcode = {}, std::string name = {});
+                      std::optional<Opcode> opcode = {}, std::string name = {}, SourceSpan span = {});
     };
 
     struct AnalyzedExpression;
@@ -48,12 +51,14 @@ namespace logweaver::impl::query {
     struct AnalyzedOperation {
         Opcode opcode;
         std::vector<AnalyzedExpression> operands;
+        bool nocase{};
         bool operator==(const AnalyzedOperation&) const = default;
     };
 
     struct AnalyzedComparisonChain {
         std::vector<AnalyzedExpression> operands;
         std::vector<Opcode> operators;
+        bool nocase{};
         bool operator==(const AnalyzedComparisonChain&) const = default;
     };
 
@@ -65,7 +70,11 @@ namespace logweaver::impl::query {
         ResultType type;
         // Present only for collections. Equal IDs identify aligned rows within this program.
         std::optional<std::size_t> source_id{};
-        bool operator==(const AnalyzedExpression&) const = default;
+        SourceSpan span{};
+        bool operator==(const AnalyzedExpression& other) const
+        {
+            return node == other.node && type == other.type && source_id == other.source_id;
+        }
     };
 
     struct AnalyzedOrdering {
@@ -105,10 +114,20 @@ namespace logweaver::impl::query {
         bool depends_on_events{};
     };
 
+    struct ParameterDeclaration {
+        std::string name;
+        ResultType type;
+        SourceSpan first_use{};
+        bool operator==(const ParameterDeclaration& other) const;
+    };
+
+    using ParameterDeclarations = std::vector<ParameterDeclaration>;
+
     struct AnalyzedProgram {
         std::vector<AnalyzedBinding> bindings; // Original declaration order.
         TimeScope time_scope;
         AnalyzedMainQuery query;
+        ParameterDeclarations parameters{};
     };
 
     [[nodiscard]] std::string type_name(const ResultType& type);
@@ -134,14 +153,16 @@ namespace logweaver::impl::query {
 
     class SemanticAnalyzer {
     public:
-        [[nodiscard]] static AnalyzedProgram analyze(const Program& program);
-        [[nodiscard]] static AnalyzedSearch analyze_search(const Program& program, const Expression& navigation);
+        [[nodiscard]] static AnalyzedExpression literal(const Value&);
+        [[nodiscard]] static AnalyzedProgram analyze(const Program& program, const ParameterDeclarations& = {});
+        [[nodiscard]] static AnalyzedSearch analyze_search(const Program&, const Expression&,
+                                                           const ParameterDeclarations& = {});
 
     private:
         enum class State { unresolved, evaluating, resolved };
         using Source = const RecordType*; // No current event in a binding.
 
-        explicit SemanticAnalyzer(const Program& program);
+        SemanticAnalyzer(const Program&, const ParameterDeclarations&);
         AnalyzedMainQuery analyze_main();
         const AnalyzedExpression& resolve(std::size_t index);
         AnalyzedQuery query(const Query& input, std::size_t id);
@@ -159,11 +180,15 @@ namespace logweaver::impl::query {
         TimeScope time_scope(const std::shared_ptr<const AnalyzedExpression>& predicate) const;
 
         const Program& input_;
+        ParameterDeclarations parameters_;
         std::vector<AnalyzedBinding> bindings_;
         std::vector<State> states_;
         std::map<std::string, std::size_t> names_;
         std::map<const Query*, AnalyzedSubquery> queries_;
         std::set<const Expression*> active_;
+        struct Cost { unsigned depth{1}; std::size_t nodes{1}; };
+        std::vector<Cost> costs_;
+        std::vector<Cost> binding_costs_;
     };
 
 } // namespace logweaver::impl::query

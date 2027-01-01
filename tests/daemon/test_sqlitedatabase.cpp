@@ -84,6 +84,44 @@ namespace logweaver::impl::daemon {
     } // namespace
 
 
+    TEST(SQLiteOffset, OFFSET_D_SignedConstraint)
+    {
+        constexpr auto rule = "CHECK (utc_offset_minutes BETWEEN -1439 AND 1439)";
+        EXPECT_TRUE(ddl::same_definition(rule, "check(utc_offset_minutes between - /*min*/ 1439 and 1439);"));
+        EXPECT_FALSE(ddl::same_definition(rule, "check(utc_offset_minutes between 1439 and 1439)"));
+        EXPECT_FALSE(ddl::same_definition(rule, "check(utc_offset_minutes between -1440 and 1439)"));
+    }
+
+
+    TEST_F(SQLiteTest, OFFSET_D_TransactionsAndOriginalSources)
+    {
+        {
+            SQLiteDatabase db(directory);
+            Sql sql(path);
+            sql.exec("CREATE TRIGGER fail BEFORE INSERT ON events WHEN new.counter=2 "
+                     "BEGIN SELECT RAISE(ABORT,'test'); END");
+            const auto data = snapshot({{.utc_offset_minutes = 345}, {.utc_offset_minutes = -300},
+                                        {.utc_offset_minutes = 0}, {}, {.utc_offset_minutes = -1439}});
+            EXPECT_THROW(db.store(id, 0, data), std::runtime_error);
+            EXPECT_EQ(db.last_ingestion_id(), 0);
+            EXPECT_EQ(sql.integer("SELECT count(*) FROM events"), 0);
+            sql.exec("DROP TRIGGER fail");
+            db.store(id, 0, data);
+            db.store(id, 0, data);
+            db.store(Uuid{123,456}, 1, snapshot({{.utc_offset_minutes = 1439}}));
+            EXPECT_EQ(db.last_ingestion_id(), 6);
+            EXPECT_EQ(db.checkpoint(id, 0).counter, 5u);
+        }
+        SQLiteDatabase reopened(directory);
+        Sql sql(path);
+        EXPECT_EQ(sql.scalar("SELECT group_concat(v) FROM (SELECT coalesce(utc_offset_minutes,'?') AS v "
+                             "FROM events ORDER BY ingestion_id)"), "345,-300,0,?,-1439,1439");
+        EXPECT_EQ(sql.integer("SELECT count(*) FROM events WHERE utc_offset_minutes IS NULL"), 1);
+        EXPECT_THROW(sql.exec("UPDATE events SET utc_offset_minutes=1440"), std::runtime_error);
+        EXPECT_THROW(sql.exec("UPDATE events SET utc_offset_minutes=-1440"), std::runtime_error);
+    }
+
+
     TEST_F(SQLiteTest, EmptyDatabaseUsesWal)
     {
         SQLiteDatabase db(directory);
@@ -99,7 +137,7 @@ namespace logweaver::impl::daemon {
                   "checkpoints,database_state,events");
         EXPECT_EQ(db.last_ingestion_id(), 0);
         EXPECT_EQ(sql.integer("SELECT last_ingestion_id FROM database_state WHERE id=1"), 0);
-        EXPECT_EQ(sql.integer("PRAGMA user_version"), 3);
+        EXPECT_EQ(sql.integer("PRAGMA user_version"), 4);
         EXPECT_EQ(sql.scalar("SELECT name FROM pragma_index_info('events_ingestion_id')"), "ingestion_id");
         EXPECT_FALSE(db.event_crc(id, 1));
         EXPECT_EQ(db.maximum_counter(id), 0u);
@@ -349,7 +387,7 @@ namespace logweaver::impl::daemon {
 
     TEST_F(SQLiteTest, UnsupportedAndIncompatibleFilesRemainByteIdentical)
     {
-        for (const int version : {0, 1, 2, 3, 99}) {
+        for (const int version : {0, 1, 2, 3, 4, 99}) {
             SCOPED_TRACE(version);
             const auto folder = root / std::to_string(version);
             const auto file = folder / "logweaver.db";
@@ -469,7 +507,8 @@ namespace logweaver::impl::daemon {
                 "DROP INDEX events_utc_ns; CREATE UNIQUE INDEX events_utc_ns ON events(utc_ns)",
                 "DROP INDEX events_utc_ns; CREATE INDEX events_utc_ns ON events(counter)",
                 "DROP INDEX events_utc_ns; CREATE INDEX events_utc_ns ON events(utc_ns) WHERE utc_ns>0",
-                "PRAGMA user_version=1", "ALTER TABLE events DROP COLUMN process",
+                "PRAGMA user_version=1", "PRAGMA user_version=3", "ALTER TABLE events DROP COLUMN process",
+                "ALTER TABLE events DROP COLUMN utc_offset_minutes",
                 "DROP INDEX events_ingestion_id; CREATE INDEX events_ingestion_id ON events(received_ns)",
                 "DROP INDEX events_ingestion_id; CREATE INDEX events_ingestion_id ON events(ingestion_id)",
                 "DROP INDEX events_ingestion_id; CREATE UNIQUE INDEX events_ingestion_id ON events(counter)",
@@ -541,12 +580,12 @@ namespace logweaver::impl::daemon {
         sql.exec(ddl.c_str());
         sql.exec("CREATE INDEX events_utc_ns ON events(utc_ns);"
                  "CREATE UNIQUE INDEX events_ingestion_id ON events(ingestion_id)");
-        EXPECT_EQ(sql.integer("PRAGMA user_version"), 3);
+        EXPECT_EQ(sql.integer("PRAGMA user_version"), 4);
         EXPECT_THROW((SQLiteDatabase{directory}), DatabaseError);
     }
 
 
-    TEST_F(SQLiteTest, VersionThreeReopensWhileWriterHasUncommittedChanges)
+    TEST_F(SQLiteTest, VersionFourReopensWhileWriterHasUncommittedChanges)
     {
         Checkpoint saved;
         {
@@ -565,7 +604,7 @@ namespace logweaver::impl::daemon {
         EXPECT_EQ(writer.scalar("SELECT group_concat(message) FROM (SELECT message FROM events ORDER BY counter)"),
                   "one,two");
         EXPECT_EQ(writer.integer("SELECT count(*) FROM events WHERE ingestion_id=counter"), 2);
-        EXPECT_EQ(writer.integer("PRAGMA user_version"), 3);
+        EXPECT_EQ(writer.integer("PRAGMA user_version"), 4);
     }
 
 
@@ -664,7 +703,7 @@ namespace logweaver::impl::daemon {
         const auto revision = sql.integer("PRAGMA data_version");
         SQLiteDatabase db(directory);
         EXPECT_EQ(sql.integer("PRAGMA data_version"), revision);
-        EXPECT_EQ(sql.integer("PRAGMA user_version"), 3);
+        EXPECT_EQ(sql.integer("PRAGMA user_version"), 4);
         EXPECT_EQ(sql.scalar(contents), before);
         EXPECT_EQ(sql.integer("SELECT ingestion_id FROM events WHERE counter=9"), 1);
         EXPECT_EQ(db.checkpoint(id, 4), saved);

@@ -112,7 +112,7 @@ namespace logweaver::impl {
 
     TEST(RecordLayoutTest, SerializedSize)
     {
-        EXPECT_EQ(header_size * CHAR_BIT, 808u);
+        EXPECT_EQ(header_size * CHAR_BIT, 824u);
     }
 
 
@@ -135,6 +135,7 @@ namespace logweaver::impl {
         EXPECT_EQ(Layout::offset<&Header::process_size>() * CHAR_BIT, 752u);
         EXPECT_EQ(Layout::offset<&Header::tag_size>() * CHAR_BIT, 768u);
         EXPECT_EQ(Layout::offset<&Header::format_size>() * CHAR_BIT, 784u);
+        EXPECT_EQ(Layout::offset<&Header::utc_offset_minutes>(), 101u);
         EXPECT_EQ(Layout::offset<&Header::severity>() * CHAR_BIT, 800u);
     }
 
@@ -151,7 +152,7 @@ namespace logweaver::impl {
             field = static_cast<T>(++value);
         });
 
-        EXPECT_EQ(value, 18u);
+        EXPECT_EQ(value, 19u);
 
         EXPECT_EQ(h.signature, 1u);
         EXPECT_EQ(h.prev, 2u);
@@ -171,6 +172,7 @@ namespace logweaver::impl {
         EXPECT_EQ(h.tag_size, 16u);
         EXPECT_EQ(h.format_size, 17u);
         EXPECT_EQ(h.severity, 18u);
+        EXPECT_EQ(h.utc_offset_minutes, 19);
     }
 
 
@@ -232,7 +234,9 @@ namespace logweaver::impl {
     TEST_F(RecordTest, RejectsAbsoluteLinkFormat)
     {
         ASSERT_TRUE(write());
-        EXPECT_EQ(buffer[7], std::byte{7});
+        EXPECT_EQ(buffer[7], std::byte{8});
+        buffer[7] = std::byte{7};
+        EXPECT_FALSE(read());
         buffer[7] = std::byte{6};
         EXPECT_FALSE(read());
         buffer[7] = std::byte{5};
@@ -249,7 +253,7 @@ namespace logweaver::impl {
 
         ASSERT_TRUE(record);
 
-        EXPECT_EQ(record->signature(), Header::signature_v7);
+        EXPECT_EQ(record->signature(), Header::signature_v8);
         EXPECT_EQ(record->prev(), prev);
         EXPECT_EQ(record->prev_inv(), ~prev);
         EXPECT_EQ(record->next(), next);
@@ -670,11 +674,34 @@ namespace logweaver::impl {
     }
 
 
+    TEST_F(RecordTest, OFFSET_A_ExactSignedFrame)
+    {
+        static_assert(header_size == 103);
+        for (int minutes : {-1439, -300, 0, 60, 330, 345, 1439, -32768}) {
+            entry.utc_offset_minutes = static_cast<std::int16_t>(minutes);
+            ASSERT_TRUE(write());
+            const auto record = read();
+            ASSERT_TRUE(record);
+            EXPECT_EQ(record->utc_offset_minutes(), minutes);
+            EXPECT_EQ(buffer[101], std::byte(minutes & 255));
+            EXPECT_EQ(buffer[102], std::byte((minutes >> 8) & 255));
+            EXPECT_TRUE(check_integrity(*record));
+        }
+        for (int minutes : {-32767, -1440, 1440, 32767}) {
+            entry.utc_offset_minutes = static_cast<std::int16_t>(minutes);
+            EXPECT_FALSE(write());
+            write_at(MutableBlob{buffer}, 101, entry.utc_offset_minutes);
+            EXPECT_FALSE(read());
+        }
+    }
+
+
     TEST_F(RecordTest, MetadataCrc)
     {
+        entry.utc_offset_minutes = 0;
         ASSERT_TRUE(write());
 
-        for (auto offset : {544u, 608u, 736u, 752u, 800u, 808u, 864u}) {
+        for (auto offset : {544u, 608u, 736u, 752u, 800u, 808u, 816u, 824u, 880u}) {
             SCOPED_TRACE(offset);
             buffer[offset / CHAR_BIT] ^= std::byte{1};
             const auto record = read();

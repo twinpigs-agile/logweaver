@@ -45,3 +45,5 @@ a new query. Storage and the public logging interface are unaffected.
 - [SQL generation](0011-weaveql-sql-generation.md) and [execution](0013-pull-based-weaveql-execution.md).
 - [IR](../../openspec/specs/weaveql-ir/spec.md), [operations](../../openspec/specs/weaveql-operations/spec.md), [SQL](../../openspec/specs/weaveql-sql/spec.md) and [continuations](../../openspec/specs/weaveql-execution/spec.md).
 - [Calendar semantics](../weaveql-temporal-semantics.md) and [viewer design](../viewer-design.md).
+
+- Extended by [ADR 0019](0019-preservation-of-original-event-utc-offsets.md) for original event offsets.

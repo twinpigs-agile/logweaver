@@ -3,7 +3,7 @@
 #pragma once
 
 #include "context.hpp"
-#include "semantic.hpp"
+#include "parameters.hpp"
 
 
 namespace logweaver::impl::query {
@@ -23,6 +23,7 @@ namespace logweaver::impl::query {
     struct DeliveryContext {
         std::variant<HistoricalPage, IncrementalPage> page;
         std::uint64_t limit;
+        Parameters parameters{};
     };
 
     struct GeneratedQuery {
@@ -34,15 +35,16 @@ namespace logweaver::impl::query {
 
     enum class GenerationErrorCode {
         invalid_delivery, unsupported_operation, unrepresentable_parameter, unrepresentable_limit,
-        backend_limit, inconsistent_input, unsupported_shape, invalid_offset, timestamp_out_of_range
+        backend_limit, inconsistent_input, unsupported_shape, invalid_offset, timestamp_out_of_range, parameter_mismatch
     };
 
     struct GenerationError : std::runtime_error {
         GenerationErrorCode code;
         std::optional<Opcode> opcode;
 
-        GenerationError(GenerationErrorCode code, const std::string& message, std::optional<Opcode> op = {})
-            : std::runtime_error(message), code(code), opcode(op) {}
+        SourceSpan span{};
+        GenerationError(GenerationErrorCode code, const std::string& message, std::optional<Opcode> op = {}, SourceSpan span = {})
+            : std::runtime_error(message), code(code), opcode(op), span(span) {}
     };
 
     class SqlGenerator {

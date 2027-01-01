@@ -16,7 +16,7 @@ namespace logweaver::impl::query {
     enum class Field {
         storage_id, counter, record_crc, ring, received_ns,
         time_base, monotonic_ns, time, hostname, process, pid, tid,
-        severity, tag, message, format, blob
+        severity, tag, message, format, blob, utc_offset, local_time
     };
 
     // Keep a field name distinct from both a string literal and a variable.
@@ -140,7 +140,9 @@ namespace logweaver::impl::query {
             {Field::tag, {text}},
             {Field::message, {text}},
             {Field::format, {text}},
-            {Field::blob, {binary}}
+            {Field::blob, {binary}},
+            {Field::utc_offset, {integer, true}},
+            {Field::local_time, {timestamp, true}}
         }};
         return schema;
     }

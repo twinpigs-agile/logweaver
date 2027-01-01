@@ -6,7 +6,13 @@
 - [OpenSpec capabilities](../openspec/specs/) describe current behavioral requirements.
 - [Shared local storage](../src/storage/README.md) covers configuration, deployment and recovery.
 
+- [Source UTC offsets](source-offsets.md) describes schedule ownership, failure behavior and v8/v4 storage.
+
 ## WeaveQL
+
+- [Language reference](weaveql-language.md) includes grammar, types, operators and the C++ interface.
+- [Worked examples](weaveql-examples.md) contains 38 executable programs.
+- [W4 verification](weaveql-language-verification.md) records integration, regressions and measurements.
 
 - [Calendar semantics](weaveql-temporal-semantics.md) covers date ranges, recurring times, UTC arithmetic and fixed UTC offsets.
 - [W3.3 verification](weaveql-fixed-offset-verification.md) records conversion and continuation tests, SQLite plans and regression results.

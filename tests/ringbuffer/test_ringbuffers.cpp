@@ -128,7 +128,7 @@ namespace logweaver::impl {
 
     TEST(CollectionConfigTest, CompleteWindowFitsNativeAndNarrowerLimits)
     {
-        constexpr auto overhead = 2 * storage::data_offset(2);
+        constexpr auto overhead = storage::overhead(2);
         constexpr auto narrow = static_cast<std::size_t>(INT32_MAX);
         EXPECT_LE(maximum_storage_size, static_cast<std::uintmax_t>(PTRDIFF_MAX));
         EXPECT_LE(maximum_storage_size, static_cast<std::uintmax_t>(INT64_MAX));
@@ -161,11 +161,112 @@ namespace logweaver::impl {
     }
 
 
+    TEST(CollectionConfigTest, CACHE_A_B_C_D_E_F_H_I_K_P_ScheduledTransitions)
+    {
+        using namespace platform;
+        constexpr std::uint64_t change = 8347 * second_ns;
+        constexpr std::uint64_t back = 13219 * second_ns;
+        int probes{};
+        auto provider = [&](std::int64_t s) noexcept -> std::int16_t {
+            ++probes;
+            return s < 8347 ? 330 : s < 13219 ? 360 : 330;
+        };
+        auto schedule = prepare_offsets(8000, provider);
+        ASSERT_TRUE(schedule.valid());
+        EXPECT_EQ(schedule.count, 3);
+        EXPECT_EQ(schedule.edges[1], change);
+        EXPECT_EQ(schedule.edges[2], back);
+        EXPECT_GE(schedule.edges[3], (8000+86400) * second_ns);
+        probes = 0;
+        EXPECT_EQ(prepare_offsets(8060, provider, schedule), schedule);
+        EXPECT_LE(probes, 7);
+
+        const Counters sizes{header + 16 * stride};
+        Memory memory(*RingBuffers::required_size(sizes));
+        RingBuffers rings{memory};
+        ASSERT_EQ(rings.initialize(sizes, fixture::metadata), RingError::none);
+        rings.publish_offsets(schedule);
+        const auto write = [&](std::uint64_t instant, int minutes) {
+            LogEntry entry{.monotonic_ns = instant - fixture::metadata.clock.time_base};
+            ASSERT_TRUE(rings.write_current(entry));
+            EXPECT_EQ(entry.utc_offset_minutes, minutes);
+            EXPECT_EQ(rings.buffer(0)->last()->record.utc_offset_minutes(), minutes);
+        };
+        write(change-1, 330);
+        write(change, 360);
+        write(change+1, 360);
+        write(back-1, 360);
+        write(back, 330);
+        write(back+1, 330);
+        write(schedule.edges[3]-1, 330);
+        write(schedule.edges[3], unknown_offset);
+        write(change-1, 330);
+        write(schedule.edges[0]-1, unknown_offset);
+        write(schedule.edges[0], 330);
+        write(5000000 * second_ns, unknown_offset);
+        LogEntry overflow{.monotonic_ns = maximum};
+        ASSERT_TRUE(rings.write_current(overflow));
+        EXPECT_EQ(overflow.utc_offset_minutes, unknown_offset);
+        EXPECT_EQ(rings.validate(), RingError::none);
+    }
+
+
+    TEST(CollectionConfigTest, CACHE_G_J_M_O_R_IndependentScheduleIntegrity)
+    {
+        using namespace platform;
+        const Counters sizes{header + 8 * (stride + 1)};
+        Memory memory(*RingBuffers::required_size(sizes));
+        RingBuffers rings{memory};
+        ASSERT_EQ(rings.initialize(sizes, fixture::metadata), RingError::none);
+        LogEntry event{.monotonic_ns=42, .message="x"};
+        ASSERT_TRUE(rings.write_current(event));
+        EXPECT_EQ(event.utc_offset_minutes, unknown_offset);
+        const auto clean = memory;
+        const OffsetSchedule known{{0,2000}, {-300}, 1};
+        rings.publish_offsets(known);
+        auto bytes = storage::schedule_bytes(MutableBlob{memory});
+        auto unchanged = memory;
+        std::ranges::copy(storage::schedule_bytes(Blob{clean}), storage::schedule_bytes(MutableBlob{unchanged}).begin());
+        EXPECT_EQ(unchanged, clean);
+        ASSERT_TRUE(rings.write_current(event));
+        EXPECT_EQ(event.utc_offset_minutes, -300);
+        bytes[3] ^= std::byte{1};
+        EXPECT_EQ(rings.validate(), RingError::none);
+        ASSERT_TRUE(rings.write_current(event));
+        EXPECT_EQ(event.utc_offset_minutes, unknown_offset);
+        for (const auto invalid : {OffsetSchedule{{0,10,9},{0,0},2}, OffsetSchedule{{0,2000},{1440},1},
+                                   OffsetSchedule{{0,2000},{0},4}}) {
+            rings.publish_offsets(invalid);
+            EXPECT_FALSE(rings.offsets().valid());
+        }
+        auto region = fixture::ring(MutableBlob{memory}, sizes, 0);
+        fixture::erase_states(region, std::byte{0xff});
+        ASSERT_TRUE(rings.repair(sizes));
+        rings.publish_offsets({{0,2000},{345},1});
+        ASSERT_TRUE(rings.write_current(event));
+        EXPECT_EQ(event.utc_offset_minutes, 345);
+        Memory copy(memory.size());
+        auto result = rings.buffer(0)->snapshot_after({}, copy);
+        ASSERT_TRUE(result);
+        ASSERT_EQ(result.snapshot.validate(), RingError::none);
+        const std::array<int,4> expected{unknown_offset,-300,unknown_offset,345};
+        ASSERT_EQ(result.snapshot.size(),expected.size());
+        for (auto record : result.snapshot) {
+            EXPECT_EQ(record.utc_offset_minutes(), expected[record.counter()-1]);
+            EXPECT_EQ(record.message(),"x");
+        }
+        EXPECT_EQ(offset_from_seconds(61),unknown_offset);
+        EXPECT_EQ(offset_from_seconds(86400),unknown_offset);
+        EXPECT_FALSE(prepare_offsets(100, [](auto) { return unknown_offset; }).valid());
+        EXPECT_FALSE(prepare_offsets(100, [](auto t) { return std::int16_t((t/1200)%2); }).valid());
+    }
+
+
     TEST(CollectionConfigTest, FixedEdgesAndMinimumPartitionThresholds)
     {
         constexpr auto edges = 2 * storage::fixed_size;
-        constexpr auto required = 2 * storage::data_offset(1) + minimum;
-        static_assert(edges == 456 && minimum == 221 && required == 717);
+        constexpr auto required = storage::overhead(1) + minimum;
+        static_assert(edges == 456 && minimum == 223 && required == 763);
         std::array<std::byte, edges - 1> short_edges{};
         std::array<std::byte, edges> empty_edges{};
         std::array<std::byte, required - 1> short_partition{};
@@ -227,7 +328,7 @@ namespace logweaver::impl {
     {
         const Counters sizes{minimum};
         const auto length = *RingBuffers::required_size(sizes);
-        ASSERT_EQ(length, 2 * storage::data_offset(1) + minimum);
+        ASSERT_EQ(length, storage::overhead(1) + minimum);
 
         Memory memory(length + 2, std::byte{0x5A});
         auto bytes = MutableBlob{memory}.subspan(1, length);
@@ -1141,7 +1242,7 @@ namespace logweaver::impl {
         for (const auto [begin, end] : {
                  std::pair<std::size_t, std::size_t>{0, side + extent},
                  std::pair{boundary - extent, boundary + extent},
-                 std::pair{original.size() - slack - side - extent, original.size()}}) {
+                 std::pair{original.size() - slack - storage::trailer_size(sizes.size()) - extent, original.size()}}) {
             SCOPED_TRACE(begin);
             auto copy = original;
             std::fill(copy.begin() + begin, copy.begin() + end, std::byte{0xA5});
@@ -1597,7 +1698,7 @@ namespace logweaver::impl {
         // Ten overlapping false candidates claim the entire remaining tail.
         for (std::size_t offset = 0; offset < 10 * stride; offset += stride) {
             const RecordHeader candidate{
-                .signature = RecordHeader::signature_v7,
+                .signature = RecordHeader::signature_v8,
                 .counter = 1,
                 .message_size = static_cast<message_size_t>(11 * stride - offset)
             };
@@ -1732,8 +1833,8 @@ namespace logweaver::impl {
         const auto healthy = memory;
         for (auto side : {0, 1}) {
             const auto check = [&]<class Header>(MutableBlob bytes) {
-                EXPECT_EQ(bytes[7], std::byte{7});
-                for (auto version : {std::byte{5}, std::byte{6}, std::byte{8}}) {
+                EXPECT_EQ(bytes[7], std::byte{8});
+                for (auto version : {std::byte{5}, std::byte{6}, std::byte{7}, std::byte{9}}) {
                     bytes[7] = version;
                     fixture::checksum<Header>(bytes);
                     const auto before = memory;

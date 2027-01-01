@@ -76,7 +76,7 @@ namespace logweaver::impl {
 
     TEST(StorageConfigTest, NativeLimitIncludesBothCollectionEdges)
     {
-        constexpr auto largest = maximum_storage_size - 2 * storage::data_offset(1);
+        constexpr auto largest = maximum_storage_size - storage::overhead(1);
         const auto settings = [](std::uint64_t size) {
             return "[buffers]\n0=" + std::to_string(size) + "\n" + routes;
         };

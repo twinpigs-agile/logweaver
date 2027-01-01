@@ -33,7 +33,7 @@ set(LOGWEAVER_PLATFORM_SOURCES
         src/clockmetadata.hpp
         src/ini.cpp
         src/ini.hpp
-        src/platform/clock.hpp
+        src/platform/clock.hpp src/platform/offset.hpp
         src/platform/mappedfile.hpp
         src/platform/storageextent.hpp
         src/platform/namedmutex.hpp
@@ -114,6 +114,9 @@ install(FILES cmake/logweaverConfig.cmake DESTINATION ${CMAKE_INSTALL_LIBDIR}/cm
 add_library(logweaver_query STATIC EXCLUDE_FROM_ALL
         src/query/ir.hpp src/query/types.hpp src/query/context.hpp
         src/query/calendar.hpp src/query/calendar.cpp
+        src/query/parser.cpp src/query/parser.hpp src/query/text.hpp
+        src/query/lexer.cpp src/query/lexer.hpp src/query/source.hpp
+        src/query/names.hpp src/query/parameters.hpp src/query/parameters.cpp
         src/query/semantic.hpp src/query/semantic.cpp src/query/operations.cpp
         src/query/sql.hpp src/query/executor.hpp src/query/sqlitelayout.hpp src/query/sqlitegenerator.hpp src/query/sqlitegenerator.cpp)
 target_compile_features(logweaver_query PUBLIC cxx_std_20)
@@ -144,6 +147,7 @@ if(LOGWEAVER_BUILD_DAEMON)
             src/daemon/collector.cpp
             src/daemon/collector.hpp
             src/daemon/diagnostics.hpp
+            src/daemon/offsets.hpp
             src/daemon/output.hpp
             src/daemon/daemonconfig.cpp
             src/daemon/daemonconfig.hpp
@@ -226,7 +230,7 @@ if(BUILD_TESTING)
     gtest_discover_tests(logweaver_tests)
 
     add_executable(logweaver_query_tests
-            tests/query/test_ir.cpp tests/query/test_types.cpp tests/query/test_semantic.cpp)
+            tests/query/test_language.cpp tests/query/test_ir.cpp tests/query/test_types.cpp tests/query/test_semantic.cpp)
     target_link_libraries(logweaver_query_tests PRIVATE logweaver_query GTest::gtest_main)
     gtest_discover_tests(logweaver_query_tests)
 

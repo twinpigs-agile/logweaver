@@ -600,6 +600,8 @@ namespace logweaver {
             ASSERT_TRUE(reader);
             for (const auto& record : *reader) {
                 EXPECT_EQ(record.counter(), ++counter);
+                EXPECT_TRUE(impl::platform::valid_offset(record.utc_offset_minutes()) ||
+                            record.utc_offset_minutes() == impl::platform::unknown_offset);
                 const auto it = std::ranges::find(ids, record.tid());
                 ASSERT_NE(it, ids.end());
                 ++seen[it - ids.begin()];

@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Recover after interrupted publication, owner death and damaged v7 bytes. These guarantees concern recoverable local state, without a promise of surviving arbitrary power loss or total destruction.
+Recover after interrupted publication, owner death and damaged v8 bytes. These guarantees concern recoverable local state, without a promise of surviving arbitrary power loss or total destruction.
 
 ## Requirements
 
@@ -119,3 +119,12 @@ Opening, verifying and acquiring abandoned storage SHALL preserve an unavailable
 
 - **WHEN** a recovery report exceeds the secondary message bound
 - **THEN** the copied prefix ends at a complete UTF-8 character with a visible truncation marker
+
+### Requirement: Isolated schedule failures
+
+Recovery SHALL exclude the optional schedule from partition and record validity. Only the daemon or an initializer may replace its contents under storage ownership. Surviving records keep their offset bytes and CRC.
+
+#### Scenario: Unavailable schedule during repair
+
+- **WHEN** a repair finds an intact event and an inconsistent offset schedule
+- **THEN** the repaired event retains its original source minutes

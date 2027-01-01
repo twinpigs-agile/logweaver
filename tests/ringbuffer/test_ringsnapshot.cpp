@@ -86,6 +86,25 @@ namespace logweaver::impl {
     } // namespace
 
 
+    TEST_F(SnapshotTest, OFFSET_B_WrappedCopyAndExactFit)
+    {
+        ASSERT_TRUE(rings.write(1, {.utc_offset_minutes = 0}));
+        auto exact = rings.buffer(1)->snapshot_after({}, output);
+        ASSERT_TRUE(exact);
+        ASSERT_EQ(exact.snapshot.validate(), RingError::none);
+        EXPECT_EQ((*exact.snapshot.begin()).utc_offset_minutes(), 0);
+        for (int i = 1; i <= 11; ++i)
+            ASSERT_TRUE(rings.write(0, {.message = "x", .utc_offset_minutes = static_cast<std::int16_t>(i-9)}));
+        auto copy = reader().snapshot_after({}, output);
+        ASSERT_TRUE(copy);
+        ASSERT_EQ(copy.snapshot.validate(), RingError::none);
+        ASSERT_EQ(copy.snapshot.size(), 6u);
+        append(6);
+        for (const auto record : copy.snapshot)
+            EXPECT_EQ(record.utc_offset_minutes(), static_cast<int>(record.counter()) - 10);
+    }
+
+
     TEST_F(SnapshotTest, EmptySingletonAndCaughtUp)
     {
         const ReadCursor checkpoint{10, 42};

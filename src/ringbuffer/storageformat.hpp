@@ -7,11 +7,11 @@
 
 namespace logweaver::impl::storage {
 
-    // v7, from either edge towards the centre:
-    // Config | Global | Metadata | Descriptor[count] | rings (and optional slack).
+    // v8, from either edge towards the centre:
+    // Config | Global | Metadata | [primary schedule only] | Descriptor[count] | rings (and optional slack).
     // Each block is little-endian, including the blocks at the far end.
     struct Config {
-        static constexpr std::uint64_t magic = 0x075445535657474CULL;
+        static constexpr std::uint64_t magic = 0x085445535657474CULL;
         std::uint64_t signature{magic};
         std::uint64_t total{};
         std::uint64_t count{};
@@ -41,7 +41,7 @@ namespace logweaver::impl::storage {
     };
 
     struct Global {
-        static constexpr std::uint64_t magic = 0x07544E435657474CULL;
+        static constexpr std::uint64_t magic = 0x08544E435657474CULL;
         std::uint64_t signature{magic};
         std::uint64_t generation{};
         counter_t counter{};
@@ -53,7 +53,7 @@ namespace logweaver::impl::storage {
     };
 
     struct Metadata {
-        static constexpr std::uint64_t magic = 0x0741544D5657474CULL;
+        static constexpr std::uint64_t magic = 0x0841544D5657474CULL;
         std::uint64_t signature{magic};
         std::uint64_t generation{};
         std::uint64_t uuid_high{}, uuid_low{};
@@ -77,6 +77,14 @@ namespace logweaver::impl::storage {
         bool operator==(const Metadata&) const = default;
     };
 
+    struct ScheduleFrame : platform::OffsetSchedule {
+        std::uint32_t crc{};
+        using Layout = HeaderLayout<ScheduleFrame, &ScheduleFrame::edges, &ScheduleFrame::minutes,
+                                    &ScheduleFrame::count, &ScheduleFrame::crc>;
+    };
+
+    inline constexpr auto schedule_size = ScheduleFrame::Layout::size;
+    static_assert(schedule_size == 44);
     inline constexpr auto config_size = Config::Layout::size;
     static_assert(config_size == 40 + severity_count * sizeof(std::uint64_t));
     inline constexpr auto state_size = Global::Layout::size;
@@ -85,9 +93,25 @@ namespace logweaver::impl::storage {
     inline constexpr auto fixed_size = config_size + state_size + metadata_size;
 
     // Callers first check that both sides fit, including all descriptors.
-    constexpr std::size_t data_offset(std::size_t count) noexcept
+    constexpr std::size_t trailer_size(std::size_t count) noexcept
     {
         return fixed_size + count * descriptor_size;
+    }
+
+    constexpr std::size_t data_offset(std::size_t count) noexcept
+    {
+        return schedule_size + trailer_size(count);
+    }
+
+    constexpr std::size_t overhead(std::size_t count) noexcept
+    {
+        return data_offset(count) + trailer_size(count);
+    }
+
+    template<class Span>
+    Span schedule_bytes(Span memory) noexcept
+    {
+        return memory.subspan(fixed_size, schedule_size);
     }
 
     template<class Span>
@@ -117,7 +141,7 @@ namespace logweaver::impl::storage {
     template<class Span>
     Span table(Span memory, std::size_t count, std::size_t copy) noexcept
     {
-        return block(memory, copy, fixed_size, count * descriptor_size);
+        return block(memory, copy, copy ? fixed_size : fixed_size + schedule_size, count * descriptor_size);
     }
 
 } // namespace logweaver::impl::storage

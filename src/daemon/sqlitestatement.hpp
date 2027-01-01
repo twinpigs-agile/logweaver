@@ -76,6 +76,11 @@ namespace logweaver::impl::daemon::sqlite {
             key.counter = counter(1);
         }
 
+        void null(int index) const
+        {
+            check(db_, sqlite3_bind_null(stmt_, index));
+        }
+
         void number(int index, sqlite3_int64 value) const
         {
             check(db_, sqlite3_bind_int64(stmt_, index, value));

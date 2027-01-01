@@ -3,10 +3,15 @@
 W3 reads events from an existing local LogWeaver database. See
 [ADR 0013](adr/0013-pull-based-weaveql-execution.md) and the
 [verification report](weaveql-execution-verification.md). The examples
-use the analyzed C++ model directly. Text parsing, viewer state, polling,
+use the analyzed C++ model directly. [Text input](weaveql-language.md) is available. Viewer state, polling,
 serialization and transport are future work.
 
 ## Interface and ownership
+
+Both chunk and individual reads expose the optional original signed minutes
+in `RetrievedEvent::utc_offset_minutes`. This differs from the query clock
+offset. Derive the [source-local calendar](source-offsets.md) from the
+delivered UTC time and minutes. Keep unknown distinct from zero.
 
 Include [executor.hpp](../src/query/executor.hpp) for the backend-independent
 C++20 contract in `logweaver::impl::query`. The four virtual methods are
@@ -60,12 +65,12 @@ does not identify a replacement database or detect a changed predicate.
 
 | Request | Interpretation |
 | --- | --- |
-| `InitialRequest{page_size, direction, utc_offset_minutes}` | Default to UTC. Read H from `database_state.last_ingestion_id` and sample T once. Start at the selected end of history through H. Default order is ascending. |
+| `InitialRequest{page_size, direction, utc_offset_minutes, parameters}` | Default to UTC. Read H from `database_state.last_ingestion_id` and sample T once. Start at the selected end of history through H. Default order is ascending. |
 | `HistoryRequest{origin, page_size, position, direction}` | Keep H, T and O. An optional position P in [0,H] excludes the anchor. Ascending returns IDs greater than P, descending returns IDs less than P, both bounded above by H. |
 | `IncrementRequest{origin, page_size, acknowledged}` | Start L at H or use the last accepted upper bound. Capture U in this call. Deliver (L,U] in ascending order. |
 | `Continuation{origin, page_size, remaining, page}` | Use a returned value directly. A historical page retains H, P and direction. An incremental page retains L, U and optional exclusive position C, with H ≤ L ≤ C ≤ U. Without C start after L. |
 
-`QueryOrigin{clock, history}` holds T in `clock.now`, the signed offset O in
+`QueryOrigin{clock, history, parameters}` retains the immutable bound values and holds T in `clock.now`, the signed offset O in
 `clock.utc_offset_minutes` and H in `history`. Even an empty initial selection
 establishes all three. The caller chooses −1439 through +1439 minutes at
 the start of a logical query. Pass the origin unchanged

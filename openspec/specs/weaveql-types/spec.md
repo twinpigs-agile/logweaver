@@ -27,20 +27,22 @@ Literal types SHALL distinguish NULL, Boolean, signed 64-bit integer, double pre
 
 ### Requirement: Default event schema
 
-Queries SHALL return these non-null fields. Time maps to utc_ns.
+Queries SHALL return non-null fields unless marked.
 
-| Positions (1-based) | Fields in order | Type |
-| --- | --- | --- |
-| 1 | storage_id | UUID |
-| 2–4 | counter, record_crc, ring | integer |
-| 5–6 | received_ns, time_base | timestamp |
-| 7 | monotonic_ns | duration |
-| 8 | time | timestamp |
-| 9–10 | hostname, process | text |
-| 11–12 | pid, tid | integer |
-| 13 | severity | severity |
-| 14–16 | tag, message, format | text |
-| 17 | blob | binary |
+|Position|Fields|Type|
+|---|---|---|
+|1|storage_id|UUID|
+|2–4|counter, record_crc, ring|integer|
+|5–6|received_ns, time_base|timestamp|
+|7|monotonic_ns|duration|
+|8|time|timestamp (utc_ns)|
+|9–10|hostname, process|text|
+|11–12|pid, tid|integer|
+|13|severity|severity|
+|14–16|tag, message, format|text|
+|17|blob|binary|
+|18|utc_offset|nullable integer|
+|19|local_time|nullable derived timestamp|
 
 #### Scenario: Temporal origin
 
@@ -50,7 +52,7 @@ Queries SHALL return these non-null fields. Time maps to utc_ns.
 #### Scenario: Event selection
 
 - **WHEN** a predicate selects an event
-- **THEN** all 17 fields appear in this order
+- **THEN** all 19 fields appear in this order
 
 #### Scenario: Unknown event column
 

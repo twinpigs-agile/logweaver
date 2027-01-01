@@ -20,6 +20,7 @@ namespace logweaver::impl {
 
 #ifdef LOGWEAVER_STORAGE_TESTING
     namespace fault {
+        platform::OffsetProvider offset_provider() noexcept;
         void storage_checkpoint(const char* stage, MutableBlob bytes);
     }
 #endif
@@ -72,7 +73,7 @@ namespace logweaver::impl {
                 return false;
             if (!size)
                 return true;
-            if (size < 2 * storage::data_offset(1) + RingBuffer::minimum_size)
+            if (size < storage::overhead(1) + RingBuffer::minimum_size)
                 return false;
 
             std::array<std::byte, storage::fixed_size> header{};
@@ -143,7 +144,7 @@ namespace logweaver::impl {
         }
 
         void create(const fs::path& path, RingBuffers::Sizes sizes, const ClockMetadata& clock,
-                    const SeverityMapping& mapping)
+                    const SeverityMapping& mapping, const platform::OffsetSchedule& offsets)
         {
             const auto length = RingBuffers::required_size(sizes);
             if (!length)
@@ -162,6 +163,7 @@ namespace logweaver::impl {
 #endif
                 RingBuffers fresh{staging.bytes()};
                 check(fresh.initialize(sizes, {id, clock}, mapping));
+                fresh.publish_offsets(offsets);
                 check(fresh.validate());
                 staging.flush();
 #ifdef LOGWEAVER_STORAGE_TESTING
@@ -231,6 +233,16 @@ namespace logweaver::impl {
     {
         if (!sizes_.empty() && mapping_ && !valid_mapping(*mapping_, sizes_.size()))
             throw std::invalid_argument("Invalid severity mapping");
+
+        // Prepare speculatively before taking the interprocess lock. The
+        // published copy may be newer by the time the mapping becomes ours.
+#ifdef LOGWEAVER_STORAGE_TESTING
+        const auto provider = fault::offset_provider();
+#else
+        const auto provider = platform::system_provider();
+#endif
+        const auto initial = provider ? platform::prepare_offsets(platform::unix_seconds(), provider) :
+                                        platform::OffsetSchedule{};
         auto guard = mutex_.lock();
         check_lock(guard);
         cleanup_staging(path.value);
@@ -246,7 +258,7 @@ namespace logweaver::impl {
             if (sizes_.empty())
                 throw std::system_error(std::make_error_code(std::errc::no_such_file_or_directory),
                                         "open storage");
-            create(path.value, sizes_, clock, mapping_.value_or(SeverityMapping{}));
+            create(path.value, sizes_, clock, mapping_.value_or(SeverityMapping{}), initial);
             if (!file_.open(path.value))
                 throw std::runtime_error("Published storage disappeared");
         }
@@ -293,6 +305,12 @@ namespace logweaver::impl {
             throw std::runtime_error("Missing storage identity");
         if (previous->clock.boot_id != clock.boot_id)
             check(buffers_.update_clock(clock));
+        const auto now = platform::unix_seconds();
+        if (now >= 0) {
+            const auto utc = static_cast<std::uint64_t>(now) * platform::second_ns;
+            if (initial.at(utc) != platform::unknown_offset && buffers_.offsets().at(utc) == platform::unknown_offset)
+                buffers_.publish_offsets(initial);
+        }
         guard.complete_recovery();
     }
 

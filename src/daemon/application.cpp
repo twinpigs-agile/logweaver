@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "host.hpp"
 #include "collector.hpp"
+#include "offsets.hpp"
+
+#include <algorithm>
 #include "daemonconfig.hpp"
 #include "diagnostics.hpp"
 #include "../platform/clock.hpp"
@@ -95,9 +98,31 @@ namespace logweaver::impl::daemon {
             std::unique_ptr<Database> database;
             std::optional<Collector> collector;
             bool unavailable{};
+            OffsetMaintenance offsets{};
+
+            void maintain_offsets()
+            {
+                offsets.poll({storage, destination});
+            }
+
+            bool wait(Host& host, std::chrono::milliseconds delay)
+            {
+                using namespace std::chrono;
+                const auto deadline = steady_clock::now() + delay;
+                for (;;) {
+                    const auto wake = std::min(deadline, offsets.due());
+                    const auto remaining = ceil<milliseconds>(wake - steady_clock::now());
+                    if (host.wait_for_stop(std::max(milliseconds::zero(), remaining)))
+                        return false;
+                    maintain_offsets();
+                    if (steady_clock::now() >= deadline)
+                        return true;
+                }
+            }
 
             void start()
             {
+                maintain_offsets();
                 config = DaemonConfig::load(platform::resolve_paths());
                 try {
                     // Establish the persisted counter floor before allocating
@@ -136,6 +161,7 @@ namespace logweaver::impl::daemon {
                     if (!collector)
                         connect();
                     collector->collect_once();
+                    maintain_offsets();
 
                     // Finish each transaction before checking the budget or
                     // acting on a stop. No new pass starts during shutdown.
@@ -143,6 +169,7 @@ namespace logweaver::impl::daemon {
                     do {
                         if (host.wait_for_stop(milliseconds::zero()))
                             return false;
+                        maintain_offsets();
                     } while (database->maintain() && steady_clock::now() - start < config.maintenance_budget);
 
                     if (unavailable) {
@@ -184,7 +211,7 @@ namespace logweaver::impl::daemon {
         try {
             host.ready();
             auto delay = app.unavailable ? app.config.interval : std::chrono::milliseconds{};
-            while (!host.wait_for_stop(delay) && app.collect(host)) {
+            while (app.wait(host, delay) && app.collect(host)) {
                 delay = app.config.interval;
             }
         } catch (const ConsistencyError& error) {

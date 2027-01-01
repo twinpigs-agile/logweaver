@@ -31,6 +31,7 @@ namespace logweaver::impl::query {
         std::string tag;
         std::string message;
         AttachmentInfo attachment;
+        std::optional<std::int16_t> utc_offset_minutes{};
         bool operator==(const RetrievedEvent&) const = default;
     };
 
@@ -56,12 +57,14 @@ namespace logweaver::impl::query {
     struct QueryOrigin {
         QueryContext clock;
         std::int64_t history;
+        Parameters parameters{};
     };
 
     struct InitialRequest {
         std::uint64_t page_size;
         Direction direction{Direction::ascending};
         int utc_offset_minutes{};
+        Parameters parameters{};
     };
 
     struct HistoryRequest {
@@ -128,9 +131,10 @@ namespace logweaver::impl::query {
     struct ExecutionError : std::runtime_error {
         ExecutionErrorCode code;
         std::optional<GenerationErrorCode> generation_code;
+        SourceSpan span{};
         ExecutionError(ExecutionErrorCode code, const std::string& message,
-                       std::optional<GenerationErrorCode> cause = {})
-            : std::runtime_error(message), code(code), generation_code(cause) {}
+                       std::optional<GenerationErrorCode> cause = {}, SourceSpan span = {})
+            : std::runtime_error(message), code(code), generation_code(cause), span(span) {}
     };
 
     class QueryExecutor {

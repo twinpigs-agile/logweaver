@@ -44,8 +44,8 @@ namespace logweaver::impl::query {
                 return action();
             } catch (const GenerationError& ex) {
                 if (ex.code == GenerationErrorCode::invalid_delivery)
-                    throw ExecutionError(Error::invalid_continuation, ex.what(), ex.code);
-                throw ExecutionError(Error::generation, ex.what(), ex.code);
+                    throw ExecutionError(Error::invalid_continuation, ex.what(), ex.code, ex.span);
+                throw ExecutionError(Error::generation, ex.what(), ex.code, ex.span);
             } catch (const daemon::sqlite::SQLiteError& ex) {
                 fail(error, ex.code, ex.what());
             } catch (const daemon::DatabaseError& ex) {
@@ -121,7 +121,7 @@ namespace logweaver::impl::query {
                     throw ExecutionError(Error::invalid_request, "Page size must be positive");
                 if constexpr (std::is_same_v<T, InitialRequest>) {
                     const auto h = watermark(db);
-                    return {{QueryContext{clock ? clock() : now(), r.utc_offset_minutes}, h}, r.page_size, r.page_size,
+                    return {{QueryContext{clock ? clock() : now(), r.utc_offset_minutes}, h, r.parameters}, r.page_size, r.page_size,
                             HistoricalPage{h, {}, r.direction}};
                 } else if constexpr (std::is_same_v<T, HistoryRequest>) {
                     return {r.origin, r.page_size, r.page_size,
@@ -145,7 +145,7 @@ namespace logweaver::impl::query {
             // W2 checks P, direction and L <= C <= U. Keep room for one
             // lookahead even when both caller limits exceed SQLite INTEGER.
             const auto count = std::min<std::uint64_t>({start.remaining, limits.max_events, max_id - 1});
-            return {start.page, count + 1};
+            return {start.page, count + 1, start.origin.parameters};
         }
 
         std::size_t event_bytes(sqlite3_stmt* row)
@@ -174,6 +174,12 @@ namespace logweaver::impl::query {
                     throw ExecutionError(Error::resource, "Cannot read event text");
                 return std::string(bytes, static_cast<std::size_t>(sqlite3_column_bytes(row, index)));
             };
+            std::optional<std::int16_t> offset;
+            if (sqlite3_column_type(row, slot(Field::utc_offset)) != SQLITE_NULL) {
+                const auto minutes = number(Field::utc_offset);
+                require(valid_utc_offset(minutes), "Invalid source UTC offset");
+                offset = static_cast<std::int16_t>(minutes);
+            }
             const auto id = integer(row, layout::ingestion);
             const auto crc = number(Field::record_crc);
             const auto severity = number(Field::severity);
@@ -197,7 +203,7 @@ namespace logweaver::impl::query {
                     Duration{number(Field::monotonic_ns)}, Timestamp{number(Field::time)},
                     text(Field::hostname), text(Field::process), number(Field::pid), number(Field::tid),
                     static_cast<Severity>(severity), text(Field::tag), text(Field::message),
-                    {text(Field::format), static_cast<std::uint64_t>(size)}};
+                    {text(Field::format), static_cast<std::uint64_t>(size)}, offset};
         }
 
         void resume(QueryChunk& chunk)

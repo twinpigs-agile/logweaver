@@ -5,7 +5,7 @@ W1 provides the query representation and static analysis. W2 adds
 [SQL generation](weaveql-sql-generation.md) for explicit retrieval contexts.
 W3 provides [local execution](weaveql-query-execution.md).
 The desktop application, text grammar, network service and delivery
-protocol remain future work. Examples show intended expressions. They cannot yet be entered and run.
+protocol remain future work. The [textual language](weaveql-language.md) runs through the local C++ executor.
 
 ## Direction and technology choices
 
@@ -51,6 +51,15 @@ Keep that number with the original clock sample when saving the selection.
 A change to the machine clock or location leaves the query unchanged.
 Choosing a new offset starts a new logical query. This is viewer guidance.
 The C++ executor already accepts the number and performs no host lookup.
+
+### Display the original event clock
+
+The viewer may show UTC, the viewer-selected fixed offset or the original
+local time with the saved signed minutes. Mark unknown offsets explicitly
+and label any fallback as UTC. Two identical local clock readings can denote
+different instants. Changing display mode preserves the query, its parameters,
+ingestion order and selection. A change to the query execution offset starts
+a new query. See [original event offsets](source-offsets.md).
 
 ### Three coordinates
 

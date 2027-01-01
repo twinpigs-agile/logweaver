@@ -4,6 +4,7 @@
 #include "../platform/paths.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <string_view>
 
 
@@ -29,6 +30,11 @@ namespace logweaver::impl::daemon {
 int main(int argc, char** argv)
 {
     using namespace logweaver::impl::daemon;
+#ifndef _WIN32
+    // Only the standalone process may discard its inherited timezone override.
+    // If this fails the shared provider declines to use the override.
+    unsetenv("TZ");
+#endif
     constexpr auto help =
         "Usage: logweaverd [--foreground | --daemon | --stop | --status | --help | --version]\n"
         "  --foreground  Run in the foreground (default outside Windows SCM)\n"

@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <array>
+#include <barrier>
 #include <chrono>
 #include <fstream>
 #include <initializer_list>
@@ -46,6 +47,14 @@ namespace logweaver::impl {
             "[buffers]\n0=4K\n1=8K\n"
             "[routing]\nsystem=0\nfatal=0\ncritical=0\nerror=0\nwarning=1\ninfo=1\ndebug=1\ntrace=1\n";
         constexpr SeverityMapping configured_routes{1, 1, 1, 1, 0, 0, 0, 0};
+
+        thread_local std::int16_t simulated_minutes = 345;
+        thread_local int calendar_samples{};
+        std::int16_t calendar_sample(std::int64_t) noexcept
+        {
+            ++calendar_samples;
+            return simulated_minutes;
+        }
 
         std::string_view interrupt_at;
         std::size_t recovery_attempts{};
@@ -141,6 +150,32 @@ namespace logweaver::impl {
 
         int run_child(const std::string& action, const std::string& name)
         {
+            if (action == "storageExplicit" || action == "storageLazy") {
+                set_paths(root(name), "0");
+                calendar_samples = 0;
+                if (action == "storageExplicit" && logweaver::initialize() != Status::ok)
+                    return 41;
+                if (action == "storageExplicit" && !calendar_samples)
+                    return 42;
+                if (logweaver::write(Severity::info, "init", "first") != Status::ok || !calendar_samples)
+                    return 43;
+                auto data = Storage::open_existing();
+                const auto calls = calendar_samples;
+                {
+                    auto access = data.lock();
+                    const auto record = access->buffer(1)->last()->record;
+                    if (record.utc_offset_minutes() != 345)
+                        return 44;
+                    // A synthetic expired window represents long inactivity.
+                    access->publish_offsets({{1,10},{-60},1});
+                }
+                for (int i = 0; i < 5; ++i)
+                    if (logweaver::write(Severity::info,"idle","late") != Status::ok)
+                        return 45;
+                const auto guard = data.lock();
+                return calendar_samples == calls &&
+                       guard->buffer(1)->last()->record.utc_offset_minutes() == platform::unknown_offset ? 0 : 46;
+            }
             if (action == "storageTouch") {
                 set_paths(root(name), "0");
                 if (logweaver::initialize() != Status::ok)
@@ -203,7 +238,11 @@ namespace logweaver::impl {
                 for (int i = 0; i < 4; ++i)
                     while (!fs::exists(root(name) / std::to_string(i)))
                         std::this_thread::yield();
+                simulated_minutes = static_cast<std::int16_t>(100 + action.back() - '0');
                 Storage data(path, sizes);
+                const auto selected = data.lock()->offsets();
+                if (!selected.valid() || selected.minutes[0] < 100 || selected.minutes[0] > 103)
+                    return 47;
                 for (int i = 0; i < 50; ++i)
                     if (!data.lock()->write(0, {.pid = static_cast<std::uint64_t>(action.back() - '0')}))
                         return 12;
@@ -452,6 +491,86 @@ namespace logweaver::impl {
         EXPECT_EQ(fs::file_size(data_file), 7u);
     }
 
+    TEST_F(StorageTest, CACHE_A_G_P_ExplicitInitializationWithoutDaemon)
+    {
+        ASSERT_TRUE(std::ofstream(config_file) << configured);
+        EXPECT_EQ(Child("storageExplicit", name).wait(), 0);
+    }
+
+    TEST_F(StorageTest, CACHE_A_G_P_LazyInitializationWithoutDaemon)
+    {
+        ASSERT_TRUE(std::ofstream(config_file) << configured);
+        EXPECT_EQ(Child("storageLazy", name).wait(), 0);
+    }
+
+    TEST_F(StorageTest, CACHE_H_I_J_M_Q_InitializationAndReopening)
+    {
+        simulated_minutes = platform::unknown_offset;
+        Storage storage(path,sizes);
+        simulated_minutes = 345;
+        {
+            auto access = storage.lock();
+            EXPECT_FALSE(access->offsets().valid());
+            LogEntry entry{.message="x"};
+            ASSERT_TRUE(access->write_current(entry));
+            EXPECT_EQ(entry.utc_offset_minutes, platform::unknown_offset);
+        }
+        const Storage refreshed(path);
+        const auto first = storage.lock()->offsets();
+        ASSERT_TRUE(first.valid());
+        EXPECT_EQ(first.minutes[0],345);
+        simulated_minutes = -60;
+        const Storage concurrent(path);
+        EXPECT_EQ(storage.lock()->offsets(), first);
+        storage.lock()->publish_offsets({{1,10},{120},1});
+        const Storage replaced(path);
+        simulated_minutes = 345;
+        const auto second = storage.lock()->offsets();
+        ASSERT_TRUE(second.valid());
+        EXPECT_EQ(second.minutes[0], -60);
+        const auto samples = calendar_samples;
+        {
+            auto access = storage.lock();
+            LogEntry entry{.monotonic_ns=second.edges[1] - access->metadata()->clock.time_base};
+            ASSERT_TRUE(access->write_current(entry));
+            EXPECT_EQ(entry.utc_offset_minutes, platform::unknown_offset);
+        }
+        EXPECT_EQ(samples,calendar_samples);
+    }
+
+    TEST_F(StorageTest, CACHE_N_ConcurrentRecordingAndPublication)
+    {
+        Storage writer(path,sizes);
+        Storage publisher(path);
+        const auto publish = [&](std::int16_t minutes) {
+            publisher.lock()->publish_offsets({{0, UINT64_MAX}, {minutes}, 1});
+        };
+        publish(-300);
+        std::barrier start(2);
+        std::thread maintenance([&] {
+            start.arrive_and_wait();
+            for (int i = 0; i < 200; ++i)
+                publish(i%2 ? 345 : -300);
+        });
+        start.arrive_and_wait();
+        const auto calls = calendar_samples;
+        for (int i = 0; i < 120; ++i) {
+            LogEntry entry{.monotonic_ns=static_cast<std::uint64_t>(i), .message="x"};
+            EXPECT_TRUE(writer.lock()->write_current(entry));
+        }
+        maintenance.join();
+        EXPECT_EQ(calendar_samples,calls);
+        auto access = writer.lock();
+        ASSERT_EQ(access->validate(),RingError::none);
+        const auto reader = access->buffer(0);
+        ASSERT_TRUE(reader);
+        EXPECT_EQ(reader->count(),120u);
+        for (auto record : *reader) {
+            EXPECT_TRUE(record.utc_offset_minutes() == -300 || record.utc_offset_minutes() == 345);
+            EXPECT_EQ(record.message(),"x");
+        }
+    }
+
     TEST_F(StorageTest, ConcurrentDefaultCreationUsesOnePartition)
     {
         ASSERT_TRUE(std::ofstream(config_file) << configured);
@@ -533,6 +652,8 @@ namespace logweaver::impl {
         auto access = data.lock();
         ASSERT_EQ(access->validate(), RingError::none);
         ASSERT_EQ(access->counter(), 200u);
+        EXPECT_GE(access->offsets().minutes[0], 100);
+        EXPECT_LE(access->offsets().minutes[0], 103);
         std::array<int, 4> counts{};
         counter_t expected{};
         const auto reader = access->buffer(0);
@@ -910,7 +1031,7 @@ namespace logweaver::impl {
         const auto bytes = file.bytes();
         for (auto side : {0, 1}) {
             auto config = storage::config_bytes(bytes, side);
-            config[7] = std::byte{6};
+            config[7] = std::byte{7};
             fixture::checksum<storage::Config>(config);
         }
         const std::vector<std::byte> previous(bytes.begin(), bytes.end());
@@ -1049,6 +1170,8 @@ namespace logweaver::impl {
     }
 
     namespace fault {
+
+        platform::OffsetProvider offset_provider() noexcept { return calendar_sample; }
 
         void observe_crc(Blob) noexcept {}
 

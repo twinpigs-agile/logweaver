@@ -1,6 +1,9 @@
 // File: src/platform/clock_windows.cpp
 // SPDX-License-Identifier: Apache-2.0
 #include "clock.hpp"
+#include "offset.hpp"
+
+#include <bit>
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -9,6 +12,25 @@
 
 
 namespace logweaver::impl::platform {
+
+    static std::int16_t platform_offset(std::int64_t seconds) noexcept
+    {
+        constexpr std::int64_t epoch = 11'644'473'600;
+        constexpr std::int64_t ticks = 10'000'000;
+        if (seconds < 0 || seconds > INT64_MAX / ticks - epoch)
+            return unknown_offset;
+        const auto instant = (seconds + epoch) * ticks;
+        const auto file = std::bit_cast<FILETIME>(instant);
+        SYSTEMTIME utc{}, local{};
+        FILETIME civil{};
+        if (!FileTimeToSystemTime(&file, &utc) ||
+            !SystemTimeToTzSpecificLocalTime(nullptr, &utc, &local) ||
+            !SystemTimeToFileTime(&local, &civil))
+            return unknown_offset;
+        return offset_from_seconds((std::bit_cast<std::int64_t>(civil) - instant) / ticks);
+    }
+
+    OffsetProvider system_provider() noexcept { return platform_offset; }
 
     Uuid new_uuid()
     {

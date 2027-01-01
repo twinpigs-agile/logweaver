@@ -26,6 +26,10 @@ research notes and carry no decision status.
 | 0013 | 2026-12-31 | [Pull-based WeaveQL execution](0013-pull-based-weaveql-execution.md) | Accepted |
 | 0014 | 2027-01-01 | [Calendar types and timezone-aware temporal comparisons](0014-calendar-types-and-timezone-aware-temporal-comparisons.md) | Accepted |
 | 0015 | 2027-01-01 | [Fixed UTC offsets for WeaveQL calendar operations](0015-fixed-utc-offsets-for-weaveql-calendar-operations.md) | Accepted |
+| 0016 | 2027-01-01 | [Typed external execution parameters](0016-typed-external-execution-parameters.md) | Accepted |
+| 0017 | 2027-01-01 | [Textual WeaveQL grammar and parser architecture](0017-textual-weaveql-grammar-and-parser-architecture.md) | Accepted |
+| 0018 | 2027-01-01 | [Backend-native case-insensitive text comparison](0018-backend-native-case-insensitive-text-comparison.md) | Accepted |
+| 0019 | 2027-01-01 | [Preservation of original event UTC offsets](0019-preservation-of-original-event-utc-offsets.md) | Accepted |
 
 [ADR 0015](0015-fixed-utc-offsets-for-weaveql-calendar-operations.md) replaces the regional timezone model and boundary rules of [ADR 0014](0014-calendar-types-and-timezone-aware-temporal-comparisons.md). Its logical types, component comparisons and UTC arithmetic remain in force.
 

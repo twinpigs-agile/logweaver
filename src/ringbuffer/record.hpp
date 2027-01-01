@@ -3,6 +3,7 @@
 #pragma once
 
 #include "../severity.hpp"
+#include "../platform/offset.hpp"
 #include "binary.hpp"
 
 #include <array>
@@ -50,6 +51,7 @@ namespace logweaver::impl {
         std::string_view format{};
 
         Blob blob{};
+        std::int16_t utc_offset_minutes{platform::unknown_offset};
 
 
         [[nodiscard]]
@@ -69,9 +71,9 @@ namespace logweaver::impl {
 
     struct RecordHeader {
 
-        // "LGWVREC" + version 7
-        static constexpr std::uint64_t signature_v7 =
-            0x074345525657474CULL;
+        // "LGWVREC" + version 8
+        static constexpr std::uint64_t signature_v8 =
+            0x084345525657474CULL;
 
         std::uint64_t signature{};
 
@@ -100,6 +102,7 @@ namespace logweaver::impl {
         string_size_t tag_size{};
         string_size_t format_size{};
         std::uint8_t severity{static_cast<std::uint8_t>(Severity::info)};
+        std::int16_t utc_offset_minutes{platform::unknown_offset};
 
 
         using Layout = HeaderLayout<
@@ -121,7 +124,8 @@ namespace logweaver::impl {
             &RecordHeader::process_size,
             &RecordHeader::tag_size,
             &RecordHeader::format_size,
-            &RecordHeader::severity
+            &RecordHeader::severity,
+            &RecordHeader::utc_offset_minutes
         >;
 
         static constexpr std::size_t serialized_size =
@@ -148,6 +152,7 @@ namespace logweaver::impl {
         [[nodiscard]] std::uint64_t signature() const noexcept { return field<&RecordHeader::signature>(); }
         [[nodiscard]] counter_t counter() const noexcept { return field<&RecordHeader::counter>(); }
         [[nodiscard]] Severity severity() const noexcept { return static_cast<Severity>(field<&RecordHeader::severity>()); }
+        [[nodiscard]] std::int16_t utc_offset_minutes() const noexcept { return field<&RecordHeader::utc_offset_minutes>(); }
         [[nodiscard]] timestamp_t time_base() const noexcept { return field<&RecordHeader::time_base>(); }
         [[nodiscard]] timestamp_t monotonic_ns() const noexcept { return field<&RecordHeader::monotonic_ns>(); }
         [[nodiscard]] std::uint64_t pid() const noexcept { return field<&RecordHeader::pid>(); }

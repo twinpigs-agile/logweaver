@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Own a shared local file, its coordination object and v7 collection. Creation and opening use [storage synchronization](../storage-synchronization/spec.md).
+Own a shared local file, its coordination object and v8 collection. Creation and opening use [storage synchronization](../storage-synchronization/spec.md).
 
 ## Requirements
 
@@ -70,7 +70,7 @@ Creation SHALL persist a storage UUID and platform clock sample including boot I
 
 ### Requirement: Local file extent
 
-Creation and opening SHALL enforce the complete storage window limit before file creation or mapping and before narrowing the length. Only version 7 is supported during pre-release development. Opening a recognized unsupported version SHALL return unsupported_version without repair, reformatting, deletion or conversion. V7 offsets and counters SHALL retain their serialized widths across applications. Sharing requires compatible synchronization and a representable window for each participant.
+Creation and opening SHALL enforce the complete storage window limit before file creation or mapping and before narrowing the length. Only version 8 is supported during pre-release development. Opening a recognized unsupported version SHALL return unsupported_version without repair, reformatting, deletion or conversion. V8 offsets and counters SHALL retain their serialized widths across applications. Sharing requires compatible synchronization and a representable window for each participant.
 
 #### Scenario: Existing file too large for this application
 
@@ -79,5 +79,14 @@ Creation and opening SHALL enforce the complete storage window limit before file
 
 #### Scenario: Previous encoding
 
-- **WHEN** a version 6 file is opened with version 7 storage
+- **WHEN** a version 7 file is opened with version 8 storage
 - **THEN** opening fails with unsupported_version without changing any original bytes
+
+### Requirement: Initial system timezone
+
+Storage creation and opening SHALL prepare initial intervals outside the lock. Under ownership recheck existing coverage and keep an already current schedule. Failure to acquire offsets SHALL be nonfatal.
+
+#### Scenario: Concurrent opening
+
+- **WHEN** another process publishes current information before the opener acquires storage
+- **THEN** the opener keeps the published intervals

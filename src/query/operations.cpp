@@ -59,6 +59,15 @@ namespace logweaver::impl::query {
             return is(type, integer) || is(type, real);
         }
 
+        bool has_text(const ResultType& type)
+        {
+            if (const auto* tuple = std::get_if<TupleType>(&type.shape))
+                return std::ranges::any_of(tuple->elements, has_text);
+            if (const auto* seq = std::get_if<SequenceType>(&type.shape))
+                return has_text(*seq->element);
+            return is(type, text);
+        }
+
         bool may_compare_null(const ResultType& type)
         {
             const auto* tuple = std::get_if<TupleType>(&type.shape);
@@ -119,9 +128,10 @@ namespace logweaver::impl::query {
             "AND", "OR", "NOT", "IS NULL", "IS NOT NULL", "IN", "NOT IN", "EXISTS",
             "list", "tuple", "contains", "starts_with", "ends_with", "like", "concat", "substring",
             "length", "lower", "upper", "trim", "abs", "round", "floor", "ceil", "sqrt", "power",
-            "COUNT", "SUM", "MIN", "MAX", "AVG", "FIRST", "LAST", "SINGLE", "date", "tod"
+            "COUNT", "SUM", "MIN", "MAX", "AVG", "FIRST", "LAST", "SINGLE", "date", "tod",
+            "unary +", "&", "|", "^", "~", "<<", ">>"
         };
-        static_assert(op_names.size() == static_cast<std::size_t>(Opcode::extract_tod) + 1);
+        static_assert(op_names.size() == static_cast<std::size_t>(Opcode::shift_right) + 1);
 
         [[noreturn]] void fail(Opcode op, std::string message, Error code = Error::type_mismatch)
         {
@@ -146,6 +156,7 @@ namespace logweaver::impl::query {
                 least = 1;
                 break;
             case extract_date: case extract_tod:
+            case positive: case bit_not:
             case negate: case logical_not: case is_null: case is_not_null: case exists:
             case length: case lower: case upper: case trim: case abs: case floor: case ceil: case sqrt:
             case count: case sum: case min: case max: case avg: case first: case last: case single:
@@ -264,6 +275,13 @@ namespace logweaver::impl::query {
                     fail(op, "incompatible types " + type_name(type) + " and " + type_name(next));
             };
             switch (op) {
+            case positive:
+                require(0, numeric(*args[0]) || is(*args[0], duration), "number or duration");
+                return *args[0];
+            case bit_and: case bit_or: case bit_xor: case bit_not: case shift_left: case shift_right:
+                for (std::size_t i = 0; i < args.size(); ++i)
+                    require(i, is(*args[i], integer), "integer");
+                return {integer, nullable || op == shift_left || op == shift_right};
             case extract_date: case extract_tod:
                 if (!is(*args[0], timestamp))
                     fail(op, "requires a timestamp, got " + type_name(*args[0]));
@@ -354,6 +372,13 @@ namespace logweaver::impl::query {
         if (static_cast<std::size_t>(code) >= op_names.size())
             throw SemanticError(Error::invalid_node, "Unknown opcode", code);
         check_arity(code, op.operands.size());
+        if (op.nocase) {
+            const bool valid = (code >= Opcode::equal && code <= Opcode::greater_equal) ||
+                               code == Opcode::in || code == Opcode::not_in ||
+                               (code >= Opcode::contains && code <= Opcode::like);
+            if (!valid || (!has_text(op.operands[0].type) && !has_text(op.operands[1].type)))
+                fail(code, "NOCASE requires a text comparison");
+        }
         if (code == Opcode::exists) {
             const auto& input = op.operands[0].type;
             if (!std::holds_alternative<SequenceType>(input.shape))
@@ -391,7 +416,7 @@ namespace logweaver::impl::query {
                 throw SemanticError(Error::mixed_directions, "Comparison chain changes direction", op);
         }
 
-        AnalyzedComparisonChain chain{{}, input.operators};
+        AnalyzedComparisonChain chain{{}, input.operators, input.nocase};
         chain.operands.reserve(input.operands.size());
         Alignment alignment;
         ResultType type{boolean};
@@ -400,8 +425,11 @@ namespace logweaver::impl::query {
             const auto code = input.operators[i ? i - 1 : 0];
             const auto& operand = chain.operands.emplace_back(expression(input.operands[i], source));
             const auto& current = alignment.element(operand, code);
-            if (previous)
+            if (previous) {
                 type.nullable |= comparison(code, *previous, current).nullable;
+                if (input.nocase && !has_text(*previous) && !has_text(current))
+                    fail(code, "NOCASE requires text on every edge");
+            }
             previous = &current; // Stable in the reserved vector.
         }
         return {std::move(chain), alignment.lift(std::move(type)), alignment.source};
