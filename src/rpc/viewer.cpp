@@ -192,6 +192,8 @@ namespace logweaver::impl::rpc
     }
     void Tab::cancel()
     {
+        if (controller)
+            controller->suspend(false);
         cancel(Range::history);
         cancel(Range::arrivals);
         if (state)
@@ -200,12 +202,14 @@ namespace logweaver::impl::rpc
     void Tab::close()
     {
         cancel();
+        controller.reset();
         state.reset();
     }
     void Tab::replace(Input input)
     {
         cancel();
         auto& s = *state;
+        controller.reset();
         auto next = std::make_shared<State>(std::move(input), s.history.limit, s.minutes, s.history.direction,
                                             s.cache, s.interval);
         next->epoch = s.epoch;
@@ -387,13 +391,14 @@ namespace logweaver::impl::rpc
     {
         size_t payload(const q::RetrievedEvent& e)
         {
-            return sizeof(e) + e.hostname.size() + e.process.size() + e.tag.size() + e.message.size() +
-                   e.attachment.format.size();
+            return viewer::bodyBytes(e);
         }
         // Estimate both LRU and hash nodes, shared owner and bucket link.
         size_t charge(const q::RetrievedEvent& e)
         {
-            return payload(e) + sizeof(int64_t) + sizeof(EventPtr) + 8 * sizeof(void*);
+            constexpr size_t overhead = sizeof(int64_t) + sizeof(EventPtr) + 8 * sizeof(void*);
+            auto bytes = payload(e);
+            return bytes > SIZE_MAX - overhead ? SIZE_MAX : bytes + overhead;
         }
     } // namespace
 
@@ -401,6 +406,8 @@ namespace logweaver::impl::rpc
     {
         if (restored || !history || current.database_id != history->database_id ||
             current.last_ingestion_id < history->last_ingestion_id) {
+            for (auto* controller : controllers)
+                controller->invalidate();
             history = std::make_shared<DatabaseState>(current);
             index.clear();
             recent.clear();
@@ -438,6 +445,12 @@ namespace logweaver::impl::rpc
         }
         retained += bytes;
         return event;
+    }
+
+    ViewportController& Tab::openViewport(viewer::ViewportLimits limits)
+    {
+        controller.reset(new ViewportController(*live().cache, limits));
+        return *controller;
     }
 
     struct Tab::Lookup : std::enable_shared_from_this<Lookup> {

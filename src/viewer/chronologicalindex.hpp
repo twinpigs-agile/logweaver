@@ -48,6 +48,7 @@ namespace logweaver::impl::viewer {
         ChronologicalIndex(const ChronologicalIndex&) = delete;
         ChronologicalIndex& operator=(const ChronologicalIndex&) = delete;
 
+        std::shared_ptr<const Uuid> selection() const noexcept { return selection_; }
         std::size_t size() const noexcept { return past_.size() + future_.size(); }
         bool empty() const noexcept { return size() == 0; }
         std::size_t past_size() const noexcept { return past_.size(); }

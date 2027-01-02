@@ -241,8 +241,14 @@ per committed match before capacity slack and bodies. The future viewport can dr
 ranges by passing the visible IDs in presentation order to lookup.
 Do not treat a missing slot as the end of a range.
 
-Keep payloads in a separate bounded cache shared by tabs using the same
-database instance. Key entries by `(database_id, ingestion_id)`.
+V0.1 implements [two levels of body retention](viewer-prefetch.md)
+under [ADR 0029](adr/0029-viewport-prefetch.md). Share a bounded LRU
+within one continuous history. Each active tab also holds references
+near its visible chronological rows. An inspection window may hold the
+same immutable event independently. Keep text and bodies out of index
+entries. Painting must never initiate any retrieval or block on RPC.
+Read local cells and use the original timestamp with placeholders while
+the controller resolves missing bodies. Key entries by `(database_id, ingestion_id)`.
 Evicting a message leaves the event index intact. Connection management
 must invalidate caches, indexes and continuations when a database is
 replaced or continuity cannot be established. A path alone cannot prove
@@ -282,6 +288,11 @@ selection or pagination.
 Keep a bounded window of display records around the visible region. Fetch
 historical pages as needed and release records outside the useful window.
 Use [stable viewport anchoring](#stable-viewport-anchoring) while browsing.
-Leaving Follow Tail restores user-controlled navigation. The Qt model, prefetch strategy and final
+Leaving Follow Tail restores user-controlled navigation. [V0.1.1](viewer-prefetch.md#preview-and-settling) distinguishes dragging
+from immediate jumps. The owner can preview timestamps without asking
+for bodies, then activate the final position. The configurable 100 ms
+quiet interval applies to rapid wheel and keyboard input only. See
+[interaction timing](viewer-navigation.md#interaction-timing).
+The Qt model, gesture handling and final
 interaction tuning are open. The [native session and viewer](rpc-protocol.md#native-session-and-viewer)
 define current cache limits, notification pacing and ownership.

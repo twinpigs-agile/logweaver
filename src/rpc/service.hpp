@@ -48,6 +48,8 @@ namespace logweaver::impl::rpc
         Usage usage;
 #ifdef LOGWEAVER_RPC_TESTING
         unsigned eventCalls{}, commitWakes{};
+        uint64_t eventPositions{};
+        std::function<kj::Promise<void>()> delayEventReply;
         std::function<void()> beforeRearm, disconnected;
         Publisher* mirrorState{};
 #endif

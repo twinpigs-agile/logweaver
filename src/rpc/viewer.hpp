@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 #include "session.hpp"
+#include "../viewer/viewport.hpp"
 #include <chrono>
 #include <list>
 #include <mutex>
@@ -24,10 +25,14 @@ namespace logweaver::impl::rpc
 
     using EventPtr = std::shared_ptr<const q::RetrievedEvent>;
 
+    class ViewportController;
+
     // One KJ thread and one established database history per shared cache.
     class EventCache
     {
         friend class Tab;
+        friend class ViewportController;
+        std::vector<ViewportController*> controllers; // Registered for the controller lifetime.
         using Entries = std::list<EventPtr>;
         Entries recent;
         std::unordered_map<int64_t, Entries::iterator> index;
@@ -48,6 +53,49 @@ namespace logweaver::impl::rpc
         EventCache& operator=(const EventCache&) = delete;
         size_t bytes() const { return retained; }
         size_t size() const { return recent.size(); }
+    };
+
+    // Owned by a Tab. Same KJ loop as its Session and EventCache.
+    class ViewportController
+    {
+        friend class Tab;
+        friend class EventCache;
+        struct Flight;
+        struct Job {
+            std::shared_ptr<Flight> source;
+            kj::Promise<void> branch;
+        };
+        using Ticket = viewer::Ticket;
+        EventCache& cache;
+        std::weak_ptr<const DatabaseState> epoch, connection;
+        Session* client{};
+        viewer::ViewportCache local;
+        std::unordered_map<Ticket, Job> jobs;
+        kj::Own<kj::PromiseFulfiller<void>> waiter;
+        struct Counters { uint64_t calls{}, positions{}; };
+        std::shared_ptr<Counters> sent = std::make_shared<Counters>();
+
+        explicit ViewportController(EventCache&, viewer::ViewportLimits);
+        void invalidate();
+        void pump(Ticket executing = 0);
+        void finish(Ticket, const Result*);
+        void signal();
+
+    public:
+        using Clock = viewer::ViewportCache::Clock;
+        ~ViewportController() noexcept(false);
+        void update(Session&, const viewer::ChronologicalIndex&, size_t first, size_t count,
+                    viewer::Motion = viewer::Motion::infer, Clock::time_point now = Clock::now());
+        // Arm one wakeup from data().settleDue(). Pass immediate on release.
+        bool settle(Session&, const viewer::ChronologicalIndex&, Clock::time_point now = Clock::now(),
+                    bool immediate = false);
+        void suspend(bool release = true);
+        void retry();
+        const viewer::ViewportCache& data() const { return local; }
+        std::vector<q::EventIndexEntry> changes() { return local.changes(); }
+        kj::Promise<void> onChange();
+        uint64_t rpcCalls() const { return sent->calls; }
+        uint64_t rpcPositions() const { return sent->positions; }
     };
 
     struct Viewport {
@@ -101,6 +149,8 @@ namespace logweaver::impl::rpc
         std::optional<Clock::time_point> refreshDue() const;
         bool refresh(Session&, bool immediate = false, Clock::time_point now = Clock::now());
 
+        // Valid until close(), replace(), lost continuity or another openViewport().
+        ViewportController& openViewport(viewer::ViewportLimits = {});
         kj::Promise<Viewport> visible(Session&, Range, size_t first, size_t count);
         kj::Promise<Viewport> lookup(Session&, std::span<const int64_t>);
         EventPtr cached(Uuid database, int64_t id) const;
@@ -109,6 +159,7 @@ namespace logweaver::impl::rpc
         struct State;
         struct Lookup;
         std::shared_ptr<State> state;
+        std::unique_ptr<ViewportController> controller;
         kj::Promise<Result> history = nullptr, arrivals = nullptr;
         kj::Promise<Result>& operation(Range r) { return r == Range::history ? history : arrivals; }
         State& live() const;

@@ -67,3 +67,69 @@ Presentation SHALL consume committed entries from either retrieval range without
 
 - **WHEN** Follow Tail is active and an arrival predates the latest visible event
 - **THEN** align the newest materialized chronological row at the bottom regardless of the ordinary anchor position
+
+### Requirement: Local viewport ownership
+
+Each tab SHALL retain immutable body references under separate count and byte limits, prefer visible rows and evict by logical row distance. Painting SHALL only inspect bounded local state without initiating retrieval, waiting for RPC or rebuilding the presentation.
+
+#### Scenario: Partially ready view
+
+- **WHEN** some bodies are available while others are unrequested, loading, missing or failed
+- **THEN** expose each state locally with the original key and report changed identities for targeted redraw
+
+#### Scenario: Visible pressure
+
+- **WHEN** simultaneous large events exceed normal and additional bounded visible capacity
+- **THEN** keep admitted bodies, expose pressure for the remainder and avoid automatic refetch loops
+
+#### Scenario: Chronological insertion
+
+- **WHEN** an anchor moves after backfill or late arrivals
+- **THEN** reuse matching identities, recompute proximity around the restored range and fetch only relevant misses
+
+### Requirement: Bounded viewport demand
+
+Updates SHALL coalesce demand and prioritize visible over adjacent and speculative rows, bounding queued and active work independently of total index size.
+
+#### Scenario: Rapid reversal
+
+- **WHEN** the user reverses scrolling and then stops
+- **THEN** bias demand toward motion, rebalance on explicit stop, retain useful overlap and discard obsolete demand without periodic wakeups
+
+#### Scenario: Inactive tab
+
+- **WHEN** the owner suspends a tab and trims local ownership
+- **THEN** stop its speculative activity while preserving the lightweight index and independent inspection snapshots
+
+### Requirement: Affordable visible recovery
+
+The owner SHALL reconsider previously pressure-refused visible rows against current count and byte budgets, prefer visible demand and reuse compatible ownership before new retrieval.
+
+#### Scenario: Window shrinks to previously refused rows
+
+- **WHEN** 100 visible bodies with 384 KiB messages fill both standard budgets and the viewport shrinks to the last 16 refused rows
+- **THEN** recover all 16 automatically while respecting the ordinary and additional limits
+
+#### Scenario: Stable refusals
+
+- **WHEN** unchanged demand is submitted repeatedly or inspected locally
+- **THEN** avoid repeated requests for unaffordable bodies and leave unrelated terminal outcomes closed
+
+### Requirement: Explicit preview and navigation settling
+
+Preview SHALL expose current keys and available immutable bodies without issuing new requests. Rapid motion SHALL replace one monotonic deadline with a configurable delay of 100 ms by default.
+
+#### Scenario: Held drag
+
+- **WHEN** dragging pauses across several loop turns
+- **THEN** remain in preview until release, then immediately admit only the latest demand with normal prefetch
+
+#### Scenario: Index changes during rapid motion
+
+- **WHEN** rapid movement resets the deadline and historical or incremental materialization repositions the anchor
+- **THEN** preserve suppression and the last movement deadline, allowing explicit completion or settlement at the deadline
+
+#### Scenario: Ordinary navigation
+
+- **WHEN** displaying initial results, scrolling normally, following the tail or jumping explicitly
+- **THEN** admit visible misses immediately and suppress neighborhood demand for jump only

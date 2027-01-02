@@ -510,6 +510,369 @@ namespace logweaver::impl::rpc
             EXPECT_EQ(cache->size(), 0u);
         }
 
+        void fillIndex(viewer::ChronologicalIndex& index, int count)
+        {
+            std::vector<q::EventIndexEntry> entries;
+            for (int64_t i = 1; i <= count; ++i)
+                entries.push_back({i, {i}});
+            index.insert(std::move(entries));
+        }
+
+        void settled(ViewportController& controller, View& v)
+        {
+            while (controller.data().outstanding())
+                controller.onChange().wait(v.w);
+        }
+
+        TEST(Viewer, IndependentPrefetchAndLocalRendering)
+        {
+            View v(90);
+            Tab tab(all, 10);
+            tab.reconnect(v.state);
+            viewer::ChronologicalIndex index(v.state.database_id);
+            fillIndex(index, 90);
+            viewer::ViewportLimits limits;
+            limits.screens = 1;
+            limits.visibleBatch = 4;
+            auto& c = tab.openViewport(limits);
+            c.update(v.session, index, 40, 8);
+            EXPECT_EQ(c.data().outstanding(), 3u);
+            c.changes();
+            settled(c, v);
+            EXPECT_EQ(c.changes().size(), 8u);
+            EXPECT_EQ(c.rpcPositions(), 24u);
+            EXPECT_EQ(v.server.metrics.eventCalls, 3u);
+            for (int n = 0; n < 50; ++n) {
+                for (int i = 40; i < 48; ++i) {
+                    auto slot = c.data().lookup(index[i]);
+                    ASSERT_TRUE(slot.event);
+                    EXPECT_EQ(slot.event->counter, i + 1);
+                    EXPECT_EQ(slot.event->attachment.size, 3u);
+                }
+            }
+            c.update(v.session, index, 40, 8);
+            EXPECT_EQ(c.data().outstanding(), 0u);
+            EXPECT_EQ(c.rpcCalls(), 3u);
+            c.update(v.session, index, 41, 8, viewer::Motion::still);
+            EXPECT_TRUE(c.data().lookup(index[48]).event);
+            settled(c, v);
+            EXPECT_EQ(c.rpcPositions(), 25u);
+            EXPECT_EQ(v.server.metrics.eventCalls, 4u);
+            c.update(v.session, index, 0, 5);
+            c.update(v.session, index, 80, 5);
+            settled(c, v);
+            EXPECT_GT(c.data().stats().cancelled, 0u);
+            EXPECT_FALSE(c.data().lookup(index[0]).event);
+            EXPECT_EQ(c.data().lookup(index[80]).event->counter, 81);
+            c.suspend();
+            EXPECT_EQ(c.data().usage().entries, 0u);
+            EXPECT_EQ(index.size(), 90u);
+        }
+
+        TEST(Viewer, PreviewAcrossTurnsThenImmediateRelease)
+        {
+            using viewer::Motion;
+            View v(1000);
+            Tab t(all, 10);
+            t.reconnect(v.state);
+            viewer::ChronologicalIndex index(v.state.database_id);
+            fillIndex(index, 1000);
+            auto& c = t.openViewport();
+            auto now = Tab::Clock::time_point{};
+            for (size_t i = 0; i < 1000; i += 10) {
+                c.update(v.session, index, i, 10, Motion::preview, now);
+                ASSERT_TRUE(std::holds_alternative<DatabaseState>(v.session.state().wait(v.w)));
+                now += 200ms;
+                EXPECT_FALSE(c.settle(v.session, index, now));
+                EXPECT_FALSE(c.data().settleDue());
+                EXPECT_EQ(c.data().lookup(index[i]).key.time.ns, int64_t(i + 1));
+                EXPECT_FALSE(c.data().lookup(index[i]).event);
+                EXPECT_EQ(c.data().outstanding(), 0u);
+                EXPECT_EQ(c.data().demand(), 10u);
+            }
+            c.retry();
+            EXPECT_EQ(v.server.metrics.eventCalls, 0u);
+            EXPECT_EQ(v.server.metrics.eventPositions, 0u);
+            EXPECT_TRUE(c.settle(v.session, index, now, true));
+            settled(c, v);
+            EXPECT_EQ(v.server.metrics.eventCalls, 3u);
+            EXPECT_EQ(v.server.metrics.eventPositions, 30u);
+            EXPECT_EQ(c.data().lookup(index[999]).event->ingestion_id, 1000);
+            EXPECT_FALSE(c.settle(v.session, index, now, true));
+            c.update(v.session, index, 993, 5, Motion::preview);
+            EXPECT_TRUE(c.data().lookup(index[995]).event);
+            EXPECT_TRUE(c.settle(v.session, index, now, true));
+            settled(c, v);
+            EXPECT_EQ(v.server.metrics.eventPositions, 30u);
+        }
+
+        TEST(Viewer, RapidMovementAndDatabaseClockAreIndependent)
+        {
+            using viewer::Motion;
+            View v(60);
+            Tab t(all, 60);
+            t.reconnect(v.state);
+            v.page(t, Mode::initial);
+            viewer::ChronologicalIndex index(v.state.database_id);
+            index.insert(t.entries());
+            auto& c = t.openViewport();
+            auto now = Tab::Clock::time_point{};
+            v.add(1);
+            t.notify(v.state, now);
+            EXPECT_EQ(t.refreshDue(), now + 500ms);
+            for (int i = 0; i < 10; ++i) {
+                c.update(v.session, index, 20 + i, 5, Motion::rapid, now + i * 50ms);
+                EXPECT_FALSE(c.settle(v.session, index, now + i * 50ms + 49ms));
+                v.session.state().wait(v.w);
+            }
+            EXPECT_EQ(c.data().settleDue(), now + 550ms);
+            EXPECT_FALSE(t.refresh(v.session, false, now + 499ms));
+            ASSERT_TRUE(t.refresh(v.session, false, now + 500ms));
+            ASSERT_TRUE(ok(t.wait(v.w, arrivals)));
+            EXPECT_EQ(t.acknowledged(), 61);
+            index.insert(t.entries(arrivals));
+            c.update(v.session, index, 29, 4, Motion::materialize, now + 540ms);
+            EXPECT_EQ(c.data().settleDue(), now + 550ms);
+            EXPECT_FALSE(c.settle(v.session, index, now + 549ms));
+            EXPECT_EQ(v.server.metrics.eventCalls, 0u);
+            EXPECT_EQ(v.server.metrics.eventPositions, 0u);
+            ASSERT_TRUE(c.settle(v.session, index, now + 550ms));
+            settled(c, v);
+            EXPECT_EQ(v.server.metrics.eventPositions, 20u);
+            EXPECT_EQ(v.server.metrics.eventCalls, 3u);
+            EXPECT_EQ(c.data().lookup(index[29]).event->ingestion_id, 30);
+            EXPECT_FALSE(c.data().settleDue());
+            EXPECT_FALSE(t.refreshDue());
+        }
+
+        TEST(Viewer, PreviewDetachesFromDelayedSharedResponse)
+        {
+            View v(100);
+            auto shared = std::make_shared<EventCache>();
+            Tab a(all, 5, 0, q::Direction::ascending, shared), b(all, 5, 0, q::Direction::ascending, shared);
+            a.reconnect(v.state);
+            b.reconnect(v.state);
+            viewer::ChronologicalIndex index(v.state.database_id);
+            fillIndex(index, 100);
+            viewer::ViewportLimits limits;
+            limits.requests = 1;
+            auto& ca = a.openViewport(limits);
+            limits.screens = 0;
+            auto& cb = b.openViewport(limits);
+            auto gate = kj::newPromiseAndFulfiller<void>();
+            bool pending{};
+            v.server.metrics.delayEventReply = [&] {
+                pending = true;
+                return kj::mv(gate.promise);
+            };
+            ca.update(v.session, index, 40, 5);
+            cb.update(v.session, index, 40, 5);
+            until(v.io, [&] { return pending; });
+            ASSERT_EQ(v.server.metrics.eventCalls, 1u);
+            ca.update(v.session, index, 70, 5, viewer::Motion::preview);
+            EXPECT_EQ(ca.data().outstanding(), 0u);
+            v.session.state().wait(v.w);
+            v.server.metrics.delayEventReply = {};
+            gate.fulfiller->fulfill();
+            settled(cb, v);
+            v.session.state().wait(v.w);
+            EXPECT_TRUE(ca.data().previewing());
+            EXPECT_FALSE(ca.data().lookup(index[40]).event);
+            EXPECT_EQ(cb.data().lookup(index[40]).event->ingestion_id, 41);
+            EXPECT_EQ(v.server.metrics.eventCalls, 1u);
+            EXPECT_EQ(v.server.metrics.eventPositions, 5u);
+            ca.update(v.session, index, 42, 5, viewer::Motion::preview);
+            EXPECT_EQ(ca.data().lookup(index[42]).event, cb.data().lookup(index[42]).event);
+            EXPECT_FALSE(ca.data().lookup(index[46]).event);
+            ca.update(v.session, index, 42, 5, viewer::Motion::jump);
+            settled(ca, v);
+            EXPECT_EQ(v.server.metrics.eventPositions, 7u);
+        }
+
+        TEST(Viewer, PressureRecoveryUsesSharedBody)
+        {
+            View v(20);
+            Tab t(all, 10);
+            t.reconnect(v.state);
+            viewer::ChronologicalIndex index(v.state.database_id);
+            fillIndex(index, 20);
+            viewer::ViewportLimits config;
+            config.entries = 1;
+            config.overflowEntries = 0;
+            auto& c = t.openViewport(config);
+            c.update(v.session, index, 0, 2);
+            settled(c, v);
+            ASSERT_EQ(c.data().lookup(index[1]).problem, viewer::Problem::pressure);
+            auto body = t.cached(v.state.database_id, 2);
+            ASSERT_TRUE(body);
+            c.update(v.session, index, 0, 2);
+            EXPECT_FALSE(c.data().lookup(index[1]).event);
+            c.update(v.session, index, 1, 1);
+            EXPECT_EQ(c.data().lookup(index[1]).event, body);
+            EXPECT_EQ(c.data().outstanding(), 0u);
+            EXPECT_EQ(v.server.metrics.eventCalls, 1u);
+            EXPECT_EQ(v.server.metrics.eventPositions, 2u);
+        }
+
+        TEST(Viewer, ImmediateActionsAndPreviewLifecycle)
+        {
+            using viewer::Motion;
+            View v(100);
+            Tab t(all, 10);
+            t.reconnect(v.state);
+            viewer::ChronologicalIndex index(v.state.database_id);
+            fillIndex(index, 100);
+            viewer::ViewportLimits limits;
+            limits.screens = 0;
+            auto& c = t.openViewport(limits);
+            auto now = Tab::Clock::time_point{};
+            for (size_t first : {10, 30}) { // Explicit search result and bookmark.
+                c.update(v.session, index, 60, 5, Motion::rapid, now);
+                c.update(v.session, index, first, 5, Motion::jump, now);
+                EXPECT_FALSE(c.data().settleDue());
+                EXPECT_EQ(c.data().outstanding(), 1u);
+                settled(c, v);
+                EXPECT_EQ(c.data().lookup(index[first]).event->ingestion_id, int64_t(first + 1));
+            }
+            c.update(v.session, index, 31, 5);
+            settled(c, v);
+            EXPECT_EQ(v.server.metrics.eventPositions, 11u);
+            c.update(v.session, index, 60, 5, Motion::rapid, now);
+            ASSERT_TRUE(c.settle(v.session, index, now + 1ms, true));
+            settled(c, v);
+            c.update(v.session, index, 80, 2, Motion::rapid, now);
+            c.suspend();
+            EXPECT_FALSE(c.settle(v.session, index, now + 1s));
+            c.update(v.session, index, 80, 2, Motion::rapid, now);
+            EXPECT_TRUE(t.reconnect(v.session.connect(v.port)));
+            EXPECT_FALSE(c.settle(v.session, index, now + 1s));
+            c.update(v.session, index, 80, 2, Motion::rapid, now);
+            t.replace(all);
+            t.openViewport().update(v.session, index, 80, 2, Motion::rapid, now);
+            EXPECT_FALSE(t.reconnect(v.state, true));
+            t.openViewport().update(v.session, index, 80, 2, Motion::rapid, now);
+            t.close();
+            v.session.state().wait(v.w);
+            EXPECT_EQ(v.server.metrics.eventCalls, 4u);
+            EXPECT_EQ(v.server.metrics.eventPositions, 16u);
+        }
+
+        TEST(Viewer, RapidJumpSendsOnlyFinalVisibleDemand)
+        {
+            View v(1000);
+            Tab t(all, 10);
+            t.reconnect(v.state);
+            viewer::ChronologicalIndex index(v.state.database_id);
+            fillIndex(index, 1000);
+            auto& c = t.openViewport();
+            for (size_t i = 0; i < 1000; i += 10)
+                c.update(v.session, index, i, 10, viewer::Motion::jump);
+            EXPECT_EQ(c.rpcCalls(), 0u);
+            EXPECT_EQ(c.data().stats().cancelled, 99u);
+            settled(c, v);
+            EXPECT_EQ(c.rpcCalls(), 1u);
+            EXPECT_EQ(c.rpcPositions(), 10u);
+            EXPECT_EQ(v.server.metrics.eventCalls, 1u);
+            EXPECT_EQ(c.data().lookup(index[999]).event->counter, 1000);
+            c.update(v.session, index, 990, 10, viewer::Motion::still);
+            settled(c, v);
+            EXPECT_EQ(c.rpcPositions(), 30u);
+            EXPECT_EQ(v.server.metrics.eventCalls, 3u);
+        }
+
+        TEST(Viewer, SharedFlightAndHistoryLifetime)
+        {
+            View v(20);
+            auto shared = std::make_shared<EventCache>(4096, 1);
+            Tab a(all, 5, 0, q::Direction::ascending, shared), b(all, 5, 0, q::Direction::ascending, shared);
+            a.reconnect(v.state);
+            b.reconnect(v.state);
+            viewer::ChronologicalIndex index(v.state.database_id);
+            fillIndex(index, 20);
+            viewer::ViewportLimits limits;
+            limits.screens = 0;
+            auto& ca = a.openViewport(limits);
+            auto& cb = b.openViewport(limits);
+            ca.update(v.session, index, 0, 3);
+            cb.update(v.session, index, 0, 3);
+            EXPECT_EQ(ca.rpcCalls() + cb.rpcCalls(), 0u);
+            a.close();
+            settled(cb, v);
+            EXPECT_EQ(v.server.metrics.eventCalls, 1u);
+            auto inspected = cb.data().lookup(index[0]).event;
+            ASSERT_TRUE(inspected);
+            EXPECT_FALSE(b.cached(v.state.database_id, 1));
+            Tab other(all, 5, 0, q::Direction::ascending, shared);
+            other.reconnect(v.state);
+            auto& peer = other.openViewport(limits);
+            peer.update(v.session, index, 0, 3);
+            EXPECT_EQ(peer.data().lookup(index[0]).event, inspected);
+            EXPECT_EQ(peer.rpcCalls(), 0u);
+            v.sql("DELETE FROM events WHERE ingestion_id IN (1,6)");
+            peer.update(v.session, index, 5, 1);
+            settled(peer, v);
+            EXPECT_EQ(peer.data().lookup(index[5]).state, viewer::Readiness::missing);
+            peer.update(v.session, index, 5, 1);
+            EXPECT_EQ(peer.rpcCalls(), 1u);
+            EXPECT_TRUE(b.reconnect(v.session.connect(v.port)));
+            cb.update(v.session, index, 0, 1);
+            EXPECT_EQ(cb.data().lookup(index[0]).event, inspected);
+            cb.update(v.session, index, 8, 2);
+            EXPECT_FALSE(other.reconnect(v.state, true));
+            EXPECT_FALSE(b.valid());
+            EXPECT_EQ(cb.data().outstanding(), 0u);
+            EXPECT_FALSE(cb.data().lookup(index[0]).event);
+            EXPECT_EQ(shared->size(), 0u);
+            EXPECT_FALSE(b.reconnect(v.state));
+            auto& restored = b.openViewport(limits);
+            restored.update(v.session, index, 0, 1);
+            settled(restored, v);
+            EXPECT_EQ(restored.data().lookup(index[0]).state, viewer::Readiness::missing);
+            EXPECT_EQ(inspected->ingestion_id, 1);
+            restored.update(v.session, index, 7, 1);
+            EXPECT_FALSE(b.reconnect({{7, 8}, 1}));
+            EXPECT_EQ(shared->size(), 0u);
+        }
+
+        TEST(Viewer, ControllerSplitAndDisconnect)
+        {
+            auto smallLimits = small();
+            smallLimits.native.max_event_ids = 2;
+            smallLimits.native.max_event_bytes = sizeof(q::RetrievedEvent) + 20;
+            smallLimits.event_bytes = 512;
+            smallLimits.single_bytes = 4096;
+            View v(10, smallLimits);
+            v.sql("UPDATE events SET message=printf('%06000d',1) WHERE ingestion_id=4");
+            Tab t(all, 5);
+            t.reconnect(v.state);
+            viewer::ChronologicalIndex index(v.state.database_id);
+            fillIndex(index, 10);
+            viewer::ViewportLimits limits;
+            limits.screens = 0;
+            limits.requests = 1;
+            auto& c = t.openViewport(limits);
+            c.update(v.session, index, 0, 4);
+            settled(c, v);
+            EXPECT_EQ(v.server.metrics.eventCalls, 7u);
+            EXPECT_EQ(c.data().lookup(index[3]).problem, viewer::Problem::oversized);
+            for (int i = 0; i < 3; ++i)
+                EXPECT_EQ(c.data().lookup(index[i]).event->ingestion_id, i + 1);
+            c.update(v.session, index, 0, 4);
+            EXPECT_EQ(c.rpcCalls(), 7u);
+            c.update(v.session, index, 5, 2);
+            v.session.close();
+            settled(c, v);
+            EXPECT_EQ(c.data().lookup(index[5]).problem, viewer::Problem::disconnected);
+            EXPECT_TRUE(t.reconnect(v.session.connect(v.port)));
+            c.update(v.session, index, 5, 2);
+            c.retry();
+            settled(c, v);
+            EXPECT_EQ(c.data().lookup(index[6]).event->ingestion_id, 7);
+            c.update(v.session, index, 8, 2);
+            t.replace(all);
+            EXPECT_FALSE(t.cached(v.state.database_id, 9));
+        }
+
         TEST(Viewer, SplitOnlySizeFailures)
         {
             auto limits = small();
@@ -550,6 +913,16 @@ namespace logweaver::impl::rpc
             auto failure = blocked.lookup(busy.session, Ids{2, 3}).wait(busy.w);
             EXPECT_TRUE(limited(failure.result));
             EXPECT_EQ(busy.server.metrics.eventCalls, 2u);
+            viewer::ChronologicalIndex index(busy.state.database_id);
+            fillIndex(index, 10);
+            viewer::ViewportLimits config;
+            config.screens = 0;
+            auto& c = blocked.openViewport(config);
+            c.update(busy.session, index, 1, 2);
+            settled(c, busy);
+            EXPECT_EQ(c.data().lookup(index[1]).problem, viewer::Problem::admission);
+            EXPECT_EQ(c.rpcCalls(), 1u);
+            EXPECT_EQ(busy.server.metrics.eventCalls, 3u);
         }
 
         TEST(Publication, CoalescedWakeAndRearm)

@@ -174,11 +174,39 @@ after a move. A missing position can be pruned while preserving the anchor
 by identity. See [index ownership and invalidation](viewer-design.md#ownership-from-delivery-to-display).
 
 Pass the same event cache to tabs sharing a verified database history.
-For each move, capture the ordered IDs. The newest request is authoritative.
+The [viewport controller](viewer-prefetch.md) reconciles stable keys after
+anchor restoration. [Preview](viewer-prefetch.md#preview-and-settling)
+throughout a scrollbar drag, even when the pointer pauses. On release
+activate the latest position immediately. A future horizontal time control
+can use the same gesture. Explicit jumps to a search result or bookmark
+fetch visible misses immediately. Suspend inactive tabs.
+Painting only reads local state and must never initiate an RPC or wait
+for one, including while a visible body is missing.
+
+For the single-result Tab lookup API, capture the ordered IDs.
+The newest request is authoritative.
 Check the returned viewport's `current()` immediately before using it.
 A later index block leaves this request valid. A late response to a
 previous move must not redraw the table or evict the current results.
 An inspection window can keep its own event alive after eviction.
+
+### Interaction timing
+
+| Intent supplied by the caller | Body retrieval |
+| --- | --- |
+| Initial display, ordinary slow scrolling | Immediately, with ordinary prefetch |
+| Rapid continuous wheel or keyboard movement | Cache-only preview until 100 ms after the last movement by default, configurable |
+| Held scrollbar, including intermediate pauses | Cache-only preview until release, then immediate normal loading |
+| Explicit search hit or bookmark | Immediate jump, visible only |
+| Explicit inspection | Look up the requested event immediately outside painting |
+| Automatic Follow Tail | Immediately after updating the index and resolving the newest edge |
+| Historical or incremental materialization during navigation | Restore the anchor, update the range and preserve the interaction and deadline |
+
+The caller classifies the gesture. Resizing a preview or receiving a
+database batch does not count as new input. Arm at most one monotonic
+deadline for rapid movement. Leave the independent 500 ms automatic
+incremental scheduler running. Ongoing commits must not starve the
+final body request.
 
 ## Restoring the viewport
 

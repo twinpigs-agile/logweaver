@@ -139,8 +139,11 @@ Each new selection has a distinct token even across tabs sharing a UUID.
 An anchor holds no vector storage. See [navigation](viewer-navigation.md#restoring-the-viewport)
 for clipping and selection behavior.
 
-Copy visible keys into a bounded buffer and request bodies by ID in
-that order. Keep payloads in the separate shared cache. A future
+After resolving an anchor, pass the new logical range to the
+[V0.1 controller](viewer-prefetch.md). It reuses immutable bodies
+by complete key and requests missing positions in bounded batches.
+Each index selection exposes its token for invalidation. The per-tab
+cache owns only bounded references independently of the shared LRU. A future
 handoff might retain just continuations, watermarks, boundaries and
 provisional entries in the retrieval layer, moving a committed vector
 to presentation once. This requires revisiting Tab's positional access,

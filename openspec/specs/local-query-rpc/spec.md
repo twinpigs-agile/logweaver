@@ -239,3 +239,36 @@ The publisher SHALL wake the loop directly with bounded coalescing and no period
 - **WHEN** an automatic refresh is deferred
 - **THEN** manual refresh, initial execution, history, explicit continuation, viewport and inspection reads, attachment ranges, validation and search bypass the delay
 - **AND** after exhaustion covers all observations there is no pending timer
+
+### Requirement: Concurrent viewport controller
+
+The native adapter SHALL aggregate independently complete event calls into a partially ready viewport. It SHALL deduplicate pending demand per tab, bound work and accept only current identities from the established history and query.
+
+#### Scenario: Overlapping tabs
+
+- **WHEN** tabs share an identical pending batch and one closes
+- **THEN** preserve the other consumer and deliver immutable shared references without copying event data
+
+#### Scenario: Stale response
+
+- **WHEN** a query, connection, database history or visible range changes during a request
+- **THEN** discard incompatible work and never overwrite current presentation with obsolete results
+
+#### Scenario: Aggregate size refusal
+
+- **WHEN** a multi-position request receives an explicit request size limit
+- **THEN** subdivide only refused demand down to single positions, treating admission, single oversize, database and connection failures as terminal until explicit retry or changed demand
+
+### Requirement: Preview across asynchronous turns
+
+The viewport controller SHALL suppress new automatic event calls throughout preview, including retries and completion pumps. Navigation timing SHALL remain independent of database observation and page progress.
+
+#### Scenario: Delayed shared flight
+
+- **WHEN** one consumer previews while a second still needs an existing request
+- **THEN** preserve the second delivery without updating obsolete rows or starting a new call for the previewing tab
+
+#### Scenario: Replacement or suspension
+
+- **WHEN** a query or database generation changes, a tab suspends or closes
+- **THEN** cancel its pending settlement and invalidate obsolete dispatch

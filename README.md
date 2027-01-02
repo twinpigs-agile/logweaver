@@ -61,7 +61,9 @@ The current implementation supports local event collection and persistent
 SQLite storage. Additional database backends, distributed logging, time
 synchronization and a [native desktop viewer](docs/viewer-design.md) are planned.
 [V0](docs/viewer-index.md) provides chronological ordering and headless
-viewport anchors for materialized results.
+viewport anchors for materialized results. [V0.1](docs/viewer-prefetch.md) adds
+bounded local body caches and asynchronous prefetch. [V0.1.1](docs/viewer-prefetch.md#preview-and-settling)
+adds cache-only navigation and automatic recovery after local pressure.
 The [viewer navigation design](docs/viewer-navigation.md) describes relative
 scrolling, search and live updates.
 

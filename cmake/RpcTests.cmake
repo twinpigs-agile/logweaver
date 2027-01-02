@@ -4,9 +4,9 @@ find_package(Threads REQUIRED)
 set(CAPNPC_SRC_PREFIX "${CMAKE_CURRENT_SOURCE_DIR}/src/rpc")
 capnp_generate_cpp(rpc_sources rpc_headers src/rpc/reader.capnp)
 add_library(logweaver_rpc_common STATIC ${rpc_sources} ${rpc_headers}
-    src/rpc/convert.cpp src/rpc/session.cpp src/rpc/viewer.cpp)
+    src/rpc/convert.cpp src/rpc/session.cpp src/rpc/viewer.cpp src/rpc/prefetch.cpp)
 target_include_directories(logweaver_rpc_common PUBLIC "${CMAKE_CURRENT_BINARY_DIR}")
-target_link_libraries(logweaver_rpc_common PUBLIC logweaver_query_sqlite logweaver_sqlite_schema
+target_link_libraries(logweaver_rpc_common PUBLIC logweaver_viewer_index logweaver_query_sqlite logweaver_sqlite_schema
     CapnProto::capnp-rpc Threads::Threads)
 set(rpc_server_sources src/rpc/worker.cpp src/rpc/service.cpp)
 add_library(logweaver_rpc STATIC ${rpc_server_sources})
@@ -34,6 +34,10 @@ add_executable(logweaver_rpc_tests tests/rpc/unit.cpp tests/rpc/multi.cpp tests/
 target_link_libraries(logweaver_rpc_tests PRIVATE logweaver_rpc_fixture logweaver_viewer_index GTest::gtest_main)
 add_executable(logweaver-rpc-viewer-bench EXCLUDE_FROM_ALL tests/rpc/measure.cpp)
 target_link_libraries(logweaver-rpc-viewer-bench PRIVATE logweaver_rpc_fixture GTest::gtest)
+add_executable(logweaver-rpc-prefetch-bench EXCLUDE_FROM_ALL tests/rpc/prefetch.cpp)
+target_link_libraries(logweaver-rpc-prefetch-bench PRIVATE logweaver_rpc_fixture GTest::gtest)
+add_executable(logweaver-rpc-navigation-bench EXCLUDE_FROM_ALL tests/rpc/navigation.cpp)
+target_link_libraries(logweaver-rpc-navigation-bench PRIVATE logweaver_rpc_fixture GTest::gtest)
 add_test(NAME Rpc.ConversionAndWorkers COMMAND logweaver_rpc_tests)
 add_test(NAME Rpc.Loopback COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/scripts/rpc_fixture.py"
     $<TARGET_FILE:logweaver-rpc-test-server> $<TARGET_FILE:logweaver-rpc-test-client>)

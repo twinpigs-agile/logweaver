@@ -265,10 +265,11 @@ namespace logweaver::impl::rpc
             kj::Promise<void> getEvents(GetEventsContext c) override
             {
                 try {
+                    auto input = c.getParams().getIds();
 #ifdef LOGWEAVER_RPC_TESTING
                     ++metrics.eventCalls;
+                    metrics.eventPositions += input.size();
 #endif
-                    auto input = c.getParams().getIds();
                     if (input.size() > limits.native.max_event_ids)
                         throw Failure{Kind::LIMIT, "Request fewer event IDs", unsigned(q::ExecutionErrorCode::request_limit)};
                     auto budget = input.size() == 1 ? limits.single_bytes : limits.event_bytes;
@@ -280,7 +281,7 @@ namespace logweaver::impl::rpc
                     for (auto id : input)
                         ids.push_back(id);
                     c.releaseParams();
-                    return pool
+                    auto response = pool
                         .submit(
                             [ids = std::move(ids), native](auto& db) -> Result {
                                 return db.bounded_events(ids, static_cast<size_t>(native));
@@ -296,6 +297,11 @@ namespace logweaver::impl::rpc
                                     c.getResults().setDelivery(kj::heap<Delivery>(hold));
                             }
                         });
+#ifdef LOGWEAVER_RPC_TESTING
+                    if (metrics.delayEventReply)
+                        return response.then([delay = metrics.delayEventReply] { return delay(); });
+#endif
+                    return response;
                 } catch (const Failure& f) {
                     encode(c.getResults().initResult().initError(), f);
                     return kj::READY_NOW;

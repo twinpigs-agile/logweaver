@@ -431,7 +431,8 @@ history token. Other tabs then fail valid() until rebound. A copied UUID
 with an equal or higher watermark still requires external knowledge of
 a restore. Use separate caches for independent histories.
 
-Visible rows resolve to a snapshot of IDs. A request token and the
+The original Tab::visible and Tab::lookup operations retain their
+single-result behavior. Visible rows resolve to a snapshot of IDs. A request token and the
 history token determine current() even if another viewport starts after
 completion. Recheck immediately before displaying. Page progress alone
 does not replace the viewport. An obsolete response cannot populate or
@@ -455,6 +456,21 @@ materialized entries and external owners after eviction. Bodies are immutable
 shared values. Their presence cannot prove that SQLite still has the row.
 An attachment can report missing even while an inspection window retains
 the event. Binary attachment bytes never enter this cache.
+
+### Asynchronous chronological demand
+
+[ADR 0029](adr/0029-viewport-prefetch.md) adds an independent
+[viewport controller](viewer-prefetch.md) per tab. It uses Session::events
+for each atomic getEvents call. Several useful calls may complete in any
+order. Deduplicate in-flight IDs locally and share identical pending
+batches on the same connection and cache. Recheck history, connection,
+request ticket and current membership before accepting bodies. The
+controller can update some cells while other calls remain outstanding.
+Painting may read local cells only and must never issue an RPC.
+[Preview and settling](viewer-prefetch.md#preview-and-settling) keep
+automatic body demand suppressed across event-loop turns. Dropping
+the previewing branch preserves another tab's live consumer. Neither
+database observation nor lightweight selection waits for settlement.
 
 ## Evolution
 

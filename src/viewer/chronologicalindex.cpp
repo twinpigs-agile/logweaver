@@ -24,7 +24,7 @@ namespace logweaver::impl::viewer {
         constexpr auto maxRows = static_cast<std::size_t>(std::numeric_limits<std::ptrdiff_t>::max());
         static_assert(std::is_nothrow_default_constructible_v<Entry>);
 
-        auto selection(Uuid database)
+        auto makeSelection(Uuid database)
         {
             if (database == Uuid{})
                 throw std::invalid_argument("Missing database identity");
@@ -102,7 +102,7 @@ namespace logweaver::impl::viewer {
         }
     } // namespace
 
-    ChronologicalIndex::ChronologicalIndex(Uuid database) : selection_(selection(database)) {}
+    ChronologicalIndex::ChronologicalIndex(Uuid database) : selection_(makeSelection(database)) {}
 
     EventIndexEntry ChronologicalIndex::at(std::size_t row) const
     {
@@ -208,7 +208,7 @@ namespace logweaver::impl::viewer {
 
     void ChronologicalIndex::clear()
     {
-        selection_ = selection(*selection_);
+        selection_ = makeSelection(*selection_);
         pivot_.reset();
         past_.clear();
         future_.clear();
@@ -216,7 +216,7 @@ namespace logweaver::impl::viewer {
 
     void ChronologicalIndex::reset(Uuid database)
     {
-        selection_ = selection(database);
+        selection_ = makeSelection(database);
         pivot_.reset();
         Entries{}.swap(past_);
         Entries{}.swap(future_);

@@ -24,6 +24,7 @@ namespace logweaver::impl::rpc
         Link& connected();
         std::shared_ptr<const DatabaseState> identity;
         friend class Tab;
+        friend class ViewportController;
         std::weak_ptr<const DatabaseState> connection() const { return identity; }
 
     public:

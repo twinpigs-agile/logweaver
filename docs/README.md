@@ -34,6 +34,8 @@
 
 ## Desktop viewer
 
+- [Navigation latency](viewer-navigation-latency.md) compares V0.1.1 policies across independent KJ turns.
+- [Viewport caching and prefetch](viewer-prefetch.md) covers local rendering, asynchronous demand and V0.1 measurements.
 - [Chronological index](viewer-index.md) documents V0, its integration boundary and measured costs.
 - [Viewer design](viewer-design.md) describes event selection, delivery and ownership.
 - [Viewer navigation](viewer-navigation.md) covers relative scrolling, contextual search, history, bookmarks and live updates.
