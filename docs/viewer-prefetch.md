@@ -5,9 +5,9 @@ immutable body ownership. This is a headless C++20 component. It
 includes no widget, background thread or painting implementation.
 
 **Painting must never initiate event retrieval, even asynchronously,
-and must never wait for RPC.** Use `index[row]` and
-`controller.data().lookup(key)` on a serialized owner or read a
-previously delivered local snapshot. Lookup performs a bounded local
+and must never wait for RPC.** In the headless component use `index[row]`
+and `controller.data().lookup(key)` on the serialized owner. The future
+Qt renderer consumes only a previously delivered immutable snapshot. Lookup performs a bounded local
 hash-table search and copies a key and at most one shared pointer.
 It does not modify eviction priority, plan work, consult another tab,
 allocate a window, execute SQL or call the transport. The timestamp
@@ -254,11 +254,10 @@ LRU eviction alone does not prove any memory was freed.
 
 The core requires serialized access. The native adapter, registered peers
 and their session run on one KJ loop. No lock spans a call, callback or
-wait. For Qt, consider passing coalesced ranges to that owner and returning
-bounded immutable changes to a GUI-side snapshot tagged by history,
-selection and viewport generation. Drop stale deliveries before applying
-them. Painting reads only that local snapshot. The threading arrangement,
-widget selection, clipping and actual frame budget await UI measurements.
+wait. The accepted [desktop delivery model](viewer-architecture.md#asynchronous-delivery)
+places that loop on a shared worker. Only the worker accesses the controller.
+The Qt table consumes bounded immutable snapshots and rejects stale
+deliveries. Bridge details, clipping and actual frame costs await UI work.
 
 ## V0.1 measurement method
 

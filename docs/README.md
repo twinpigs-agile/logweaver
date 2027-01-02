@@ -3,7 +3,7 @@
 ## Architecture and specifications
 
 - [Architecture decision records](adr/README.md) list the decisions, their status and their relationships.
-- [OpenSpec capabilities](../openspec/specs/) describe current behavioral requirements.
+- [OpenSpec capabilities](../openspec/specs/) cover current contracts and explicitly labeled future requirements.
 - [Shared local storage](../src/storage/README.md) covers configuration, deployment and recovery.
 
 - [Source UTC offsets](source-offsets.md) describes schedule ownership, failure behavior and v8/v5 storage.
@@ -33,6 +33,10 @@
 - [N1 verification](rpc-prototype-verification.md) includes the optional build, tests, measurements and integration assessment.
 
 ## Desktop viewer
+
+- [Desktop architecture](viewer-architecture.md) covers the future Qt table, process and thread ownership, snapshot delivery and planned graphical acceptance checks.
+- [Workspace and interaction](viewer-interaction.md) covers independent windows, settings, gestures, inspection and the query editor.
+- [Optimize this query](query-optimization.md) describes post-MVP server recommendations and administrative boundaries.
 
 - [Navigation latency](viewer-navigation-latency.md) compares V0.1.1 policies across independent KJ turns.
 - [Viewport caching and prefetch](viewer-prefetch.md) covers local rendering, asynchronous demand and V0.1 measurements.

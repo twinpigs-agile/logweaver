@@ -17,7 +17,10 @@ Neither opening the view nor operating its scrollbar requires a full-result
 
 ### One drag, one starting position
 
-The vertical scrollbar rests at the center. It measures a signed distance
+The relative scrollbar for unknown history rests at the center. Its
+gesture differs from absolute movement within a known materialized range.
+How to integrate this control with standard Qt scrolling remains open.
+It measures a signed distance
 in **events matching the primary query**. Thumb position conveys no fraction
 of the total history. Ordinary wheel, keyboard and page navigation remain
 available.
@@ -64,7 +67,7 @@ exponent configurable during development.
 | 75% | −13,410 | +13,410 |
 | 100% | −100,000 | +100,000 |
 
-For example, suppose the surviving matches in ingestion order have IDs
+For example, suppose the surviving matches in chronological order have IDs
 101, 104 and 117. A move of two matching events from 101 reaches 117.
 Retention can leave gaps and filters can skip existing rows. Adding two
 to the ingestion ID cannot implement this gesture. Efficient large, exact
@@ -124,6 +127,82 @@ navigation filter leaves the primary query intact. The precise scope of
 “same process” and “same thread” across hosts, restarts and reused numeric
 IDs needs definition before implementation.
 
+## Clipboard time navigation
+
+**Accepted for the future GUI.** [Time commands](viewer-interaction.md#time-commands)
+use ordinary clipboard text between tabs, top-level windows, independent
+processes, servers, databases and compatible external applications.
+Each transfer is explicit and one-time. There is no need for viewer
+discovery, dedicated IPC, automatic synchronization or a persistent link.
+
+### Exact occurrence time
+
+**Copy Time** reads the original `utc_ns` in the lightweight
+`EventIndexEntry` (`time.ns` in C++). It never needs a body. Ignore
+ingestion or reception time, monotonic and current clocks and rounded
+display text. Write ISO 8601 UTC with a trailing `Z` and exactly nine
+fractional digits, for example `2027-01-02T10:35:17.123456789Z`.
+Locale, display precision, display offset and query offset have no effect.
+
+**Go to Time from Clipboard** and **Go to Time...** accept this form.
+Plan to accept compatible ISO 8601 timestamps with explicit numeric UTC
+offsets and zero to nine fractional digits. Pad shorter fractions on the
+right. Convert to absolute signed Unix nanoseconds using checked integer
+calendar and offset arithmetic. Validate the final instant without
+overflowing intermediate products, including before the epoch. Never
+guess a missing zone, silently round excess digits or fall back to the
+query offset. Report invalid or unsupported input and leave position,
+Follow Tail and history untouched.
+
+### Nearest materialized event
+
+1. Send the validated instant and current view generation to the worker.
+   In the [chronological index](viewer-index.md) find the first key at or
+   above `(target_utc_ns, 0)` by binary search. Zero is a search boundary
+   below every valid positive ingestion ID. This costs O(log N) for N
+   materialized entries.
+2. On an exact time match take that first row, hence the lowest ingestion ID.
+   Otherwise compare the immediately preceding row with the lower-bound
+   row. Prefer the earlier event at equal distance. Use the sole neighbor
+   at either end. With no rows, report that no event is materialized and
+   keep the previous position.
+3. Compare distances across the full signed 64-bit domain. For example,
+   map each signed timestamp to its unsigned 64-bit representation with
+   the high bit flipped. The mapping preserves order. Subtract the lower
+   mapped value from the higher one for each gap. Even the full span fits
+   an unsigned 64-bit difference. Avoid signed subtraction followed by
+   absolute value.
+4. On a current successful result save the previous position for Back,
+   suspend Follow Tail, select the target and center it vertically as
+   boundaries permit. Use `Motion::jump` to request visible misses immediately
+   without rapid settlement or automatic refresh pacing. Reject stale
+   placement after newer navigation, query replacement or continuity loss.
+
+Preserve the destination's main WeaveQL query, bindings, navigation
+predicates, original execution context, historical watermark, database
+identity and column layout. Never expand the query's time range or change
+its filtering conditions. A valid timestamp outside the materialized
+extent leads to the nearest available edge.
+
+**Scope of the result.** A nearest loaded event can be far from the true
+nearest match when history is incomplete. Indicate that limitation.
+Additional explicit loading or a dedicated chronological search may be
+useful later. Global search remains open. This decision changes no SQL
+pagination, RPC method or database index.
+
+### Future time navigation checks
+
+| Exercise | Expected result |
+| --- | --- |
+| Copy an unloaded event under different locales, display offsets and rounded precisions | Identical nine-digit UTC text. One nanosecond before the epoch copies as `1969-12-31T23:59:59.999999999Z`. |
+| Transfer between tabs, windows and processes using different servers and databases | Navigate within each destination context with no shared identity or continued synchronization. |
+| Paste `2027-01-02T11:35:17.123456789+01:00` or enter the equivalent canonical example | Select the same instant. A fraction of `.12` denotes 120,000,000 ns. |
+| Match several equal timestamps | Select the first chronological entry with that time. |
+| Request 6 ns and 7 ns between 4 ns and 8 ns | Choose 4 ns on the tie and 8 ns for the closer match. |
+| Search near both signed limits or outside a partially loaded range | Compare safely, select the nearest known edge if outside and indicate incomplete coverage. |
+| Paste malformed text, a time without a zone or an unrepresentable instant | Show feedback without moving. Correct it in the editable dialog. |
+| Jump while following, then use Back | Explicit navigation wins immediately and Back restores the saved position under the usual continuity rules. |
+
 ## Returning to a previous view
 
 Browser-style **Back** and **Forward** restore earlier navigation contexts.
@@ -144,8 +223,9 @@ history or edited filter remains open. A different event must never silently ass
 ## Materialized ranges
 
 [ADR 0026](adr/0026-viewer-selections-and-cache.md) keeps historical and
-incremental positions independent. The table can expose committed counts
-and accepted provisional suffixes for both. The historical gap is a
+incremental positions independent. The headless Tab exposes committed counts
+and accepted provisional suffixes for both. Only committed rows enter the
+chronological index and the future table's materialized count. The historical gap is a
 boundary with unknown cardinality. Never count or estimate its matches
 by subtracting IDs.
 
@@ -169,7 +249,7 @@ Within the [V0 index](viewer-index.md), map relative movement to
 logical presentation rows. Retrieval array positions stay separate. Crossing the known region requires more index
 pages. Never add a displacement to an ingestion ID. Navigation filters
 return ID and UTC pairs in the original context. Resolve visible hits and neighboring
-positions with independent get_events calls. Ignore stale viewport replies
+positions with bounded get_events batches. Ignore stale viewport replies
 after a move. A missing position can be pruned while preserving the anchor
 by identity. See [index ownership and invalidation](viewer-design.md#ownership-from-delivery-to-display).
 
@@ -192,6 +272,14 @@ An inspection window can keep its own event alive after eviction.
 
 ### Interaction timing
 
+[ADR 0030](adr/0030-viewport-preview.md) is accepted. The future GUI
+sends desired positions without waiting for content. Use the current
+[headless motion contract](viewer-prefetch.md#preview-and-settling)
+on the worker. Use `Motion::still` for settled viewing, `Motion::preview`
+throughout a drag, `Motion::rapid` for continuous fast movement,
+`Motion::jump` for visible-only jumps and `Motion::materialize` for
+index or geometry changes that preserve the gesture.
+
 | Intent supplied by the caller | Body retrieval |
 | --- | --- |
 | Initial display, ordinary slow scrolling | Immediately, with ordinary prefetch |
@@ -202,11 +290,19 @@ An inspection window can keep its own event alive after eviction.
 | Automatic Follow Tail | Immediately after updating the index and resolving the newest edge |
 | Historical or incremental materialization during navigation | Restore the anchor, update the range and preserve the interaction and deadline |
 
-The caller classifies the gesture. Resizing a preview or receiving a
+The caller classifies the gesture. Immediate demand means no intentional
+delay. Delivery still depends on worker availability and RPC latency. Resizing a preview or receiving a
 database batch does not count as new input. Arm at most one monotonic
 deadline for rapid movement. Leave the independent 500 ms automatic
 incremental scheduler running. Ongoing commits must not starve the
-final body request.
+final body request. Database notification, automatic selection,
+committed index materialization, desired position, body lookup,
+speculative prefetch and painting progress independently. Keep the
+symmetric two-screen prefetch on each side by default. The [loopback
+measurements](viewer-navigation-latency.md#interpretation-and-guidance)
+compare short synthetic traces without GUI rendering or real remote
+conditions. Revisit direction bias, thresholds and neighborhood size
+with actual workloads.
 
 ## Restoring the viewport
 
@@ -238,6 +334,16 @@ change the order of visible events.
    cache and existing viewport requests. Each event occupies one
    [fixed-height row](viewer-design.md#event-table-and-inspection).
 
+**Asynchronous restoration.** Capture the visible key from a compatible
+snapshot and tag the request with the source presentation revision and
+current viewport demand generation. The worker resolves against the
+updated index. Apply placement only to the same history, query and
+receiver, with the expected new presentation and still-current demand.
+Every newer explicit navigation supersedes pending restoration. If a key
+is unavailable, retain the desired position and request current data
+instead of waiting or borrowing an unrelated identity. See the
+[delivery model](viewer-architecture.md#asynchronous-delivery).
+
 For example, if a selected row begins 7 pixels above the viewport and
 three 20-pixel rows arrive before it, increasing the scroll offset by
 60 pixels keeps its top at −7 pixels.
@@ -261,8 +367,8 @@ three 20-pixel rows arrive before it, increasing the scroll offset by
 
 ### Future viewport verification
 
-These scenarios specify future graphical checks. N2.2 has no graphical
-tests or viewport stabilization implementation.
+These are future graphical checks alongside the [acceptance matrix](viewer-architecture.md#future-graphical-acceptance).
+V0 implements headless lookup and placement only.
 
 | Update or condition | Expected observation |
 | --- | --- |

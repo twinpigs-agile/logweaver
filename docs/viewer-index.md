@@ -148,8 +148,9 @@ handoff might retain just continuations, watermarks, boundaries and
 provisional entries in the retrieval layer, moving a committed vector
 to presentation once. This requires revisiting Tab's positional access,
 retry after failed insertion and navigation over incomplete ranges.
-V0 retains both owners. Widget choice, thread handoff, rendering and
-search across incomplete chronological history remain open.
+V0 retains both owners. The [desktop architecture](viewer-architecture.md)
+assigns both to the KJ worker and hands bounded snapshots to the Qt
+table. Bridge details and search across incomplete history remain open.
 
 ## Reproducing the experiment
 
@@ -301,7 +302,8 @@ still allows a single mutation to exceed a 16.7 ms frame budget.
 
 Batch accepted entries before presentation, retain one stable anchor
 and bound viewport copies. Measure end-to-end UI latency, including
-page preparation and row invalidation, before deciding thread placement.
+page preparation and row invalidation, when evaluating the initial
+[worker placement](adr/0032-viewer-snapshots.md).
 Budget capacity and simultaneous copies per tab. Revisit a blocked
 index through architectural review if frequent broad disorder, repeated
 interior deletions, address-space pressure or relocation pauses dominate

@@ -366,6 +366,13 @@ is part of N2.
 
 ## Native session and viewer
 
+**Current headless API.** The [future desktop](viewer-architecture.md)
+will run this API on its KJ worker. Compatible windows in a process can
+share sessions. Independent processes connect as separate clients within
+the [existing limits](#scheduling-and-resource-lifetime). Window routing
+and immutable presentation snapshots stay inside the viewer. The prospective
+[administration workflow](query-optimization.md) is outside this protocol.
+
 [Session](../src/rpc/session.hpp) owns the loopback connection on the
 calling KJ thread. Connect and reconnect acquire state synchronously at
 the outer wait scope. Other methods return cancellable promises. Close
@@ -466,7 +473,7 @@ order. Deduplicate in-flight IDs locally and share identical pending
 batches on the same connection and cache. Recheck history, connection,
 request ticket and current membership before accepting bodies. The
 controller can update some cells while other calls remain outstanding.
-Painting may read local cells only and must never issue an RPC.
+The future GUI reads snapshot cells only and must never issue an RPC from painting.
 [Preview and settling](viewer-prefetch.md#preview-and-settling) keep
 automatic body demand suppressed across event-loop turns. Dropping
 the previewing branch preserves another tab's live consumer. Neither

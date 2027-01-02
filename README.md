@@ -65,7 +65,9 @@ viewport anchors for materialized results. [V0.1](docs/viewer-prefetch.md) adds
 bounded local body caches and asynchronous prefetch. [V0.1.1](docs/viewer-prefetch.md#preview-and-settling)
 adds cache-only navigation and automatic recovery after local pressure.
 The [viewer navigation design](docs/viewer-navigation.md) describes relative
-scrolling, search and live updates.
+scrolling, search and live updates. [V0.2](docs/viewer-architecture.md)
+records the future Qt Widgets architecture and [multi-window interactions](docs/viewer-interaction.md).
+The [query optimization workflow](docs/query-optimization.md) is deferred beyond the MVP.
 
 The client library is available under the **Apache License 2.0** and can
 be used in proprietary applications. The daemon is licensed under
@@ -508,7 +510,7 @@ content separately with `read_attachment()`. See [W4.2 verification](docs/weaveq
 Use `time.date` for the execution calendar and `local_time.date` for each
 event's original source calendar. See [worked examples](docs/weaveql-examples.md)
 and [W4 verification](docs/weaveql-language-verification.md).
-Transport and the desktop viewer remain future work.
+External deployment and the graphical viewer remain future work.
 
 ## Local query RPC experiment
 

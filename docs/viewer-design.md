@@ -1,43 +1,24 @@
 # LogWeaver desktop viewer
 
-**Future design.** This document describes how the viewer should behave.
-W1 provides the query representation and static analysis. W2 adds
-[SQL generation](weaveql-sql-generation.md) for explicit retrieval contexts.
-W3 provides [local execution](weaveql-query-execution.md).
-[N2.1](rpc-protocol.md) implements a headless tab model and an optional
-loopback service within the [daemon](adr/0025-single-process-daemon.md).
-The graphical application and external deployment remain future work. The [textual language](weaveql-language.md) runs through the local C++ executor.
+**Selection and delivery.** The [native session and tab](rpc-protocol.md#native-session-and-viewer),
+[chronological index](viewer-index.md) and [viewport controller](viewer-prefetch.md)
+are implemented headless components. The graphical application and external
+deployment remain future work.
 
 ## Direction and technology choices
 
-The agreed target is a native desktop application. An initial release need
-not include a browser interface. A user should be able to inspect an older
-incident while new events arrive, without downloading the entire history or
-losing the event being read.
-
-C++ is the project's primary language. C++ and Qt are preferred for the
-desktop interface. Distribution under the project's GPL policy is intended,
-subject to reviewing the selected Qt components and their licensing
-requirements. A Python API is desirable later for integration. Neither
-the choice of Qt components nor a Python interface is settled.
+The [desktop architecture](viewer-architecture.md) defines the accepted
+C++20 and Qt Widgets direction, process and thread ownership, snapshots
+and future acceptance checks. A reader can investigate an incident while
+new events arrive without downloading an entire history. A browser UI
+is unnecessary for the first release. A production Python API remains open.
 
 ## Event table and inspection
 
-The event table occupies most of the main window. Open the WeaveQL
-editor on demand. Each event occupies exactly one fixed-height row,
-regardless of message length or embedded line breaks. Show the full
-multiline text in hover tooltips and independent inspection windows.
-A fixed height keeps scroll calculations independent of body loading.
-
-Shift-click opens a separate non-modal inspection window. Each window
-retains its own immutable event reference. Multiple windows may remain
-open through scrolling, query replacement, retention and cache eviction.
-Request attachments separately while the original history is available.
-
-Ctrl-click on a suitable cell should construct or extend a condition
-from its value. The destination and combination rules are open. It
-could affect the primary query, a navigation predicate or a separate
-filter. N2.1 implements no graphical controls.
+Each event occupies one fixed-height row. The [interaction guide](viewer-interaction.md)
+defines independent windows and tabs, column settings, the on-demand editor,
+hover, inspection and filtering. The [navigation guide](viewer-navigation.md)
+covers movement, anchors and Follow Tail.
 
 ## Select events, then choose a view
 
@@ -84,7 +65,7 @@ a new query. See [original event offsets](source-offsets.md).
 
 | Coordinate | Meaning | Viewer use |
 | --- | --- | --- |
-| `(storage_id, counter)` | Original event identity | Locate a known event and keep its selection stable |
+| `(storage_id, counter)` | Original event identity | Locate an event by its original source identity |
 | `time` (stored as `utc_ns`) | Time of occurrence | Filter by time or jump to an incident |
 | `ingestion_id` | Arrival position in one database history | Page in either direction and resume incremental reads |
 
@@ -153,7 +134,8 @@ interval with no matches can advance L again.
 An event that occurred yesterday and arrived today is a new candidate.
 The time predicate still applies. The viewer decides how to label or display
 late arrivals. The original NOW and offset remain fixed across all intervals
-and retries. A fresh query samples a new time. Preserve the database UUID on every resume. Transport encoding remains open.
+and retries. A fresh query samples a new time. Preserve the database UUID on every resume.
+[Local RPC](rpc-protocol.md) already transports this context.
 
 ## Search without losing context
 
@@ -166,9 +148,17 @@ defines that severity ordering.
 See [viewer navigation](viewer-navigation.md) for named filters, contextual
 search, bookmarks and restoration of historical views.
 
+## Transferring an occurrence time
+
+The approved [clipboard commands](viewer-navigation.md#clipboard-time-navigation)
+transfer only an exact instant. Use the source index entry even when its
+body is absent. The destination keeps its own selection context and searches
+its own materialized index. This works across unrelated databases without
+transferring an ingestion ID, anchor, predicate or continuation.
+
 ## Relative movement through an unknown history
 
-The vertical scrollbar rests at the center. Each drag requests a signed
+For unknown history the relative scrollbar rests at the center. Each drag requests a signed
 distance in matching events from the position captured at the start of the
 gesture. Readers can navigate before the total number of matches is known.
 The [navigation design](viewer-navigation.md#proposed-displacement-curve)
@@ -237,8 +227,8 @@ Keep the [retrieval ranges](viewer-navigation.md#materialized-ranges)
 independent of table order. V0 demonstrates copying only newly committed
 entries into a separate per-selection index. Interrupted provisional
 data stays in the retrieval model. Retaining both copies costs 32 bytes
-per committed match before capacity slack and bodies. The future viewport can draw from both
-ranges by passing the visible IDs in presentation order to lookup.
+per committed match before capacity slack and bodies. The viewport
+controller can draw from both ranges through the committed presentation index.
 Do not treat a missing slot as the end of a range.
 
 V0.1 implements [two levels of body retention](viewer-prefetch.md)
@@ -247,7 +237,7 @@ within one continuous history. Each active tab also holds references
 near its visible chronological rows. An inspection window may hold the
 same immutable event independently. Keep text and bodies out of index
 entries. Painting must never initiate any retrieval or block on RPC.
-Read local cells and use the original timestamp with placeholders while
+Use snapshot cells and the original timestamp with placeholders while
 the controller resolves missing bodies. Key entries by `(database_id, ingestion_id)`.
 Evicting a message leaves the event index intact. Connection management
 must invalidate caches, indexes and continuations when a database is
@@ -293,6 +283,6 @@ from immediate jumps. The owner can preview timestamps without asking
 for bodies, then activate the final position. The configurable 100 ms
 quiet interval applies to rapid wheel and keyboard input only. See
 [interaction timing](viewer-navigation.md#interaction-timing).
-The Qt model, gesture handling and final
-interaction tuning are open. The [native session and viewer](rpc-protocol.md#native-session-and-viewer)
+The future [Qt table](viewer-architecture.md#table-and-platform) reads
+immutable snapshots. Gesture thresholds and tuning remain open. The [native session and viewer](rpc-protocol.md#native-session-and-viewer)
 define current cache limits, notification pacing and ownership.

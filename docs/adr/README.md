@@ -40,11 +40,19 @@ research notes and carry no decision status.
 | 0027 | 2027-01-01 | [Original timestamps in the event index](0027-event-index-timestamps.md) | Accepted |
 | 0028 | 2027-01-02 | [Bidirectional vector-based chronological presentation index](0028-chronological-presentation-index.md) | Accepted |
 | 0029 | 2027-01-02 | [Two-level event body caching and viewport-driven prefetch](0029-viewport-prefetch.md) | Accepted |
-| 0030 | 2027-01-02 | [Cache-only navigation preview and visible pressure recovery](0030-viewport-preview.md) | Proposed |
+| 0030 | 2027-01-02 | [Cache-only navigation preview and visible pressure recovery](0030-viewport-preview.md) | Accepted |
+| 0031 | 2027-01-02 | [Qt Widgets and a virtual event table](0031-qt-event-table.md) | Accepted |
+| 0032 | 2027-01-02 | [Responsive two-thread viewer and immutable viewport snapshots](0032-viewer-snapshots.md) | Accepted |
+| 0033 | 2027-01-02 | [Independent viewer processes and windows](0033-viewer-workspaces.md) | Accepted |
+| 0034 | 2027-01-02 | [Persistent event table layouts](0034-event-table-layouts.md) | Accepted |
+| 0035 | 2027-01-02 | [Server recommendations for query optimization after the MVP](0035-query-optimization.md) | Accepted |
 
 [ADR 0027](0027-event-index-timestamps.md) revises the ID-only representation of ADRs 0020 and 0026 and separates retrieval from chronological presentation.
 [ADR 0028](0028-chronological-presentation-index.md) defines the headless chronological index for those entries.
-[ADR 0030](0030-viewport-preview.md) proposes a navigation and pressure recovery extension to [ADR 0029](0029-viewport-prefetch.md).
+[ADR 0030](0030-viewport-preview.md) adds navigation preview and pressure recovery to [ADR 0029](0029-viewport-prefetch.md).
+
+ADRs 0031 through 0034 define the [future desktop viewer](../viewer-architecture.md).
+[ADR 0035](0035-query-optimization.md) applies after the MVP and leaves current reader and database contracts intact.
 
 [ADR 0021](0021-sqlite-event-layout.md) replaces the separate ingestion index of ADR 0007 and the SQLite version of ADR 0019. [ADR 0022](0022-persistent-database-identity.md) extends the origins and cache identity of ADRs 0013 and 0020.
 

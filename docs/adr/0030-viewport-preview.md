@@ -1,9 +1,11 @@
 # ADR 0030 — Cache-only navigation preview and visible pressure recovery
 
 - **Date** 2027-01-02
-- **Status** Proposed
+- **Status** Accepted
 
 ## Context
+
+The architect explicitly approved this decision in V0.2.
 
 The V0.1.1 review found that visibility alone failed to signal newly affordable rows. Deferring dispatch by one loop turn also leaves intermediate requests during real gestures.
 
